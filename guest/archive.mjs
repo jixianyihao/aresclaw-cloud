@@ -1,0 +1,267 @@
+// Stateless archive operations run as the sandbox user. No HTTP server or credentials.
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { createZstdCompress, createZstdDecompress } from 'node:zlib'
+
+// The same filter controls periodic sync and the exact list passed to tar.
+// A dependency inside profiles can itself be named "tmp" or "cache".
+function shouldExclude(relPath, isWorkspace) {
+  const name = path.basename(relPath)
+  if (name.endsWith('.sock') || name.endsWith('.pid')) return true
+  if (isWorkspace) return ['node_modules', '.venv', '__pycache__', '.cache'].includes(name)
+  if (relPath === 'profiles' || relPath.startsWith('profiles/')) return false
+  return name === 'cache' || name === 'tmp' || name.startsWith('.tmp') || name.endsWith('.lock')
+}
+
+async function walkFingerprint(rootDir, isWorkspace, hasher, label) {
+  const entries = []
+  async function walk(rel) {
+    const full = rel ? path.join(rootDir, rel) : rootDir
+    let items
+    try {
+      items = await fsp.readdir(full, { withFileTypes: true })
+    } catch {
+      return
+    }
+    items.sort((a, b) => a.name.localeCompare(b.name))
+    for (const item of items) {
+      const childRel = rel ? `${rel}/${item.name}` : item.name
+      if (shouldExclude(childRel, isWorkspace)) continue
+      const childFull = path.join(rootDir, childRel)
+      let st
+      try {
+        st = await fsp.lstat(childFull)
+      } catch {
+        continue
+      }
+      if (st.isDirectory()) {
+        entries.push(`${label}:D:${childRel}`)
+        await walk(childRel)
+      } else if (st.isFile()) {
+        entries.push(`${label}:F:${childRel}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
+      } else if (st.isSymbolicLink()) {
+        entries.push(`${label}:L:${childRel}:${await fsp.readlink(childFull)}`)
+      }
+    }
+  }
+  await walk('')
+  for (const line of entries) hasher.update(line + '\n')
+  return entries.length
+}
+
+async function* tarEntries(rootDir, isWorkspace, rel = '') {
+  const items = await fsp.readdir(path.join(rootDir, rel), { withFileTypes: true })
+  for (const item of items) {
+    const child = path.posix.join(rel, item.name)
+    if (shouldExclude(child, isWorkspace)) continue
+    if (item.isSymbolicLink()) {
+      const target = await fsp.readlink(path.join(rootDir, child))
+      const resolved = path.posix.normalize(path.posix.join(rel, target.replaceAll('\\','/')))
+      if (!target || path.win32.parse(target).root || resolved === '..' || resolved.startsWith('../')) continue
+    } else if (!item.isDirectory() && !item.isFile()) {
+      continue
+    }
+    yield `./${child}\0`
+    if (item.isDirectory()) yield* tarEntries(rootDir, isWorkspace, child)
+  }
+}
+
+export async function exportTarZstd(res, targetDir, isWorkspace) {
+  const args = ['-C', targetDir, '--no-recursion', '-cf', '-', '--null', '-T', '-']
+  const env = { ...process.env, COPYFILE_DISABLE: '1' }
+  const tarProc = spawn('tar', args, { env, stdio: ['pipe', 'pipe', 'pipe'] })
+  let tarErr = ''
+  tarProc.stderr.setEncoding('utf8')
+  tarProc.stderr.on('data', (c) => { tarErr = (tarErr + c).slice(-1000) })
+
+  const tarDone = new Promise((resolve, reject) => {
+    tarProc.once('error', reject)
+    tarProc.once('close', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(`tar exited with code ${code}: ${tarErr.trim()}`))
+    })
+  })
+
+  const zstd = createZstdCompress()
+  await Promise.all([
+    pipeline(Readable.from(tarEntries(targetDir, isWorkspace)), tarProc.stdin),
+    pipeline(tarProc.stdout, zstd, res),
+    tarDone,
+  ])
+}
+
+function readTarString(buf, offset, length) {
+  const slice = buf.subarray(offset, offset + length)
+  const nul = slice.indexOf(0)
+  return slice.subarray(0, nul >= 0 ? nul : length).toString('utf8')
+}
+
+function readTarOctal(buf, offset, length) {
+  const text = readTarString(buf, offset, length).trim()
+  if (!text) return 0
+  return parseInt(text, 8)
+}
+
+function parsePaxRecords(buf) {
+  const out = {}
+  let pos = 0
+  while (pos < buf.length) {
+    const space = buf.indexOf(0x20, pos)
+    if (space < 0) break
+    const len = Number(buf.subarray(pos, space).toString('ascii'))
+    if (!Number.isInteger(len) || len <= 0 || pos + len > buf.length) break
+    const record = buf.subarray(space + 1, pos + len - 1).toString('utf8')
+    const eq = record.indexOf('=')
+    if (eq > 0) out[record.slice(0, eq)] = record.slice(eq + 1)
+    pos += len
+  }
+  return out
+}
+
+function normalizeRelEntry(rawPath) {
+  if (!rawPath || rawPath.includes('\0')) throw new Error('Invalid tar path')
+  if (rawPath.includes('\\') || path.win32.parse(rawPath).root) throw new Error(`Absolute tar entry rejected: ${rawPath}`)
+  const normalized = path.posix.normalize(rawPath)
+  if (normalized === '..' || normalized.startsWith('../')) {
+    throw new Error(`Path traversal tar entry rejected: ${rawPath}`)
+  }
+  return normalized
+}
+
+async function validateTarFile(tarPath, destDir) {
+  const fd = await fsp.open(tarPath, 'r')
+  try {
+    const header = Buffer.alloc(512)
+    let offset = 0
+    let longName = null
+    let longLink = null
+    let pax = {}
+
+    while (true) {
+      const { bytesRead } = await fd.read(header, 0, 512, offset)
+      if (bytesRead === 0) break
+      if (bytesRead < 512) throw new Error('Truncated tar header')
+      offset += 512
+      if (header.every((b) => b === 0)) break
+
+      const rawName = readTarString(header, 0, 100)
+      const rawPrefix = readTarString(header, 345, 155)
+      const rawLink = readTarString(header, 157, 100)
+      const size = readTarOctal(header, 124, 12)
+      const typeFlag = String.fromCharCode(header[156] || 48)
+      const padded = Math.ceil(size / 512) * 512
+
+      if (typeFlag === 'L') {
+        const buf = Buffer.alloc(size)
+        await fd.read(buf, 0, size, offset)
+        longName = readTarString(buf, 0, size)
+        offset += padded
+        continue
+      }
+      if (typeFlag === 'K') {
+        const buf = Buffer.alloc(size)
+        await fd.read(buf, 0, size, offset)
+        longLink = readTarString(buf, 0, size)
+        offset += padded
+        continue
+      }
+      if (typeFlag === 'x') {
+        const buf = Buffer.alloc(size)
+        await fd.read(buf, 0, size, offset)
+        pax = { ...pax, ...parsePaxRecords(buf) }
+        offset += padded
+        continue
+      }
+      if (typeFlag === 'g') {
+        offset += padded
+        continue
+      }
+
+      const name = pax.path ?? longName ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName)
+      const link = pax.linkpath ?? longLink ?? rawLink
+      longName = null
+      longLink = null
+      pax = {}
+
+      if (name !== '.' && name !== './') {
+        const rel = normalizeRelEntry(name)
+        if (typeFlag === '3' || typeFlag === '4' || typeFlag === '6') {
+          throw new Error(`Unsafe tar entry type (${typeFlag}) rejected: ${rel}`)
+        }
+        if (typeFlag === '1' || typeFlag === '2') {
+          if (!link || path.win32.parse(link).root || link.includes('\\')) {
+            throw new Error(`Unsafe link target rejected: ${rel} -> ${link}`)
+          }
+          const baseDir = typeFlag === '2' ? path.dirname(path.join(destDir, rel)) : destDir
+          const resolved = path.resolve(baseDir, link)
+          const relCheck = path.relative(destDir, resolved)
+          if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+            throw new Error(`Escaping link target rejected: ${rel} -> ${link}`)
+          }
+        }
+      }
+      offset += padded
+    }
+  } finally {
+    await fd.close()
+  }
+}
+
+async function clearDirectoryContents(dir) {
+  const entries = await fsp.readdir(dir)
+  for (const name of entries) {
+    await fsp.rm(path.join(dir, name), { recursive: true, force: true })
+  }
+}
+
+export async function importTarZstd(req, destDir, clean, maxArchiveBytes) {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ares-import-'))
+  const tarPath = path.join(tmpDir, 'archive.tar')
+  try {
+    let received = 0
+    const zstd = createZstdDecompress()
+    const fileOut = fs.createWriteStream(tarPath)
+    req.on('data', (chunk) => {
+      received += chunk.length
+      if (received > maxArchiveBytes) {
+        req.destroy(new Error('Archive exceeds maximum allowed size'))
+      }
+    })
+    await pipeline(req, zstd, fileOut)
+    await validateTarFile(tarPath, destDir)
+
+    await fsp.mkdir(destDir, { recursive: true, mode: 0o700 })
+    if (clean) await clearDirectoryContents(destDir)
+
+    const tarProc = spawn('tar', ['-xf', tarPath, '-C', destDir], {
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    let tarErr = ''
+    tarProc.stderr.setEncoding('utf8')
+    tarProc.stderr.on('data', (c) => { tarErr = (tarErr + c).slice(-1000) })
+    await new Promise((resolve, reject) => {
+      tarProc.once('error', reject)
+      tarProc.once('close', (code) => {
+        if (code === 0) resolve()
+        else reject(new Error(`tar extract failed (${code}): ${tarErr.trim()}`))
+      })
+    })
+    return { imported: true, bytes: received }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true })
+  }
+}
+
+export async function fingerprint(workDir, dshHome) {
+  const hash = createHash('sha256')
+  const workEntries = await walkFingerprint(workDir, true, hash, 'W')
+  const dshEntries = await walkFingerprint(dshHome, false, hash, 'D')
+  return { fingerprint: hash.digest('hex'), workEntries, dshEntries }
+}

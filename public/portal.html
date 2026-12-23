@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AresClaw Cloud · 门户</title>
+  <link rel="preload" href="/_ac/api/overview" as="fetch" crossorigin="anonymous">
+  <link rel="stylesheet" href="/_ac/portal.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <div class="brand-title">AresClaw Cloud</div>
+        <div class="brand-sub" id="userLabel">加载中...</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="status-pill" id="sandboxPill">状态读取中</span>
+      <button type="button" class="btn btn-primary" id="wakeBtn">进入云工作区 (完整 DSH)</button>
+      <button type="button" class="btn btn-secondary" id="syncBtn">立即保存</button>
+      <button type="button" class="btn btn-secondary" id="sleepBtn">保存并休眠</button>
+      <form method="post" action="/_ac/logout" class="inline-form">
+        <button type="submit" class="btn btn-ghost">退出</button>
+      </form>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="metrics" aria-label="空间状态概览">
+      <article class="metric-card">
+        <span class="metric-label">沙盒状态</span>
+        <strong class="metric-value" id="metricState">—</strong>
+        <span class="metric-note" id="metricIdle">—</span>
+      </article>
+      <article class="metric-card">
+        <span class="metric-label">存档版本</span>
+        <strong class="metric-value" id="metricRevision">—</strong>
+        <span class="metric-note" id="metricSynced">—</span>
+      </article>
+      <article class="metric-card">
+        <span class="metric-label">历史会话</span>
+        <strong class="metric-value" id="metricSessions">0</strong>
+        <span class="metric-note">离线可读 · 零算力消耗</span>
+      </article>
+      <article class="metric-card">
+        <span class="metric-label">云空间文件</span>
+        <strong class="metric-value" id="metricFiles">0</strong>
+        <span class="metric-note">含隐藏文件</span>
+      </article>
+    </section>
+
+    <div id="alertBar" class="alert hidden" role="status"></div>
+
+    <nav class="tabs" role="tablist" aria-label="门户视图">
+      <button type="button" class="tab active" role="tab" data-tab="sessions">历史会话（离线只读）</button>
+      <button type="button" class="tab" role="tab" data-tab="files">云空间文件（下载）</button>
+      <button type="button" class="tab" role="tab" data-tab="events">运行与存档记录</button>
+    </nav>
+
+    <section class="panel" id="tab-sessions">
+      <div class="split">
+        <aside class="session-list" id="sessionList">
+          <div class="empty">暂无已存档会话。点击右上角「进入云工作区」开始。</div>
+        </aside>
+        <article class="transcript" id="transcriptView">
+          <div class="empty">在左侧选择一条历史会话查看对话内容。</div>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="tab-files">
+      <div class="panel-toolbar">
+        <label class="toggle">
+          <input type="checkbox" id="showDotfiles">
+          <span>显示隐藏文件</span>
+        </label>
+        <span class="muted" id="filesSummary"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="file-table">
+          <thead>
+            <tr>
+              <th>路径</th>
+              <th>大小</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="fileRows">
+            <tr><td colspan="3" class="empty">暂无已存档文件。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="tab-events">
+      <ul class="event-list" id="eventList">
+        <li class="empty">暂无事件记录。</li>
+      </ul>
+    </section>
+  </main>
+
+  <script type="module" src="/_ac/portal.js"></script>
+</body>
+</html>

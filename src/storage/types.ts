@@ -1,0 +1,81 @@
+export interface BlobRef {
+  key: string
+  sha256: string
+  bytes: number
+}
+
+export type SyncReason = 'periodic' | 'manual' | 'sleep' | 'idle' | 'logout' | 'shutdown' | 'migration'
+
+export interface UserManifest {
+  schemaVersion: 1
+  user: string
+  revision: number
+  updatedAt: number
+  workspaceBlob: BlobRef
+  dshStateBlob: BlobRef
+  indexBlob: BlobRef
+  nextWakeAt?: number | null
+  sandboxId?: string
+  reason: SyncReason
+}
+
+export interface WorkspaceFileEntry {
+  path: string
+  size: number
+  mtimeMs: number
+  isDotfile: boolean
+}
+
+export interface SessionToolSummary {
+  name: string
+  summary?: string
+}
+
+export interface SessionTranscriptMessage {
+  role: 'user' | 'assistant' | 'tool'
+  text: string
+  thinking?: string
+  tools?: SessionToolSummary[]
+  timestamp?: number
+}
+
+export interface SessionSummary {
+  sessionId: string
+  title: string
+  cwd: string
+  createdAt: number
+  updatedAt: number
+  messageCount: number
+  preview: string
+  messages: SessionTranscriptMessage[]
+}
+
+export interface UserIndex {
+  revision: number
+  updatedAt: number
+  files: WorkspaceFileEntry[]
+  sessions: SessionSummary[]
+}
+
+export class RevisionConflictError extends Error {
+  constructor(message = 'Manifest revision conflict') {
+    super(message)
+    this.name = 'RevisionConflictError'
+  }
+}
+
+export interface StorageBackend {
+  get(key: string): Promise<Buffer | null>
+  getJson<T>(key: string): Promise<T | null>
+  /** Write bytes and verify SHA-256 by reading back from the backend. */
+  put(key: string, data: Buffer): Promise<BlobRef>
+  putJson(key: string, value: unknown): Promise<BlobRef>
+  /** Atomically advance a manifest JSON only when current revision equals expectedRevision. */
+  putManifestIfRevision(
+    manifestKey: string,
+    manifest: UserManifest,
+    expectedRevision: number,
+  ): Promise<BlobRef>
+  delete(key: string): Promise<void>
+  list(prefix: string): Promise<string[]>
+}

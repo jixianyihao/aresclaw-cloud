@@ -1,0 +1,83 @@
+# CubeSandbox v0.9.1-rc1, docker-desktop / aresclaw-cube-poc only.
+# Supply random postgres.password, redis.password and minio.rootPassword
+# separately. The namespace must also contain the cube-api-key Secret.
+placement:
+  controlPlane:
+    nodeSelector:
+      cube.tencent.com/cube-control: null
+      kubernetes.io/hostname: desktop-worker3
+cubeNode:
+  enabled: false
+cubeCubestor:
+  enabled: false
+cubeJuiceFS:
+  enabled: false
+volumeJuicefs:
+  enabled: false
+rbac:
+  create: false
+webui:
+  enabled: false
+helmTest:
+  enabled: false
+diagnostics:
+  enabled: false
+
+database:
+  driver: postgres
+mysql:
+  enabled: false
+postgres:
+  host: poc-pg
+  port: 5432
+  database: cube_mvp
+  user: cube
+redis:
+  enabled: true
+  persistence:
+    size: 1Gi
+minio:
+  enabled: true
+  persistence:
+    size: 8Gi
+
+controlPlane:
+  namespaceScoped: true
+  artifactStore:
+    s3Backed: true
+    s3AddressingStyle: path
+  master:
+    replicas: 1
+    service: {type: ClusterIP, port: 8089}
+    env:
+      - name: CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED
+        value: "true"
+  templateCenter:
+    replicas: 1
+    colocateWithMaster: false
+    scratch:
+      size: 12Gi
+  api:
+    replicas: 1
+    sandboxDomain: sandbox.ares.test
+    service: {type: ClusterIP, port: 3000}
+    env:
+      - name: CUBE_API_KEY
+        valueFrom:
+          secretKeyRef: {name: cube-api-key, key: key}
+cubeOps:
+  enabled: true
+  replicas: 1
+  defaultPausedReleaseRatio: "1"
+  service: {type: ClusterIP, port: 3010}
+  s3:
+    nodeEndpoint: http://10.81.0.1:9000
+    pathStyle: true
+cubeProxy:
+  enabled: true
+  replicas: 1
+  domain: sandbox.ares.test
+  service: {type: ClusterIP}
+  ingress:
+    enabled: false
+  configureClusterDNS: false

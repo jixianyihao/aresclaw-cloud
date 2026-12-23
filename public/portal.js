@@ -1,0 +1,313 @@
+const el = (id) => document.getElementById(id)
+
+const STATE_LABELS = {
+  sleeping: '已休眠 · 零算力',
+  waking: '正在唤醒沙盒',
+  running: '运行中',
+  syncing: '正在存档',
+  error: '异常',
+}
+
+const EVENT_LABELS = {
+  wake: '发起唤醒',
+  'sandbox-created': '创建沙盒',
+  'state-restored': '恢复存档',
+  'dsh-ready': 'DSH 已就绪',
+  'sync-ok': '存档校验完成',
+  'sync-skipped': '无变更跳过存档',
+  'sync-error': '存档失败',
+  sleep: '已保存并休眠',
+  renew: '沙盒租期续约',
+  error: '运行错误',
+}
+
+const TIMINGS = {
+  manifest: '读取存档清单',
+  create: '分配沙盒',
+  standby: '接管备用沙盒',
+  model: '连接模型代理',
+  configure: '写入模型配置',
+  envd: 'envd 准备运行环境',
+  readAndVerify: '下载与校验存档',
+  import: '传入沙盒并解压',
+  dshWait: '等待 DSH 就绪',
+  auth: 'DSH 鉴权',
+  workspace: '绑定工作区',
+  fingerprint: '文件检查',
+  total: '后端合计',
+}
+
+function timingText(elapsed) {
+  if (!elapsed) return ''
+  return Object.entries(TIMINGS)
+    .filter(([key]) => Number.isFinite(elapsed[key]))
+    .map(([key, label]) => label + ' ' + elapsed[key] + ' ms')
+    .join(' · ')
+}
+
+let currentFiles = []
+let selectedSessionId = null
+let busyAction = false
+let navigating = false
+let prepareAssets = false
+
+function esc(value) {
+  return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+}
+
+function fmtBytes(bytes) {
+  if (!Number.isFinite(bytes)) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function fmtTime(ts) {
+  if (!ts) return '—'
+  return new Date(ts).toLocaleString('zh-CN', { hour12: false })
+}
+
+function showAlert(message, kind = 'info-bar') {
+  const bar = el('alertBar')
+  bar.textContent = message
+  bar.className = `alert ${kind}`
+}
+
+function clearAlert() {
+  el('alertBar').className = 'alert hidden'
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    ...options,
+    headers: {
+      ...(options.body ? { 'content-type': 'application/json' } : {}),
+      ...options.headers,
+    },
+  })
+  if (res.status === 401) {
+    location.href = '/_ac/login'
+    throw new Error('login-required')
+  }
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status })
+  return data
+}
+
+function renderFiles() {
+  const showDot = el('showDotfiles').checked
+  const visible = showDot ? currentFiles : currentFiles.filter((f) => !f.isDotfile)
+  const hiddenCount = currentFiles.length - visible.length
+  el('filesSummary').textContent = showDot
+    ? `共 ${visible.length} 个文件`
+    : `显示 ${visible.length} 个文件（已隐藏 ${hiddenCount} 个点文件）`
+
+  const tbody = el('fileRows')
+  if (visible.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="3" class="empty">暂无匹配文件。</td></tr>'
+    return
+  }
+  tbody.innerHTML = visible
+    .map(
+      (f) => `<tr>
+        <td class="mono">${esc(f.path)}</td>
+        <td class="mono">${esc(fmtBytes(f.size))}</td>
+        <td><a class="btn btn-secondary" href="/_ac/api/files/download?path=${encodeURIComponent(f.path)}">下载</a></td>
+      </tr>`,
+    )
+    .join('')
+}
+
+async function loadSessionDetail(sessionId) {
+  selectedSessionId = sessionId
+  for (const node of document.querySelectorAll('.session-item')) {
+    node.classList.toggle('active', node.dataset.id === sessionId)
+  }
+  const view = el('transcriptView')
+  view.innerHTML = '<div class="empty">正在读取存档内容...</div>'
+  try {
+    const { session } = await api(`/_ac/api/sessions/${encodeURIComponent(sessionId)}`)
+    if (selectedSessionId !== sessionId) return
+    const header = `<div><strong>${esc(session.title)}</strong> <span class="muted">· ${esc(fmtTime(session.updatedAt))}</span></div>`
+    const body = (session.messages || [])
+      .map((m) => {
+        const tools = (m.tools || [])
+          .map((t) => `<span class="tool-tag">${esc(t.name)}${t.summary ? `: ${esc(t.summary)}` : ''}</span>`)
+          .join('')
+        const roleLabel = m.role === 'user' ? '用户' : m.role === 'assistant' ? '助手' : '工具输出'
+        return `<div class="msg ${esc(m.role)}">
+          <div class="msg-role">${roleLabel}</div>
+          ${m.text ? `<pre class="msg-body">${esc(m.text)}</pre>` : ''}
+          ${tools ? `<div class="tool-tags">${tools}</div>` : ''}
+        </div>`
+      })
+      .join('')
+    view.innerHTML = header + (body || '<div class="empty">此会话暂无可展示的文本消息。</div>')
+  } catch (err) {
+    if (selectedSessionId !== sessionId) return
+    view.innerHTML = `<div class="empty">加载失败：${esc(err.message)}</div>`
+  }
+}
+
+let legacyPortal = false
+
+async function readOverview() {
+  if (!legacyPortal) {
+    try {
+      return await api('/_ac/api/overview')
+    } catch (err) {
+      if (err.status !== 404) throw err
+      // Older running gateways can serve the new static files before the next restart.
+      legacyPortal = true
+    }
+  }
+  const [state, { sessions }, { files }] = await Promise.all([
+    api('/_ac/api/state'), api('/_ac/api/sessions'), api('/_ac/api/files'),
+  ])
+  return { ...state, sessions, files }
+}
+
+async function refresh() {
+  const state = await readOverview()
+  prepareAssets = state.webAssets === true
+
+  el('userLabel').textContent = `账号：${state.user} · 在线登录：${state.activeSessions}`
+  const sb = state.sandbox
+  const pill = el('sandboxPill')
+  pill.textContent = STATE_LABELS[sb.state] || sb.state
+  pill.className = `status-pill ${sb.state}`
+
+  el('metricState').textContent = STATE_LABELS[sb.state] || sb.state
+  if (sb.state === 'running' && sb.idleDeadline) {
+    const remainSec = Math.max(0, Math.round((sb.idleDeadline - Date.now()) / 1000))
+    const mm = Math.floor(remainSec / 60)
+    const ss = String(remainSec % 60).padStart(2, '0')
+    el('metricIdle').textContent = `实例 ${sb.id} · 空闲倒计时 ${mm}:${ss}`
+  } else if (sb.id) {
+    el('metricIdle').textContent = `实例 ${sb.id} (${sb.provider || ''})`
+  } else {
+    el('metricIdle').textContent = '仅在进入工作区时创建实例'
+  }
+
+  const m = state.manifest
+  el('metricRevision').textContent = m ? `v${m.revision}` : '尚未存档'
+  el('metricSynced').textContent = m ? `上次保存：${fmtTime(m.updatedAt)}` : '完成首次保存后可离线查看'
+  el('metricSessions').textContent = String(m?.sessionCount ?? 0)
+  el('metricFiles').textContent = String(m?.fileCount ?? 0)
+
+  el('wakeBtn').textContent = sb.state === 'running' ? '回到云工作区 (完整 DSH)' : '进入云工作区 (完整 DSH)'
+  el('syncBtn').disabled = busyAction || sb.state !== 'running'
+  el('sleepBtn').disabled = busyAction || sb.state !== 'running'
+
+  if (sb.syncError) {
+    showAlert(`最近一次存档失败，已阻止销毁沙盒以防丢数据：${sb.syncError}`, 'error-bar')
+  }
+
+  const sessionList = el('sessionList')
+  const sessions = state.sessions || []
+  if (sessions.length === 0) {
+    sessionList.innerHTML = '<div class="empty">暂无已存档会话。</div>'
+  } else {
+    sessionList.innerHTML = sessions
+      .map(
+        (s) => `<button type="button" class="session-item ${s.sessionId === selectedSessionId ? 'active' : ''}" data-id="${esc(s.sessionId)}">
+          <span class="session-title">${esc(s.title)}</span>
+          <span class="session-meta">${esc(fmtTime(s.updatedAt))} · ${esc(s.messageCount)} 条消息</span>
+          <span class="session-preview">${esc(s.preview || '')}</span>
+        </button>`,
+      )
+      .join('')
+    for (const node of sessionList.querySelectorAll('.session-item')) {
+      node.addEventListener('click', () => loadSessionDetail(node.dataset.id))
+    }
+    if (!selectedSessionId) {
+      void loadSessionDetail(sessions[0].sessionId)
+    }
+  }
+
+  currentFiles = state.files || []
+  renderFiles()
+
+  const events = state.events || []
+  const eventList = el('eventList')
+  if (events.length === 0) {
+    eventList.innerHTML = '<li class="empty">暂无事件记录。</li>'
+  } else {
+    eventList.innerHTML = events
+      .map(
+        (ev) => `<li>
+          <span class="event-time">${esc(fmtTime(ev.at))}</span>
+          <span class="event-type">${esc(EVENT_LABELS[ev.type] || ev.type)}</span>
+          <span class="mono muted">${esc([ev.detail, timingText(ev.elapsedMs)].filter(Boolean).join(' · '))}</span>
+        </li>`,
+      )
+      .join('')
+  }
+}
+
+async function runAction(label, fn) {
+  if (busyAction) return
+  busyAction = true
+  el('wakeBtn').disabled = true
+  el('syncBtn').disabled = true
+  el('sleepBtn').disabled = true
+  showAlert(label)
+  try {
+    await fn()
+  } catch (err) {
+    showAlert(`操作失败：${err.message}`, 'error-bar')
+  } finally {
+    busyAction = false
+    el('wakeBtn').disabled = false
+    if (!navigating) await refresh().catch(() => {})
+  }
+}
+
+el('wakeBtn').addEventListener('click', () => {
+  void runAction('正在唤醒或复用云沙盒，请稍候...', async () => {
+    const pending = api('/_ac/api/wake', { method: 'POST' })
+    if (prepareAssets) {
+      // Only fetch immutable public files. The native Web page still chooses which code to execute.
+      void api('/_ac/api/web-assets').then(urls => Promise.allSettled(urls.map(async url => {
+        const response = await fetch(url, { mode: 'same-origin', cache: 'force-cache', redirect: 'error' })
+        await response.arrayBuffer()
+      }))).catch(() => { /* The browser will load missing assets with the native page. */ })
+    }
+    const res = await pending
+    location.href = res.redirect || '/'
+    navigating = true
+  })
+})
+
+el('syncBtn').addEventListener('click', () => {
+  void runAction('正在将工作区与会话同步至持久化存储...', async () => {
+    const res = await api('/_ac/api/sync', { method: 'POST' })
+    showAlert(`保存完成：版本 v${res.revision}（${res.fileCount} 个文件，${res.sessionCount} 个会话）`)
+  })
+})
+
+el('sleepBtn').addEventListener('click', () => {
+  void runAction('正在优雅停止 DSH、校验存档并回收沙盒...', async () => {
+    const res = await api('/_ac/api/sleep', { method: 'POST' })
+    showAlert(`已安全休眠，存档版本 v${res.revision}，当前零算力消耗。`)
+  })
+})
+
+el('showDotfiles').addEventListener('change', renderFiles)
+
+for (const tab of document.querySelectorAll('.tab')) {
+  tab.addEventListener('click', () => {
+    clearAlert()
+    const target = tab.dataset.tab
+    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t === tab)
+    for (const panel of ['sessions', 'files', 'events']) {
+      el(`tab-${panel}`).classList.toggle('hidden', panel !== target)
+    }
+  })
+}
+
+void refresh().catch((err) => showAlert(`加载失败：${err.message}`, 'error-bar'))
+setInterval(() => {
+  if (!busyAction) void refresh().catch(() => {})
+}, 8000)

@@ -1,0 +1,210 @@
+import { Restic } from './storage/restic.js'
+import { AgentWorker } from './agent/worker.js'
+import { AgentApi } from './agent/http.js'
+import { Clients } from './agent/auth.js'
+import { Files } from './agent/files.js'
+import { Tasks } from './agent/tasks.js'
+import { Environments, openDatabase, SandboxKeys } from './agent/db.js'
+import fs from 'node:fs'
+import path from 'node:path'
+import { loadConfig, type AppConfig } from './config.js'
+import { AccountStore } from './auth/accounts.js'
+import { loadHostDshCredentials } from './auth/host-credentials.js'
+import { SessionStore } from './auth/sessions.js'
+import { LocalFsStorage } from './storage/local-fs.js'
+import { S3Storage } from './storage/s3.js'
+import type { StorageBackend } from './storage/types.js'
+import { LocalRuntime } from './runtime/local.js'
+import { AliyunE2BRuntime } from './runtime/aliyun-e2b.js'
+import { CubeSandboxRuntime } from './runtime/cubesandbox.js'
+import type { SandboxRuntime } from './runtime/types.js'
+import { AccountSandboxPool } from './runtime/pool.js'
+import { ModelProxy, type UpstreamProviderConfig } from './proxy/model-proxy.js'
+import { createAresClawServer } from './server/app.js'
+
+function buildAccountStore(config: AppConfig): AccountStore {
+  if (config.accountsFile) {
+    return AccountStore.fromJsonFile(config.accountsFile)
+  }
+  if (config.accountsEnv) {
+    return AccountStore.fromEnvString(config.accountsEnv)
+  }
+  if (config.legacyAccountsDir) {
+    return AccountStore.fromLegacySha256Dir(config.legacyAccountsDir)
+  }
+  if (config.allowDevAccounts) {
+    const store = new AccountStore()
+    const devPass1 = process.env.ARES_DEV_PASS_DEMO1 || 'dev-demo1'
+    const devPass2 = process.env.ARES_DEV_PASS_DEMO2 || 'dev-demo2'
+    store.addPlaintextForDev('demo1', devPass1)
+    store.addPlaintextForDev('demo2', devPass2)
+    console.warn(
+      'WARN: Using local dev accounts (demo1, demo2). Set ARES_ACCOUNTS_FILE or ARES_ACCOUNTS for production.',
+    )
+    return store
+  }
+  throw new Error('No accounts configured. Set ARES_ACCOUNTS_FILE or ARES_ACCOUNTS.')
+}
+
+function buildStorage(config: AppConfig): StorageBackend {
+  if (config.storageMode === 's3') {
+    if (!config.s3) throw new Error('Missing S3 config')
+    return new S3Storage(config.s3)
+  }
+  const dir = path.join(config.dataDir, 'storage')
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  return new LocalFsStorage(dir)
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig()
+  const accounts = buildAccountStore(config)
+  const sessions = new SessionStore({
+    ttlMs: config.sessionTtlMs,
+    cookieSecure: config.cookieSecure,
+  })
+  const storage = buildStorage(config)
+  const database = await openDatabase(config.dataDir, process.env.ARES_DATABASE_URL)
+  const sandboxKeys = new SandboxKeys(database)
+
+  let modelProxy: ModelProxy | undefined
+  let runtime: SandboxRuntime
+  let configuredProviders: string[] = []
+  if (config.mode === 'aliyun-e2b') {
+    if (!config.e2b) throw new Error('Missing E2B config')
+    if (config.e2b.deepseekApiKey) configuredProviders.push('deepseek')
+    if (config.e2b.minimaxApiKey) configuredProviders.push('minimax-cn')
+    runtime = new AliyunE2BRuntime({
+      config: config.e2b,
+      ttlMs: config.sandboxTtlMs,
+      guestDir: config.guestDir,
+    })
+  } else {
+    const hostCreds = config.useHostDshCredentials ? loadHostDshCredentials() : {}
+    const deepseekKey = config.upstreamModelApiKey ?? hostCreds.DEEPSEEK_API_KEY
+    const minimaxKey = config.upstreamMinimaxApiKey ?? hostCreds.MINIMAX_CN_API_KEY
+
+    const providers: Record<string, UpstreamProviderConfig> = {}
+    if (deepseekKey) {
+      providers.deepseek = {
+        upstreamBaseUrl: config.upstreamModelBaseUrl || 'https://api.deepseek.com/anthropic',
+        upstreamApiKey: deepseekKey,
+      }
+    }
+    if (minimaxKey) {
+      providers['minimax-cn'] = {
+        upstreamBaseUrl: config.upstreamMinimaxBaseUrl || 'https://api.minimaxi.com/anthropic',
+        upstreamApiKey: minimaxKey,
+      }
+    }
+
+    let modelProxyUrl: string | undefined
+    let minimaxProxyUrl: string | undefined
+    if (Object.keys(providers).length > 0) {
+      modelProxy = new ModelProxy({ providers })
+      await modelProxy.start()
+      configuredProviders = modelProxy.listProviders()
+      if (providers.deepseek) modelProxyUrl = modelProxy.providerUrl('deepseek')
+      if (providers['minimax-cn']) minimaxProxyUrl = modelProxy.providerUrl('minimax-cn')
+    }
+    runtime = config.cube
+      ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys)
+      : new LocalRuntime({
+          dataDir: config.dataDir,
+          nodeBin: config.localNodeBin,
+          dshBin: config.localDshBin,
+          guestDir: config.guestDir,
+          maxArchiveBytes: config.maxWorkspaceArchiveBytes,
+          modelProxyUrl,
+          minimaxProxyUrl,
+          modelProxyTokenProvider: modelProxy ? (u, id) => modelProxy!.issueToken(u, id) : undefined,
+        })
+  }
+
+  const positive = (key: string, fallback: number) => {
+    const value = Number(process.env[key] ?? fallback)
+    if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid ' + key)
+    return value
+  }
+  const enabled = (user: string) => accounts.has(user)
+  const clients = Clients.fromEnvironment(enabled)
+  const environments = new Environments(database, Math.max(config.sandboxTtlMs + 60000, 300000))
+  const pool = new AccountSandboxPool({
+    restic: process.env.ARES_RESTIC_BIN ? new Restic(process.env.ARES_RESTIC_BIN) : undefined,
+    native: {
+      environments,
+      enabled,
+      earlyMs: positive('ARES_WAKE_LEAD_MS', 10000),
+      batchSize: positive('ARES_WAKE_BATCH', 10),
+    },
+    runtime,
+    storage,
+    getUserSessionState: (u) => sessions.getUserState(u),
+    idleTimeoutMs: config.idleTimeoutMs,
+    syncIntervalMs: config.syncIntervalMs,
+    renewIntervalMs: config.renewIntervalMs,
+    onSandboxDestroyed: (handle) => {
+      modelProxy?.revokeSandbox(handle.id)
+    },
+  })
+  pool.startTicker(5_000)
+  if (runtime instanceof CubeSandboxRuntime && process.env.CUBE_WARM_STANDBY === '1') runtime.startStandby()
+
+  const tasks = new Tasks(database)
+  const files = new Files(storage)
+  const batchTemplate = process.env.E2B_BATCH_TEMPLATE
+  const batchRuntime =
+    batchTemplate && config.e2b
+      ? new AliyunE2BRuntime({
+          config: { ...config.e2b, template: batchTemplate },
+          ttlMs: config.sandboxTtlMs,
+          guestDir: config.guestDir,
+        })
+      : undefined
+  const worker = new AgentWorker({
+    tasks,
+    files,
+    pool,
+    runtime,
+    batchRuntime,
+    account: (owner) => clients.account(owner),
+    revoke: (id) => modelProxy?.revokeSandbox(id),
+    concurrency: positive('ARES_RUN_CONCURRENCY', 4),
+    renewMs: config.renewIntervalMs,
+    maxRunMs: positive('ARES_MAX_RUN_MS', 3600000),
+  })
+  const agent = new AgentApi(clients, tasks, files)
+  worker.start()
+  const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent })
+  await new Promise<void>((resolve) => {
+    server.listen(config.port, config.host, () => resolve())
+  })
+  const proto = config.tlsCertPath ? 'https' : 'http'
+  const addr = server.address()
+  const actualPort = typeof addr === 'object' && addr ? addr.port : config.port
+  console.log(
+    `ARESCLAW_CLOUD_READY ${JSON.stringify({ url: `${proto}://${config.host}:${actualPort}/_ac/`, mode: config.mode, storage: config.storageMode, db: process.env.ARES_DATABASE_URL ? 'postgres' : 'sqlite', providers: configuredProviders, autoLoginUser: config.autoLoginUser ?? null })}`,
+  )
+
+  const shutdown = async () => {
+    console.log('Shutting down gracefully (flushing active sandboxes)...')
+    server.close()
+    await worker.close()
+    await pool.shutdownAll()
+    if (runtime instanceof CubeSandboxRuntime) await runtime.stopStandby().catch(() => {})
+    await database.close()
+    await modelProxy?.stop()
+    process.exit(0)
+  }
+  process.once('SIGTERM', () => {
+    void shutdown()
+  })
+  process.once('SIGINT', () => {
+    void shutdown()
+  })
+}
+
+main().catch((err) => {
+  console.error('FATAL', err instanceof Error ? err.message : String(err))
+  process.exit(1)
+})

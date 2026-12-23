@@ -1,0 +1,177 @@
+import { createHash } from 'node:crypto'
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3'
+import type { S3Config } from '../config.js'
+import { RevisionConflictError, type BlobRef, type StorageBackend, type UserManifest } from './types.js'
+
+function sha256(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+export class S3Storage implements StorageBackend {
+  private readonly client: S3Client
+  private readonly bucket: string
+  private readonly prefix: string
+
+  constructor(config: S3Config) {
+    this.bucket = config.bucket
+    this.prefix = config.prefix
+    this.client = new S3Client({
+      endpoint: config.endpoint,
+      region: config.region,
+      forcePathStyle: config.forcePathStyle,
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
+      credentials: {
+        accessKeyId: config.accessKeyId,
+        secretAccessKey: config.secretAccessKey,
+      },
+      maxAttempts: 3,
+    })
+  }
+
+  private fullKey(key: string): string {
+    const clean = key.replace(/^\/+/, '')
+    if (!clean || clean.includes('..') || clean.includes('\0')) {
+      throw new Error(`Invalid storage key: ${key}`)
+    }
+    return `${this.prefix}${clean}`
+  }
+
+  async get(key: string): Promise<Buffer | null> {
+    try {
+      const resp = await this.client.send(
+        new GetObjectCommand({ Bucket: this.bucket, Key: this.fullKey(key) }),
+      )
+      if (!resp.Body) return null
+      return Buffer.from(await resp.Body.transformToByteArray())
+    } catch (err) {
+      const name = (err as { name?: string; $metadata?: { httpStatusCode?: number } }).name
+      const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+      if (name === 'NoSuchKey' || name === 'NotFound' || status === 404) return null
+      throw err
+    }
+  }
+
+  async getJson<T>(key: string): Promise<T | null> {
+    const buf = await this.get(key)
+    if (!buf) return null
+    return JSON.parse(buf.toString('utf8')) as T
+  }
+
+  async put(key: string, data: Buffer): Promise<BlobRef> {
+    const fullKey = this.fullKey(key)
+    const expected = sha256(data)
+    await this.client.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: fullKey,
+        Body: data,
+      }),
+    )
+    const readBack = await this.get(key)
+    if (!readBack || sha256(readBack) !== expected) {
+      throw new Error(`S3 read-back SHA-256 verification failed for ${key}`)
+    }
+    return { key, sha256: expected, bytes: data.byteLength }
+  }
+
+  async putJson(key: string, value: unknown): Promise<BlobRef> {
+    return this.put(key, Buffer.from(JSON.stringify(value), 'utf8'))
+  }
+
+  async putManifestIfRevision(
+    manifestKey: string,
+    manifest: UserManifest,
+    expectedRevision: number,
+  ): Promise<BlobRef> {
+    // Write a versioned immutable manifest first, verify current revision matches, then attempt atomic swap via IfMatch when supported.
+    const fullKey = this.fullKey(manifestKey)
+    let etag: string | undefined
+    let currentRev = 0
+    try {
+      const existing = await this.client.send(
+        new GetObjectCommand({ Bucket: this.bucket, Key: fullKey }),
+      )
+      etag = existing.ETag
+      if (existing.Body) {
+        const parsed = JSON.parse(Buffer.from(await existing.Body.transformToByteArray()).toString('utf8')) as UserManifest
+        currentRev = parsed.revision ?? 0
+      }
+    } catch (err) {
+      const name = (err as { name?: string; $metadata?: { httpStatusCode?: number } }).name
+      const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+      if (name !== 'NoSuchKey' && name !== 'NotFound' && status !== 404) throw err
+    }
+
+    if (currentRev !== expectedRevision) {
+      throw new RevisionConflictError(
+        `Expected revision ${expectedRevision} for ${manifestKey}, found ${currentRev}`,
+      )
+    }
+    if (manifest.revision !== expectedRevision + 1) {
+      throw new RevisionConflictError(
+        `Next manifest revision must be ${expectedRevision + 1}, got ${manifest.revision}`,
+      )
+    }
+
+    const body = Buffer.from(JSON.stringify(manifest), 'utf8')
+    const expectedSha = sha256(body)
+    try {
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: fullKey,
+          Body: body,
+          ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' }),
+        }),
+      )
+    } catch (err) {
+      const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+      const name = (err as { name?: string }).name
+      if (status === 412 || name === 'PreconditionFailed') {
+        throw new RevisionConflictError(`S3 CAS precondition failed for ${manifestKey}`)
+      }
+      // Unconditional replacement can publish an obsolete writer after a lease handoff.
+      throw err
+    }
+    const verify = await this.get(manifestKey)
+    if (!verify || sha256(verify) !== expectedSha) {
+      throw new Error(`S3 manifest read-back verification failed for ${manifestKey}`)
+    }
+    return { key: manifestKey, sha256: expectedSha, bytes: body.byteLength }
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.client.send(
+      new DeleteObjectCommand({ Bucket: this.bucket, Key: this.fullKey(key) }),
+    )
+  }
+
+  async list(prefix: string): Promise<string[]> {
+    const fullPrefix = `${this.prefix}${prefix.replace(/^\/+/, '')}`
+    const keys: string[] = []
+    let token: string | undefined
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: fullPrefix,
+          ContinuationToken: token,
+        }),
+      )
+      for (const obj of page.Contents ?? []) {
+        if (obj.Key && obj.Key.startsWith(this.prefix)) {
+          keys.push(obj.Key.slice(this.prefix.length))
+        }
+      }
+      token = page.NextContinuationToken
+    } while (token)
+    return keys.sort()
+  }
+}

@@ -1,0 +1,320 @@
+import type { AgentApi } from '../agent/http.js'
+import { OwnerBusy } from '../agent/db.js'
+import { TaskBusy } from '../agent/native.js'
+import { loadWebAssets } from './web-assets.js'
+import fs from 'node:fs'
+import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import https from 'node:https'
+import path from 'node:path'
+import type { Duplex } from 'node:stream'
+import type { AppConfig } from '../config.js'
+import type { AccountStore } from '../auth/accounts.js'
+import { isSameOriginAllowed, type SessionStore, type UserSession } from '../auth/sessions.js'
+import type { StorageBackend } from '../storage/types.js'
+import type { AccountSandboxPool } from '../runtime/pool.js'
+import { proxyHttpToSandbox, proxyWsToSandbox } from '../proxy/reverse-proxy.js'
+import { handlePortalApi, sendJson } from './portal-api.js'
+
+export interface AppServerDeps {
+  config: AppConfig
+  accounts: AccountStore
+  sessions: SessionStore
+  storage: StorageBackend
+  agent?: AgentApi
+  pool: AccountSandboxPool
+}
+
+const PORTAL_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+function setSecurityHeaders(res: ServerResponse): void {
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Referrer-Policy', 'no-referrer')
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+}
+
+async function readFormBody(req: IncomingMessage, maxBytes = 4096): Promise<URLSearchParams> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    const buf = chunk as Buffer
+    size += buf.byteLength
+    if (size > maxBytes) throw new Error('form-too-large')
+    chunks.push(buf)
+  }
+  return new URLSearchParams(Buffer.concat(chunks).toString('utf8'))
+}
+
+function serveStaticFile(res: ServerResponse, filePath: string, contentType: string, csp?: string): void {
+  const data = fs.readFileSync(filePath)
+  const headers: http.OutgoingHttpHeaders = {
+    'content-type': contentType,
+    'content-length': String(data.byteLength),
+    'cache-control': 'no-store',
+  }
+  if (csp) headers['content-security-policy'] = csp
+  res.writeHead(200, headers)
+  res.end(data)
+}
+
+function renderLoginHtml(publicDir: string, errorMessage?: string): Buffer {
+  const raw = fs.readFileSync(path.join(publicDir, 'login.html'), 'utf8')
+  const banner = errorMessage
+    ? `<p class="error" role="alert">${errorMessage.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}</p>`
+    : ''
+  return Buffer.from(raw.replace('<!--ERROR_SLOT-->', banner), 'utf8')
+}
+
+export function createAresClawServer(deps: AppServerDeps): http.Server | https.Server {
+  const { config, accounts, sessions, storage, pool } = deps
+  const webTemplate = config.cube?.template ?? config.e2b?.template
+  const serveWebAsset = loadWebAssets(config.webAssets, webTemplate)
+  let autoSession: UserSession | undefined
+
+  const getOrRefreshAutoSession = (): UserSession | undefined => {
+    if (!config.autoLoginUser) return undefined
+    const existing = autoSession ? sessions.getByToken(autoSession.token) : undefined
+    if (existing) return existing
+    autoSession = sessions.create(config.autoLoginUser)
+    return autoSession
+  }
+
+  const resolveSession = (req: IncomingMessage): UserSession | undefined => {
+    return sessions.getFromRequest(req) ?? getOrRefreshAutoSession()
+  }
+
+  const resolveExpectedOrigin = (req: IncomingMessage): string => {
+    if (config.publicOrigin) return config.publicOrigin
+    const proto = config.tlsCertPath ? 'https' : 'http'
+    return `${proto}://${req.headers.host || `${config.host}:${config.port}`}`
+  }
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    setSecurityHeaders(res)
+    const rawUrl = req.url || '/'
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.includes('\\')) {
+      res.writeHead(400).end()
+      return
+    }
+
+    const expectedOrigin = resolveExpectedOrigin(req)
+    const url = new URL(rawUrl, expectedOrigin)
+    const { pathname } = url
+    const method = req.method || 'GET'
+
+    // Machine credentials must never enter the Web reverse proxy or fall back to an auto-login.
+    if (/^\/v1\/(agent|artifacts)(\/|$)/.test(pathname)) {
+      if (!deps.agent) return sendJson(res,404,{error:'agent-api-disabled'})
+      return deps.agent.serve(req,res,url)
+    }
+
+    // Public health endpoint (contains zero sensitive details).
+    if (pathname === '/_ac/health' && method === 'GET') {
+      sendJson(res, 200, { ok: true, mode: config.mode, storage: config.storageMode })
+      return
+    }
+
+    // Static assets needed by login/portal/DSH activity overlay.
+    if (pathname === '/_ac/portal.css' && method === 'GET') {
+      serveStaticFile(res, path.join(config.publicDir, 'portal.css'), 'text/css; charset=utf-8')
+      return
+    }
+    if (pathname === '/_ac/portal.js' && method === 'GET') {
+      serveStaticFile(res, path.join(config.publicDir, 'portal.js'), 'text/javascript; charset=utf-8')
+      return
+    }
+    if (pathname === '/_ac/activity.mjs' && method === 'GET') {
+      serveStaticFile(res, path.join(config.publicDir, 'activity.mjs'), 'text/javascript; charset=utf-8')
+      return
+    }
+    if (pathname === '/_ac/http-compat.js' && method === 'GET') {
+      serveStaticFile(res, path.join(config.publicDir, 'http-compat.js'), 'text/javascript; charset=utf-8')
+      return
+    }
+
+    // Login page & submit.
+    if (pathname === '/_ac/login' && method === 'GET') {
+      if (resolveSession(req)) {
+        res.writeHead(303, { location: '/_ac/', 'content-length': '0' }).end()
+        return
+      }
+      const html = renderLoginHtml(config.publicDir)
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': String(html.byteLength),
+        'content-security-policy': PORTAL_CSP,
+      })
+      res.end(html)
+      return
+    }
+
+    if (pathname === '/_ac/login' && method === 'POST') {
+      if (req.headers.origin && req.headers.origin !== expectedOrigin && req.headers.origin !== 'null') {
+        res.writeHead(403).end()
+        return
+      }
+      if (!/^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers['content-type'] || '')) {
+        res.writeHead(415).end()
+        return
+      }
+      const ip = req.socket.remoteAddress || 'unknown'
+      if (sessions.isRateLimited(ip)) {
+        const html = renderLoginHtml(config.publicDir, '尝试次数过多，请 1 分钟后再试')
+        res.writeHead(429, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PORTAL_CSP }).end(html)
+        return
+      }
+      const form = await readFormBody(req)
+      const user = (form.get('user') || '').trim()
+      const pass = form.get('pass') || ''
+      if (!accounts.verify(user, pass)) {
+        sessions.recordFailure(ip)
+        const html = renderLoginHtml(config.publicDir, '账号或口令有误')
+        res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PORTAL_CSP }).end(html)
+        return
+      }
+      sessions.clearFailures(ip)
+      const oldToken = sessions.readCookie(req)
+      const session = sessions.create(user, oldToken)
+      res.writeHead(303, {
+        'set-cookie': sessions.buildSetCookie(session.token),
+        'clear-site-data': '"cache", "storage"',
+        location: '/_ac/',
+        'content-length': '0',
+      })
+      res.end()
+      return
+    }
+
+    // Enforce same-origin for all remaining requests.
+    if (!isSameOriginAllowed(req, expectedOrigin)) {
+      res.writeHead(403).end()
+      return
+    }
+
+    const session = resolveSession(req)
+    if (!session) {
+      if (method === 'GET' && (pathname === '/' || pathname === '/_ac' || pathname === '/_ac/')) {
+        res.writeHead(303, { location: '/_ac/login', 'content-length': '0' }).end()
+        return
+      }
+      sendJson(res, 401, { error: 'login-required' })
+      return
+    }
+
+    if (serveWebAsset(req, res)) return
+
+    if (pathname === '/_ac/logout' && method === 'POST') {
+      const user = session.user
+      sessions.revoke(session.token)
+      if (autoSession?.token === session.token) autoSession = undefined
+      const remaining = sessions.getUserState(user).activeCount
+      if (remaining === 0) {
+        // Trigger graceful flush-and-sleep in background immediately on last logout.
+        void pool.sleep(user, 'logout').catch((err) => {
+          if (err instanceof TaskBusy) return
+          console.error('LOGOUT_SLEEP_ERROR', user, err instanceof Error ? err.message : String(err))
+        })
+      }
+      res.writeHead(303, {
+        'set-cookie': sessions.buildClearCookie(),
+        'clear-site-data': '"cache", "storage"',
+        location: config.autoLoginUser ? '/_ac/' : '/_ac/login',
+        'content-length': '0',
+      })
+      res.end()
+      return
+    }
+
+    if (pathname === '/_ac') {
+      res.writeHead(303, { location: '/_ac/', 'content-length': '0' }).end()
+      return
+    }
+    if (pathname === '/_ac/' && method === 'GET') {
+      serveStaticFile(res, path.join(config.publicDir, 'portal.html'), 'text/html; charset=utf-8', PORTAL_CSP)
+      return
+    }
+
+    if (pathname.startsWith('/_ac/api/')) {
+      const handled = await handlePortalApi(req, res, url, session.user, { pool, storage, sessions, webAssets: Boolean(webTemplate && config.webAssets) })
+      if (!handled) sendJson(res, 404, { error: 'not-found' })
+      return
+    }
+
+    if (pathname.startsWith('/_ac/')) {
+      sendJson(res, 404, { error: 'not-found' })
+      return
+    }
+
+    // All remaining routes belong to the user's running native `dsh web` sandbox.
+    const active = pool.getActive(session.user)
+    if (!active) {
+      if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+        res.writeHead(303, { location: '/_ac/', 'content-length': '0' }).end()
+        return
+      }
+      sendJson(res, 503, { error: 'sandbox-sleeping', portal: '/_ac/' })
+      return
+    }
+
+    proxyHttpToSandbox(req, res, active.handle, active.dshCookie, {
+      onActivity: (u) => { sessions.touch(u) },
+    })
+  }
+
+  const listener = (req: IncomingMessage, res: ServerResponse): void => {
+    void handleRequest(req, res).catch((err) => {
+      if (!res.headersSent && err instanceof TaskBusy) return sendJson(res,409,{ error:err.message })
+      if (!res.headersSent && err instanceof OwnerBusy) {
+        res.setHeader('Retry-After','2')
+        return sendJson(res,503,{error:err.message})
+      }
+      console.error('HTTP_ERROR', err instanceof Error ? err.message : String(err))
+      if (!res.headersSent) sendJson(res, 500, { error: 'internal-error' })
+      else res.destroy()
+    })
+  }
+
+  const server =
+    config.tlsCertPath && config.tlsKeyPath
+      ? https.createServer(
+          {
+            cert: fs.readFileSync(config.tlsCertPath),
+            key: fs.readFileSync(config.tlsKeyPath),
+            minVersion: 'TLSv1.2',
+          },
+          listener,
+        )
+      : http.createServer(listener)
+
+  server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on('error', () => socket.destroy())
+    const expectedOrigin = resolveExpectedOrigin(req)
+    const rawUrl = req.url || '/'
+    if (
+      !rawUrl.startsWith('/') ||
+      rawUrl.startsWith('//') ||
+      rawUrl.startsWith('/_ac/') ||
+      /^\/v1\/(agent|artifacts)(\/|$)/.test(rawUrl) ||
+      req.headers.upgrade?.toLowerCase() !== 'websocket' ||
+      (req.headers.origin && req.headers.origin !== expectedOrigin)
+    ) {
+      socket.destroy()
+      return
+    }
+    const session = resolveSession(req)
+    if (!session) {
+      socket.destroy()
+      return
+    }
+    const active = pool.getActive(session.user)
+    if (!active) {
+      socket.destroy()
+      return
+    }
+    proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
+      onWsCountChange: (u, delta) => { pool.adjustWsCount(u, delta) },
+    })
+  })
+
+  return server
+}

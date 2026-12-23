@@ -1,0 +1,240 @@
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { Pool } from 'pg'
+
+type Param = string | number | null
+type Row = Record<string, unknown>
+
+/** Each operation uses a single conditional statement, never a transaction around a sandbox call. */
+export interface Database {
+  rows<T extends Row>(sql: string, ...args: Param[]): Promise<T[]>
+  close(): Promise<void>
+}
+
+const schema = [
+  `CREATE TABLE IF NOT EXISTS ac_environments (
+    account TEXT PRIMARY KEY, holder TEXT, expires_ms BIGINT NOT NULL DEFAULT 0,
+    next_ms BIGINT, retry_ms BIGINT NOT NULL DEFAULT 0, revision BIGINT NOT NULL DEFAULT 0)`,
+  `CREATE INDEX IF NOT EXISTS ac_next_wake ON ac_environments (next_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_runs (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, ticket TEXT NOT NULL,
+    payload TEXT NOT NULL, state TEXT NOT NULL, schedule_id TEXT, session_id TEXT,
+    output TEXT, error TEXT, worker TEXT, created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL,
+    UNIQUE(owner,ticket))`,
+  `CREATE INDEX IF NOT EXISTS ac_run_queue ON ac_runs (state,created_ms)`,
+  `CREATE INDEX IF NOT EXISTS ac_run_owner ON ac_runs (owner,created_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_schedules (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, ticket TEXT NOT NULL, payload TEXT NOT NULL,
+    state TEXT NOT NULL, next_ms BIGINT, created_ms BIGINT NOT NULL, UNIQUE(owner,ticket))`,
+  `CREATE INDEX IF NOT EXISTS ac_next_schedule ON ac_schedules (state,next_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_sandbox_keys (
+    sandbox_id TEXT PRIMARY KEY, account TEXT NOT NULL, provider TEXT NOT NULL,
+    cube_sandbox_id TEXT, envd_token TEXT NOT NULL,
+    created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL, revoked_ms BIGINT)`,
+  `CREATE INDEX IF NOT EXISTS ac_sandbox_keys_account ON ac_sandbox_keys (account,created_ms)`,
+]
+
+export async function openDatabase(dir: string, url?: string): Promise<Database> {
+  let db: Database
+  if (url) {
+    const pg = new Pool({
+      connectionString: url,
+      max: 10,
+      connectionTimeoutMillis: 5000,
+      statement_timeout: 10000,
+    })
+    pg.on('error', () => console.error('AGENT_DB_CONNECTION_LOST'))
+    db = {
+      async rows<T extends Row>(sql: string, ...args: Param[]) {
+        let index = 0
+        const q = sql
+          .replaceAll('?', () => '$' + ++index)
+          .replaceAll('db_now_ms()', '(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint')
+        return (await pg.query<T>(q, args)).rows
+      },
+      close: () => pg.end(),
+    }
+  } else {
+    const { DatabaseSync } = await import('node:sqlite')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const sqlite = new DatabaseSync(join(dir, 'agent.db'))
+    sqlite.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
+    db = {
+      async rows<T extends Row>(sql: string, ...args: Param[]) {
+        const q = sql.replaceAll('db_now_ms()', "CAST(unixepoch('subsec')*1000 AS INTEGER)")
+        return sqlite.prepare(q).all(...args) as T[]
+      },
+      async close() {
+        sqlite.close()
+      },
+    }
+  }
+  try {
+    for (const statement of schema) await db.rows(statement)
+    return db
+  } catch (error) {
+    await db.close()
+    throw error
+  }
+}
+
+export class OwnerBusy extends Error {
+  constructor() {
+    super('environment-owned-by-another-worker')
+  }
+}
+
+export interface Ownership {
+  check(): Promise<void>
+  reserveAlarm(nextMs: number): Promise<void>
+  checkpoint(nextMs: number | null, revision: number): Promise<void>
+  release(): Promise<void>
+}
+
+/** A random generation is never reused, including when one gateway reopens the same account. */
+export class Environments {
+  constructor(
+    readonly db: Database,
+    readonly ttlMs: number,
+  ) {}
+
+  async acquire(account: string): Promise<Ownership> {
+    const holder = randomUUID()
+    const clock = 'db_now_ms()'
+    const acquired = await this.db.rows(
+      `INSERT INTO ac_environments(account,holder,expires_ms) VALUES(?,?,${clock} + ?)
+       ON CONFLICT(account) DO UPDATE SET holder=excluded.holder,expires_ms=excluded.expires_ms
+       WHERE ac_environments.expires_ms <= ${clock} RETURNING account`,
+      account,
+      holder,
+      this.ttlMs,
+    )
+    if (!acquired.length) throw new OwnerBusy()
+    return {
+      check: async () => {
+        const ok = await this.db.rows(
+          `UPDATE ac_environments SET expires_ms=${clock} + ? WHERE account=? AND holder=?
+           AND expires_ms>${clock} RETURNING account`,
+          this.ttlMs,
+          account,
+          holder,
+        )
+        if (!ok.length) throw new Error('environment-lease-lost')
+      },
+      // If a writer dies after publishing the manifest, the earlier wake remains discoverable.
+      // An abandoned candidate can wake the old revision early. Only DSH can deliver its tasks.
+      reserveAlarm: async (nextMs) => {
+        const ok = await this.db.rows(
+          `UPDATE ac_environments SET next_ms=CASE WHEN next_ms IS NULL OR next_ms>? THEN ? ELSE next_ms END,
+            retry_ms=0, expires_ms=${clock}+? WHERE account=? AND holder=? AND expires_ms>${clock} RETURNING account`,
+          nextMs,
+          nextMs,
+          this.ttlMs,
+          account,
+          holder,
+        )
+        if (!ok.length) throw new Error('environment-lease-lost')
+      },
+      checkpoint: async (nextMs, revision) => {
+        const ok = await this.db.rows(
+          `UPDATE ac_environments SET next_ms=?,revision=?,retry_ms=0 WHERE account=? AND holder=?
+           AND expires_ms>${clock} AND revision<=? RETURNING account`,
+          nextMs,
+          revision,
+          account,
+          holder,
+          revision,
+        )
+        if (!ok.length) throw new Error('environment-checkpoint-rejected')
+      },
+      release: async () => {
+        await this.db.rows(
+          'UPDATE ac_environments SET holder=NULL,expires_ms=0 WHERE account=? AND holder=?',
+          account,
+          holder,
+        )
+      },
+    }
+  }
+
+  async due(leadMs: number, limit: number) {
+    return this.db.rows<{ account: string; next_ms: number | string }>(
+      `SELECT account,next_ms FROM ac_environments
+       WHERE next_ms<=db_now_ms()+? AND expires_ms<=db_now_ms() AND retry_ms<=db_now_ms()
+       ORDER BY next_ms LIMIT ?`,
+      leadMs,
+      limit,
+    )
+  }
+
+  async retryLater(account: string) {
+    await this.db.rows(
+      `UPDATE ac_environments SET retry_ms=db_now_ms()+30000 WHERE account=? AND expires_ms<=db_now_ms()`,
+      account,
+    )
+  }
+}
+
+export type SandboxKeyRecord = {
+  sandbox_id: string
+  account: string
+  provider: string
+  cube_sandbox_id: string | null
+  envd_token: string
+  created_ms: number | string
+  updated_ms: number | string
+  revoked_ms: number | string | null
+}
+
+/** Enterprise-managed per-sandbox envd access tokens stored in PG/SQLite for gateway control and auditability. */
+export class SandboxKeys {
+  constructor(readonly db: Database) {}
+
+  async record(entry: {
+    sandboxId: string
+    account: string
+    provider: string
+    cubeSandboxId?: string
+    envdToken: string
+  }): Promise<void> {
+    await this.db.rows(
+      `INSERT INTO ac_sandbox_keys(sandbox_id,account,provider,cube_sandbox_id,envd_token,created_ms,updated_ms,revoked_ms)
+       VALUES(?,?,?,?,?,db_now_ms(),db_now_ms(),NULL)
+       ON CONFLICT(sandbox_id) DO UPDATE SET
+         account=excluded.account,
+         cube_sandbox_id=excluded.cube_sandbox_id,
+         envd_token=excluded.envd_token,
+         updated_ms=db_now_ms(),
+         revoked_ms=NULL`,
+      entry.sandboxId,
+      entry.account,
+      entry.provider,
+      entry.cubeSandboxId ?? null,
+      entry.envdToken,
+    )
+  }
+
+  async assign(sandboxId: string, account: string): Promise<void> {
+    await this.db.rows(
+      `UPDATE ac_sandbox_keys SET account=?,updated_ms=db_now_ms() WHERE sandbox_id=? AND revoked_ms IS NULL`,
+      account,
+      sandboxId,
+    )
+  }
+
+  async revoke(sandboxId: string): Promise<void> {
+    await this.db.rows(
+      `UPDATE ac_sandbox_keys SET revoked_ms=db_now_ms(),updated_ms=db_now_ms() WHERE sandbox_id=? AND revoked_ms IS NULL`,
+      sandboxId,
+    )
+  }
+
+  async getActive(sandboxId: string): Promise<SandboxKeyRecord | null> {
+    const rows = await this.db.rows<SandboxKeyRecord>(
+      `SELECT * FROM ac_sandbox_keys WHERE sandbox_id=? AND revoked_ms IS NULL`,
+      sandboxId,
+    )
+    return rows[0] ?? null
+  }
+}

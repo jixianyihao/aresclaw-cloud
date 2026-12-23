@@ -1,0 +1,33 @@
+{
+  "name": "aresclaw-cloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test test/*.test.ts",
+    "verify:local": "tsx scripts/verify-local-e2e.ts",
+    "verify:aliyun": "tsx scripts/verify-aliyun-e2b.ts",
+    "verify:services": "sh scripts/verify-services.sh",
+    "setup:local": "npm install --prefix template --no-audit --no-fund"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.950.0",
+    "cron-parser": "^5.11.0",
+    "e2b": "^2.7.0",
+    "jose": "^6.3.1",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.0"
+  }
+}

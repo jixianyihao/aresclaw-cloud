@@ -1,0 +1,71 @@
+AresClaw / OpenAgentCore · 本地验证记录
+OpenAgentCore e6788d1ded0bffa1efde9c7f5d55691e0a04252f
+来源为原仓库的临时副本，按顶层测试函数去重。定时投递采用 Go HTTP 测试服务器、临时 PostgreSQL 及 OpenAI Python 3.45.0。部分 Runtime 使用测试替身，无真实模型调用。
+共通过 20 项指定测试，并非上游全量回归。
+
+Go 1.26.12 · 规则和投递单元测试（7）
+  PASS  TestOccurrence
+  PASS  TestPauseResume
+  PASS  TestApply
+  PASS  TestParseScheduleRejects
+  PASS  TestScheduleNext
+  PASS  TestWildcardKeepsRepeatedHour
+  PASS  TestAutomationDeliveryRetriesTemporaryErrors
+
+PostgreSQL 13.1 · 计划入库与完成（1）
+  PASS  TestAutomationRecordingAndSettlement
+
+PostgreSQL 13.1 · SDK、API、Worker、产物和并发创建（6）
+  PASS  TestAutomationsOfficialClient
+  PASS  TestEnvironmentAdmissionWaitsForPreparedClaimAndRetainsRetry
+  PASS  TestExecutionWorkerAdmissionBindingAndRecovery
+  PASS  TestSessionArtifactListEnvelopeAndEnvironmentFilterPostgres
+  PASS  TestSessionArtifactsOfficialClientPostgres
+  PASS  TestConcurrentSessionCreationIsIdempotent
+
+PostgreSQL 13.1 · 项目隔离、挂载和写入审计（4）
+初跑中另两项故障测试因 PostgreSQL 13.1 缺少 pg_terminate_backend(pid,timeout) 未能执行，详见下一组。
+  PASS  TestStandaloneEnvironmentOfficialClientPostgres
+  PASS  TestStandaloneEnvironmentListIsScopedToItsCreatorPostgres
+  PASS  TestEventsWriteAuditAdmissionAndReplay
+  PASS  TestSessionsPersistAndStayTenantScoped
+
+PostgreSQL 16 · 两项执行租约丢失场景重跑（2）
+  PASS  TestExecutionLeaseLossFencesAllLifecycleWrites
+  PASS  TestWorkerLeaseLossLeavesUncertainWorkForSuccessor
+
+Python SDK 访问的 10 个定时任务操作，按方法和路径归并，仅列成功响应
+  DELETE /v1/agents/automations/{automation_id}  200
+  GET /v1/agents/automations  200
+  GET /v1/agents/automations/{automation_id}  200
+  GET /v1/agents/automations/{automation_id}/invocations  200
+  GET /v1/agents/automations/{automation_id}/invocations/{invocation_id}  200
+  POST /v1/agents/automations  201
+  POST /v1/agents/automations/{automation_id}  200
+  POST /v1/agents/automations/{automation_id}/invocations  200
+  POST /v1/agents/automations/{automation_id}/pause  200
+  POST /v1/agents/automations/{automation_id}/resume  200
+
+DSH A · 实例错过执行时刻后由测试程序模拟手动唤醒
+原版 DSH Web 0.3.0-rc.2、本地开发运行时、临时本地归档和模拟模型。时间为测试记录，不代表云端 SLA。
+STEP_1_LOGIN_PORTAL_OK
+STEP_2_BRIDGE_AUTH_AND_WAKE_OK local-[test]
+STEP_3_PROXY_HTML_AND_WS_101_OK
+created active 2026-12-22T06:21:04.196Z
+past due sleeping host calls 0
+delivery after wake ended 2026-12-22T06:21:04.196Z 2026-12-22T06:21:07.229Z correct session true mock model called 1
+LOCAL_E2E_OK
+
+DSH B · 用户退出，测试程序提前 4.5 秒请求创建新实例
+原版 DSH Web 0.3.0-rc.2、本地开发运行时、临时本地归档和模拟模型。时间为测试记录，不代表云端 SLA。
+STEP_1_LOGIN_PORTAL_OK
+STEP_2_BRIDGE_AUTH_AND_WAKE_OK local-[test]
+STEP_3_PROXY_HTML_AND_WS_101_OK
+created active 2026-12-22T06:28:08.398Z
+before alarm, zero user logins, first instance destroyed
+new instance ready, milliseconds before due 2443
+target ended delivery delay ms 71 inbox deliveries 1 mock requests 1 logins 0
+after task, gateway recycled instance
+LOCAL_E2E_OK
+
+验证范围不包括阿里云冷启动、19444 线上定时任务、真实 DSH 适配器、真实发送、集群负载和外部业务的恰好一次执行。

@@ -1,0 +1,75 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ac-gateway
+  namespace: aresclaw-cube-poc
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: ac-gateway}
+  template:
+    metadata:
+      labels: {app: ac-gateway}
+      annotations: {aresclaw/build: RELEASE_ID}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {kubernetes.io/hostname: desktop-worker3}
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: gateway
+          image: node:24.22.3-bookworm-slim
+          workingDir: /srv/app/current
+          command: ["node", "dist/index.js"]
+          ports: [{name: web, containerPort: 4318}]
+          readinessProbe:
+            httpGet: {path: /_ac/login, port: web}
+            periodSeconds: 3
+          env:
+            - {name: ARES_MODE, value: cubesandbox}
+            - {name: CUBE_TEMPLATE, value: ac-dsh-warm}
+            - {name: CUBE_WARM_STANDBY, value: '1'}
+            - {name: ARES_WEB_ASSETS, value: /srv/app/current/web-assets}
+            - {name: ARES_HOST, value: 0.0.0.0}
+            - {name: ARES_PUBLIC_ORIGIN, value: 'http://127.0.0.1:14318'}
+            - {name: ARES_STORAGE_MODE, value: s3}
+            - {name: ARES_DATA_DIR, value: /srv/data}
+            - {name: ARES_SANDBOX_TTL_MS, value: '360000'}
+            - {name: S3_BUCKET, value: ac-poc-archives}
+            - {name: S3_PREFIX, value: runs/gateway/}
+            - {name: S3_ENDPOINT, value: 'http://ac-cube-minio:9000'}
+            - {name: S3_ACCESS_KEY, value: ac-check}
+            - name: ARES_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: ac-gateway-db, key: url}
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef: {name: ac-check, key: password}
+            - name: CUBE_API_KEY
+              valueFrom:
+                secretKeyRef: {name: cube-api-key, key: key}
+            - name: ARES_ACCOUNTS
+              valueFrom:
+                secretKeyRef: {name: ac-web-users, key: accounts}
+            - name: MINIMAX_CN_API_KEY
+              valueFrom:
+                secretKeyRef: {name: ac-web-minimax, key: key}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: store, mountPath: /srv/app, subPath: app, readOnly: true}
+            - {name: store, mountPath: /srv/data, subPath: data}
+      volumes:
+        - name: store
+          persistentVolumeClaim: {claimName: ac-gateway}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ac-gateway
+  namespace: aresclaw-cube-poc
+spec:
+  selector: {app: ac-gateway}
+  ports: [{port: 4318, targetPort: web}]

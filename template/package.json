@@ -1,0 +1,8 @@
+{
+  "name": "aresclaw-dsh-guest",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.3"
+  }
+}
