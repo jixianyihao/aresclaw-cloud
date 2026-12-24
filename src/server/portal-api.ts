@@ -1,6 +1,7 @@
 import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SessionStore } from '../auth/sessions.js'
+import type { WebGrant } from '../auth/web-oauth.js'
 import { extractFileFromTarZst, normalizeArchivePath } from '../storage/archive.js'
 import type { StorageBackend, UserIndex, UserManifest } from '../storage/types.js'
 import { userManifestKey, type AccountSandboxPool } from '../runtime/pool.js'
@@ -20,6 +21,7 @@ export interface PortalApiDeps {
   pool: AccountSandboxPool
   storage: StorageBackend
   sessions: SessionStore
+  oauth?: WebGrant
   webAssets?: boolean
 }
 
@@ -162,7 +164,7 @@ export async function handlePortalApi(
 
   if (pathname === '/_ac/api/wake' && method === 'POST') {
     deps.sessions.touch(user)
-    const active = await deps.pool.wake(user)
+    const active = await deps.pool.wake(user, deps.oauth)
     sendJson(res, 200, {
       state: 'running',
       sandboxId: active.handle.id,

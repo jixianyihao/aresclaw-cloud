@@ -11,6 +11,7 @@ import { loadConfig, type AppConfig } from './config.js'
 import { AccountStore } from './auth/accounts.js'
 import { loadHostDshCredentials } from './auth/host-credentials.js'
 import { SessionStore } from './auth/sessions.js'
+import { WebOAuth } from './auth/web-oauth.js'
 import { LocalFsStorage } from './storage/local-fs.js'
 import { S3Storage } from './storage/s3.js'
 import type { StorageBackend } from './storage/types.js'
@@ -59,6 +60,7 @@ function buildStorage(config: AppConfig): StorageBackend {
 async function main(): Promise<void> {
   const config = loadConfig()
   const accounts = buildAccountStore(config)
+  const oauth = WebOAuth.fromEnvironment(config.publicOrigin, accounts)
   const sessions = new SessionStore({
     ttlMs: config.sessionTtlMs,
     cookieSecure: config.cookieSecure,
@@ -140,6 +142,7 @@ async function main(): Promise<void> {
     runtime,
     storage,
     getUserSessionState: (u) => sessions.getUserState(u),
+    activeGrant: (u) => sessions.activeGrant(u),
     idleTimeoutMs: config.idleTimeoutMs,
     syncIntervalMs: config.syncIntervalMs,
     renewIntervalMs: config.renewIntervalMs,
@@ -175,7 +178,7 @@ async function main(): Promise<void> {
   })
   const agent = new AgentApi(clients, tasks, files)
   worker.start()
-  const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent })
+  const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent, oauth })
   await new Promise<void>((resolve) => {
     server.listen(config.port, config.host, () => resolve())
   })

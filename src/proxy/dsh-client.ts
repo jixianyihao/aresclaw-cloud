@@ -10,19 +10,31 @@ export interface DshRpcError {
   message?: string
 }
 
-export async function authenticateDsh(handle: SandboxHandle, launchPath: string): Promise<string> {
+export class DshSessionExpired extends Error {}
+
+export async function authenticateDsh(handle: SandboxHandle, launchPath: string, accessToken?: string): Promise<string> {
   const url = handle.serviceUrl.replace(/\/+$/, '') + launchPath
+  const headers = serviceHeaders(handle)
+  if (accessToken !== undefined) {
+    // RFC 6265 cookie-octet. Preserve the token exactly, including any base64 padding.
+    if (!/^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/.test(accessToken) ||
+        new URL(url).origin !== new URL(handle.serviceUrl).origin) throw new Error('Invalid DSH SSO handshake')
+    headers.cookie = 'w3-sso=' + accessToken
+  }
   let lastError: unknown
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
       const res = await fetch(url, {
         method: 'GET',
-        headers: { ...serviceHeaders(handle) },
+        headers,
         redirect: 'manual',
         signal: AbortSignal.timeout(6_000),
       })
       const setCookies = res.headers.getSetCookie()
-      const cookie = setCookies.map((c) => c.split(';')[0]!).filter(Boolean).join('; ')
+      // A plugin may echo or clear its input. Never reuse that credential for RPC or WebSocket traffic.
+      const cookie = setCookies.map(c => c.split(';')[0]!.trim())
+        .filter(c => c && !/^w3-sso\s*=/i.test(c) && (!accessToken || !c.endsWith('=' + accessToken)))
+        .join('; ')
       await res.body?.cancel()
       if (cookie && [200, 302, 303, 307].includes(res.status)) {
         return cookie
@@ -64,6 +76,10 @@ export async function dshRpc<T = unknown>(
     signal: AbortSignal.timeout(timeoutMs),
   })
   if (!res.ok) {
+    if (res.status === 401) {
+      await res.body?.cancel()
+      throw new DshSessionExpired('DSH session expired')
+    }
     throw new Error(`DSH RPC ${method} returned HTTP ${res.status}`)
   }
   const envelope = (await res.json()) as {

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
+import type { WebGrant } from './web-oauth.js'
 
 export interface UserSession {
   token: string
@@ -8,6 +9,7 @@ export interface UserSession {
   createdAt: number
   expiresAt: number
   lastActiveAt: number
+  oauth?: WebGrant
   dshCookie?: string
   dshSandboxId?: string
 }
@@ -161,6 +163,12 @@ export class SessionStore {
       if (s.expiresAt > now) users.add(s.user)
     }
     return [...users]
+  }
+
+  activeGrant(user: string): WebGrant | undefined {
+    for (const session of this.sessions.values()) {
+      if (session.user === user && session.expiresAt > this.clock() && session.oauth) return session.oauth
+    }
   }
 
   prune(): void {

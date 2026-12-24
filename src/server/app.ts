@@ -9,6 +9,7 @@ import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import type { AppConfig } from '../config.js'
 import type { AccountStore } from '../auth/accounts.js'
+import type { WebOAuth } from '../auth/web-oauth.js'
 import { isSameOriginAllowed, type SessionStore, type UserSession } from '../auth/sessions.js'
 import type { StorageBackend } from '../storage/types.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
@@ -18,6 +19,7 @@ import { handlePortalApi, sendJson } from './portal-api.js'
 export interface AppServerDeps {
   config: AppConfig
   accounts: AccountStore
+  oauth?: WebOAuth
   sessions: SessionStore
   storage: StorageBackend
   agent?: AgentApi
@@ -66,7 +68,7 @@ function renderLoginHtml(publicDir: string, errorMessage?: string): Buffer {
 }
 
 export function createAresClawServer(deps: AppServerDeps): http.Server | https.Server {
-  const { config, accounts, sessions, storage, pool } = deps
+  const { config, accounts, sessions, storage, pool, oauth } = deps
   const webTemplate = config.cube?.template ?? config.e2b?.template
   const serveWebAsset = loadWebAssets(config.webAssets, webTemplate)
   let autoSession: UserSession | undefined
@@ -80,7 +82,9 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
   }
 
   const resolveSession = (req: IncomingMessage): UserSession | undefined => {
-    return sessions.getFromRequest(req) ?? getOrRefreshAutoSession()
+    const session = sessions.getFromRequest(req)
+    if (oauth) return session?.oauth ? session : undefined
+    return session ?? getOrRefreshAutoSession()
   }
 
   const resolveExpectedOrigin = (req: IncomingMessage): string => {
@@ -132,10 +136,31 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       return
     }
 
+    // The provider redirects across origins. Bind the code to the initiating browser before creating a session.
+    if (oauth && pathname === '/_ac/oauth/callback' && method === 'GET') {
+      try {
+        const { grant, clearCookie } = await oauth.finish(req, url)
+        const session = sessions.create(grant.user, sessions.readCookie(req))
+        session.oauth = grant
+        res.writeHead(303, {
+          'set-cookie': [clearCookie, sessions.buildSetCookie(session.token)],
+          'clear-site-data': '"cache", "storage"',
+          location: '/_ac/',
+        }).end()
+      } catch {
+        sendJson(res, 401, { error: 'oauth-login-failed' })
+      }
+      return
+    }
+
     // Login page & submit.
     if (pathname === '/_ac/login' && method === 'GET') {
       if (resolveSession(req)) {
         res.writeHead(303, { location: '/_ac/', 'content-length': '0' }).end()
+        return
+      }
+      if (oauth) {
+        await oauth.begin(res).catch(() => sendJson(res, 502, { error: 'oauth-provider-unavailable' }))
         return
       }
       const html = renderLoginHtml(config.publicDir)
@@ -149,6 +174,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     }
 
     if (pathname === '/_ac/login' && method === 'POST') {
+      if (oauth) return sendJson(res, 405, { error: 'oauth-login-required' })
       if (req.headers.origin && req.headers.origin !== expectedOrigin && req.headers.origin !== 'null') {
         res.writeHead(403).end()
         return
@@ -201,6 +227,15 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       return
     }
 
+    if (session.oauth?.expired() && pathname !== '/_ac/logout') {
+      try {
+        await session.oauth.accessToken()
+      } catch {
+        sessions.revoke(session.token)
+        res.setHeader('set-cookie', sessions.buildClearCookie())
+        return sendJson(res, 401, { error: 'login-required' })
+      }
+    }
     if (serveWebAsset(req, res)) return
 
     if (pathname === '/_ac/logout' && method === 'POST') {
@@ -218,7 +253,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       res.writeHead(303, {
         'set-cookie': sessions.buildClearCookie(),
         'clear-site-data': '"cache", "storage"',
-        location: config.autoLoginUser ? '/_ac/' : '/_ac/login',
+        location: config.autoLoginUser && !oauth ? '/_ac/' : '/_ac/login',
         'content-length': '0',
       })
       res.end()
@@ -235,7 +270,9 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     }
 
     if (pathname.startsWith('/_ac/api/')) {
-      const handled = await handlePortalApi(req, res, url, session.user, { pool, storage, sessions, webAssets: Boolean(webTemplate && config.webAssets) })
+      const handled = await handlePortalApi(req, res, url, session.user, {
+        pool, storage, sessions, oauth: session.oauth, webAssets: Boolean(webTemplate && config.webAssets),
+      })
       if (!handled) sendJson(res, 404, { error: 'not-found' })
       return
     }
@@ -246,7 +283,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     }
 
     // All remaining routes belong to the user's running native `dsh web` sandbox.
-    const active = pool.getActive(session.user)
+    const active = pool.getActive(session.user, session.oauth)
     if (!active) {
       if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
         res.writeHead(303, { location: '/_ac/', 'content-length': '0' }).end()
@@ -258,6 +295,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
 
     proxyHttpToSandbox(req, res, active.handle, active.dshCookie, {
       onActivity: (u) => { sessions.touch(u) },
+      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie),
     })
   }
 
@@ -302,17 +340,18 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       return
     }
     const session = resolveSession(req)
-    if (!session) {
+    if (!session || session.oauth?.expired()) {
       socket.destroy()
       return
     }
-    const active = pool.getActive(session.user)
+    const active = pool.getActive(session.user, session.oauth)
     if (!active) {
       socket.destroy()
       return
     }
     proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
       onWsCountChange: (u, delta) => { pool.adjustWsCount(u, delta) },
+      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie),
     })
   })
 

@@ -11,6 +11,7 @@ const ACTIVITY_INJECT_TAG = '<script type="module" src="/_ac/activity.mjs"></scr
 export interface ReverseProxyCallbacks {
   onActivity?: (user: string) => void
   onWsCountChange?: (user: string, delta: number) => void
+  onUnauthorized?: () => void
 }
 
 function buildUpstreamHeaders(
@@ -103,6 +104,7 @@ export function proxyHttpToSandbox(
     req.method === 'GET' && (reqPath === '/' || reqPath === '/index.html')
 
   upstream.on('response', (upRes) => {
+    if (upRes.statusCode === 401) callbacks.onUnauthorized?.()
     const outHeaders: http.OutgoingHttpHeaders = { ...upRes.headers }
     delete outHeaders['set-cookie']
     delete outHeaders['access-control-allow-origin']
@@ -217,6 +219,7 @@ export function proxyWsToSandbox(
 
   upstream.on('error', () => socket.destroy())
   upstream.on('response', (upRes) => {
+    if (upRes.statusCode === 401) callbacks.onUnauthorized?.()
     upRes.resume()
     socket.destroy()
   })

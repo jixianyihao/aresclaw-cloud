@@ -4,7 +4,8 @@ import { OwnerBusy, type Ownership } from '../agent/db.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { inspectWorkspaceTarZst, parseDshStateTarZst } from '../storage/archive.js'
 import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
-import { authenticateDsh, ensureWorkspaceBound } from '../proxy/dsh-client.js'
+import { authenticateDsh, DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
+import type { WebGrant } from '../auth/web-oauth.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 
 export interface LifecycleEvent {
@@ -49,6 +50,7 @@ interface ActiveEntry {
   renewing?: Promise<void>
   handle: SandboxHandle
   dshCookie: string
+  webCookies: WeakMap<WebGrant, string>
   state: PoolState
   lastSyncedAt: number | null
   lastSyncReason: SyncReason | null
@@ -65,6 +67,7 @@ export interface AccountPoolOptions {
   runtime: SandboxRuntime
   storage: StorageBackend
   getUserSessionState: (user: string) => { activeCount: number; lastActiveAt: number }
+  activeGrant?: (user: string) => WebGrant | undefined
   idleTimeoutMs: number
   syncIntervalMs: number
   renewIntervalMs: number
@@ -86,6 +89,7 @@ export class AccountSandboxPool {
   private readonly runtime: SandboxRuntime
   private readonly storage: StorageBackend
   private readonly getUserSessionState: AccountPoolOptions['getUserSessionState']
+  private readonly activeGrant?: AccountPoolOptions['activeGrant']
   private readonly idleTimeoutMs: number
   private readonly syncIntervalMs: number
   private readonly renewIntervalMs: number
@@ -109,6 +113,7 @@ export class AccountSandboxPool {
     this.runtime = options.runtime
     this.storage = options.storage
     this.getUserSessionState = options.getUserSessionState
+    this.activeGrant = options.activeGrant
     this.idleTimeoutMs = options.idleTimeoutMs
     this.syncIntervalMs = options.syncIntervalMs
     this.renewIntervalMs = options.renewIntervalMs
@@ -167,10 +172,32 @@ export class AccountSandboxPool {
     }
   }
 
-  getActive(user: string): { handle: SandboxHandle; dshCookie: string } | null {
+  getActive(user: string, grant?: WebGrant): { handle: SandboxHandle; dshCookie: string } | null {
     const entry = this.entries.get(user)
-    if (!entry || entry.state !== 'running' || !entry.dshCookie) return null
-    return { handle: entry.handle, dshCookie: entry.dshCookie }
+    if (!entry || entry.state !== 'running') return null
+    const dshCookie = grant ? entry.webCookies.get(grant) : entry.dshCookie
+    return dshCookie ? { handle: entry.handle, dshCookie } : null
+  }
+
+  // A late 401 from an old request must not invalidate a newer handshake.
+  rejectWebCookie(grant: WebGrant | undefined, cookie: string): void {
+    if (!grant) return
+    const entry = this.entries.get(grant.user)
+    if (entry?.webCookies.get(grant) === cookie) entry.webCookies.delete(grant)
+  }
+
+  // The VM belongs to an account, but each web login must pass its own plugin handshake.
+  private async bindDsh(entry: ActiveEntry, grant?: WebGrant, launchPath?: string) {
+    if (!launchPath) {
+      const existing = grant ? entry.webCookies.get(grant) : entry.dshCookie
+      if (existing) return { handle: entry.handle, dshCookie: existing }
+      launchPath = (await this.control.startDshAndWait(entry.handle)).launchPath ?? undefined
+    }
+    if (!launchPath) throw new Error('DSH started without launchPath')
+    const dshCookie = await authenticateDsh(entry.handle, launchPath, await grant?.accessToken())
+    if (grant) entry.webCookies.set(grant, dshCookie)
+    entry.dshCookie = dshCookie
+    return { handle: entry.handle, dshCookie }
   }
 
   adjustWsCount(user: string, delta: number): void {
@@ -248,12 +275,13 @@ export class AccountSandboxPool {
     return archive
   }
 
-  async wake(user: string): Promise<{ handle: SandboxHandle; dshCookie: string }> {
+  async wake(user: string, grant?: WebGrant): Promise<{ handle: SandboxHandle; dshCookie: string }> {
+    if (grant && grant.user !== user) throw new Error('OAuth account mismatch')
     return this.withUserLock(user, async () => {
       const existing = this.entries.get(user)
       if (existing && existing.state === 'running') {
         await existing.owner?.check()
-        return { handle: existing.handle, dshCookie: existing.dshCookie }
+        return this.bindDsh(existing, grant)
       }
       if (existing?.paused && this.runtime.connect) {
         await existing.renewing
@@ -267,7 +295,15 @@ export class AccountSandboxPool {
             // The previous launch promise stays resolved across a pause. Probe DSH
             // with the original cookie instead of restarting or logging in again.
             const connected = this.clock()
-            await hasNativeWork(existing)
+            let active = await this.bindDsh(existing, grant)
+            try {
+              await hasNativeWork(active)
+            } catch (error) {
+              if (!grant || !(error instanceof DshSessionExpired)) throw error
+              existing.webCookies.delete(grant)
+              active = await this.bindDsh(existing, grant)
+              await hasNativeWork(active)
+            }
             elapsed.dshProbe = this.clock() - connected
             await existing.owner?.check()
             existing.paused = undefined
@@ -276,7 +312,7 @@ export class AccountSandboxPool {
             existing.lastSyncAttemptAt = this.clock()
             elapsed.total = this.clock() - began
             this.emit(user, 'sandbox-resumed', existing.handle.id, elapsed)
-            return { handle: existing.handle, dshCookie: existing.dshCookie }
+            return active
           }
         } catch (error) {
           // A capacity conflict or transient transport failure must not fork the workspace.
@@ -313,6 +349,7 @@ export class AccountSandboxPool {
         protectUntil: 0,
         handle,
         dshCookie: '',
+        webCookies: new WeakMap(),
         state: 'waking',
         lastSyncedAt: manifest?.updatedAt ?? null,
         lastSyncReason: manifest?.reason ?? null,
@@ -357,7 +394,7 @@ export class AccountSandboxPool {
         const envdMs = handle.startupMs?.envd ?? 0
         if (envdMs) elapsed.envd = envdMs
         elapsed.dshWait = Math.max(0, ready - starting - envdMs)
-        const dshCookie = await authenticateDsh(handle, readyState.launchPath)
+        const { dshCookie } = await this.bindDsh(entry, grant, readyState.launchPath)
         const authenticated = this.clock()
         elapsed.auth = authenticated - ready
         await ensureWorkspaceBound(handle, dshCookie, '我的云空间')
@@ -366,7 +403,6 @@ export class AccountSandboxPool {
 
         const fp = manifest ? await this.control.fingerprint(handle).catch(() => null) : null
         await owner?.check()
-        entry.dshCookie = dshCookie
         entry.state = 'running'
         entry.lastFingerprint = manifest ? (fp?.fingerprint ?? null) : null
         entry.lastSyncAttemptAt = this.clock()
@@ -542,9 +578,9 @@ export class AccountSandboxPool {
         if (entry.state === 'running') throw err
         try {
           const restarted = await this.control.startDshAndWait(entry.handle)
-          if (restarted.launchPath) {
-            entry.dshCookie = await authenticateDsh(entry.handle, restarted.launchPath)
-          }
+          if (!restarted.launchPath) throw new Error('DSH restarted without launchPath')
+          entry.webCookies = new WeakMap()
+          await this.bindDsh(entry, this.activeGrant?.(user), restarted.launchPath)
           entry.state = 'running'
         } catch (restartErr) {
           entry.state = 'error'
