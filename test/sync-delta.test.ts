@@ -69,7 +69,7 @@ it('only exports changed archive groups, repairs lost objects, and includes fina
       return { id: 'vm-' + user, user, provider: 'cubesandbox', cubeSandboxId: 'box-' + user, serviceUrl: url,
         serviceToken: 'fixture', workDir: project, dshHome: home, createdAt: 1, renewedAt: 1 }
     },
-    async destroy() {}, async extend() { return true }, async isAlive() { return true },
+    async destroy() {}, async extend() { return true },
     control: {
       async startDshAndWait() { return { dshPid: 22, launchPath: '/?token=x' } },
       async stopDsh() { await rm(log, { force: true }) },

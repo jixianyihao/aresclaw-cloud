@@ -1,7 +1,4 @@
 import { serviceHeaders } from './sandbox-service.js'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import http from 'node:http'
-import https from 'node:https'
 import { randomUUID } from 'node:crypto'
 import type { SandboxHandle } from '../runtime/types.js'
 
@@ -110,17 +107,4 @@ export async function ensureWorkspaceBound(
     }).catch(() => {})
   }
   return workspaceId
-}
-
-export function forwardRawRequest(
-  req: IncomingMessage,
-  res: ServerResponse,
-  targetUrl: URL,
-  headers: Record<string, string | string[] | undefined>,
-): http.ClientRequest {
-  const transport = targetUrl.protocol === 'https:' ? https : http
-  return transport.request(targetUrl, {
-    method: req.method,
-    headers,
-  })
 }

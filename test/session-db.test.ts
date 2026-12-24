@@ -38,11 +38,11 @@ it('password sessions survive gateway restart, reuse the epoch and never persist
   const { accounts, db, restart, verifier, advance } = await fixture(t)
   const original = await restart()
   const a = await original.createPassword('user')
-  a.dshCookie = 'dsh-secret-opaque'
   advance(100)
   const b = await original.createPassword('user')
   const persisted = JSON.stringify(await db.rows('SELECT * FROM ac_web_sessions'))
-  for (const secret of [a.token, b.token, a.dshCookie, verifier, verifier.split(':')[2]!]) {
+  assert.doesNotMatch(persisted, /dsh_?(?:cookie|sandbox_?id)/i)
+  for (const secret of [a.token, b.token, verifier, verifier.split(':')[2]!]) {
     assert(!persisted.includes(secret))
   }
   const otherProcess = new AccountStore()
@@ -52,7 +52,8 @@ it('password sessions survive gateway restart, reuse the epoch and never persist
   const restored = next.getByToken(a.token)!
   assert.equal(restored.epoch, b.epoch)
   assert.equal(restored.token, a.token)
-  assert.equal(restored.dshCookie, undefined)
+  assert.ok(!Object.hasOwn(restored, 'dshCookie'))
+  assert.ok(!Object.hasOwn(restored, 'dshSandboxId'))
   assert.equal(restored.expiresAt, a.expiresAt)
   advance(901)
   assert.equal(next.getByToken(a.token), undefined)

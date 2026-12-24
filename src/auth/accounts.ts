@@ -84,10 +84,6 @@ export class AccountStore {
     return verifyPassword(password, record)
   }
 
-  listUsers(): string[] {
-    return [...this.accounts.keys()]
-  }
-
   static fromJsonFile(filePath: string): AccountStore {
     const store = new AccountStore()
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, string>

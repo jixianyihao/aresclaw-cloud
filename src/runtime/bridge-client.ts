@@ -44,20 +44,6 @@ export class BridgeClient {
     return (await res.json()) as BridgeReadyResponse
   }
 
-  async waitUntilBridgeUp(handle: SandboxHandle, timeoutMs = 30_000): Promise<BridgeReadyResponse> {
-    const deadline = Date.now() + timeoutMs
-    let lastError: unknown
-    while (Date.now() < deadline) {
-      try {
-        return await this.ready(handle, 4_000)
-      } catch (err) {
-        lastError = err
-        await new Promise((r) => setTimeout(r, 250))
-      }
-    }
-    throw new Error(`Bridge did not become reachable: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
-  }
-
   async startDshAndWait(handle: SandboxHandle, timeoutMs = 60_000): Promise<BridgeReadyResponse> {
     const startRes = await fetch(this.url(handle, '/_bridge/start-dsh?wait=1'), {
       method: 'POST',

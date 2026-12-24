@@ -70,5 +70,4 @@ export interface SandboxRuntime {
   leavePaused?(handle: SandboxHandle): void
   extend(handle: SandboxHandle): Promise<boolean>
   destroy(handle: SandboxHandle): Promise<void>
-  isAlive(handle: SandboxHandle): Promise<boolean>
 }

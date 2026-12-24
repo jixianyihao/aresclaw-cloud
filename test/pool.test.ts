@@ -86,7 +86,6 @@ describe('AccountSandboxPool', () => {
         handle.renewedAt = now
         return { connect: 123, modelReconnect: 30 }
       },
-      async isAlive() { return true },
       async extend() { extensions++; return true },
       async destroy() { destroys++ },
     }
@@ -188,9 +187,6 @@ describe('AccountSandboxPool', () => {
         async destroy() {
           if (failDestroy) throw Error('delete timeout')
           destroyed++
-        },
-        async isAlive() {
-          return true
         },
       }
 

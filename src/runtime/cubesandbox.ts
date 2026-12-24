@@ -196,7 +196,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     try {
       box = await Sandbox.create(template, {
         apiUrl: this.cfg.apiUrl, apiKey: this.cfg.apiKey, sandboxUrl: relay.sandboxUrl,
-        domain: 'sandbox.ares.test', secure: true, timeoutMs: this.ttlMs,
+        domain: 'sandbox.ares.test', timeoutMs: this.ttlMs,
         allowInternetAccess: false, network: { allowPublicTraffic: false,
           ...(this.cfg.allowOut?.length ? { allowOut: this.cfg.allowOut } : {}) },
         requestTimeoutMs: 60_000, httpVersion: '1.1', retries: 0,
@@ -467,11 +467,6 @@ export class CubeSandboxRuntime implements SandboxRuntime {
   private detach(handle: SandboxHandle) {
     this.leavePaused(handle)
     void this.keys?.revoke(handle.id).catch(() => {})
-  }
-
-  async isAlive(handle: SandboxHandle) {
-    const instance = this.active.get(handle)
-    return !!instance && await this.status(instance.box) === 200
   }
 
   async extend(handle: SandboxHandle) {

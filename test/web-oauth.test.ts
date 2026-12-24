@@ -75,7 +75,7 @@ async function setup(t: TestContext) {
       async exportArchive() { return zstdCompressSync(Buffer.alloc(1024)) },
       async importArchive() {},
     },
-    async isAlive() { return true }, async destroy() {}, async pause() { return true },
+    async destroy() {}, async pause() { return true },
     async connect() { return { connect: 1 } }, async extend() { return true },
   }
   const pool = new AccountSandboxPool({

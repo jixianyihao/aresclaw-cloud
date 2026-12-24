@@ -94,7 +94,6 @@ export class AliyunE2BRuntime implements SandboxRuntime {
         aresclawUser: user,
         aresclawMode: 'envd-direct-web',
       },
-      secure: true,
       network,
       requestTimeoutMs: 30_000,
     })
@@ -160,11 +159,5 @@ export class AliyunE2BRuntime implements SandboxRuntime {
       await new Promise((r) => setTimeout(r, 800))
     }
     throw new Error(`Failed to confirm deletion of Aliyun sandbox ${handle.id}`)
-  }
-
-  async isAlive(handle: SandboxHandle): Promise<boolean> {
-    const meta = handle.meta as unknown as AliyunSandboxMeta
-    const detail = await this.controlRequest(`/sandboxes/${encodeURIComponent(meta.sandboxId)}`).catch(() => null)
-    return Boolean(detail && detail.ok)
   }
 }

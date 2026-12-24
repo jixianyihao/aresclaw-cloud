@@ -13,8 +13,6 @@ export interface UserSession {
   expiresAt: number
   lastActiveAt: number
   oauth?: WebGrant
-  dshCookie?: string
-  dshSandboxId?: string
 }
 
 interface FailureWindow {
