@@ -45,6 +45,10 @@ export interface SandboxRuntime {
   readonly control: GuestControl
   readonly provider: SandboxProvider
   create(user: string, options: SandboxCreateOptions): Promise<SandboxHandle>
+  /** False means still running and safe to keep serving (e.g. an open exec). */
+  pause?(handle: SandboxHandle): Promise<boolean>
+  /** Null only after confirming the original sandbox no longer exists. */
+  connect?(handle: SandboxHandle): Promise<Record<string, number> | null>
   extend(handle: SandboxHandle): Promise<boolean>
   destroy(handle: SandboxHandle): Promise<void>
   isAlive(handle: SandboxHandle): Promise<boolean>

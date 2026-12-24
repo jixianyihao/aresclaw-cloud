@@ -119,7 +119,7 @@ setInterval(async () => {
     }
     if (!res.ok) return
     const data = await res.json()
-    if (data?.sandbox?.state === 'sleeping') {
+    if (['sleeping', 'paused'].includes(data?.sandbox?.state)) {
       location.href = '/_ac/'
     }
   } catch {

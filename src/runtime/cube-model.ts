@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CommandHandle, Sandbox } from 'e2b'
+import { TaskBusy } from '../agent/native.js'
 
 interface Exchange {
   path: string
@@ -13,13 +14,14 @@ interface Exchange {
 /** Carry Messages requests over the existing envd stream without granting the VM network egress. */
 export async function startCubeModel(
   box: Sandbox, guestDir: string, providerUrl: string,
-): Promise<{ baseUrl: string; close: () => void }> {
+) {
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(providerUrl)) throw Error('Invalid local model proxy')
   const ready = Promise.withResolvers<number>()
   const active = new Map<number, Exchange>()
   let proc: CommandHandle<undefined> | undefined
   let stopped = false
   let pending = ''
+  let lastRequestId = 0
   let writes = Promise.resolve()
 
   function stopCommand(command: CommandHandle<undefined>) {
@@ -38,9 +40,10 @@ export async function startCubeModel(
   // One ordered stdin stream for all callers. Each response waits for its own write
   // before reading further, so a fast model cannot build an unbounded SSE queue.
   function send(id: number, job: Exchange, frame: object) {
+    const stream = proc
     writes = writes.then(async () => {
-      if (active.get(id) === job) await proc!.sendStdin(JSON.stringify({ id, ...frame }) + '\n')
-    }).catch(close)
+      if (stream && active.get(id) === job) await stream.sendStdin(JSON.stringify({ id, ...frame }) + '\n')
+    }).catch(() => { if (proc === stream) close() })
     return writes
   }
 
@@ -83,6 +86,8 @@ export async function startCubeModel(
     if (!Number.isSafeInteger(id) || id <= 0) return close()
     const job = active.get(id)
     if (path !== undefined) {
+      // The same guest PID emits monotonically increasing IDs. Never replay a completed model call.
+      if (!job && id <= lastRequestId) return
       if (job || active.size >= 8 || typeof path !== 'string' ||
           !/^\/p\/(deepseek|minimax-cn)\/v1\/messages(?:\?[\x21-\x22\x24-\x7e]*)?$/.test(path)) return close()
       const filtered: Record<string, string> = {}
@@ -90,6 +95,7 @@ export async function startCubeModel(
         if (/^(x-api-key|authorization|content-type|accept|anthropic-version|anthropic-beta|x-deepseek-harness-[a-z-]+)$/.test(key)
             && typeof value === 'string') filtered[key] = value
       }
+      lastRequestId = id
       active.set(id, { path, headers: filtered, chunks: [], size: 0 })
     } else if (job && frame.cancel) {
       active.delete(id)
@@ -107,9 +113,18 @@ export async function startCubeModel(
   const source = readFileSync(join(guestDir, 'cube-model.mjs')).toString('base64')
   // Use -e so the program doesn't consume the stdin channel reserved for responses.
   const command = `exec /usr/bin/setpriv --no-new-privs /usr/bin/env -i /opt/node/bin/node --input-type=module -e 'import "data:text/javascript;base64,${source}"'`
-  proc = await box.commands.run(command, {
-    user: 'user', cwd: '/workspace/project', stdin: true, background: true, timeoutMs: 0, retainOutput: false,
-    onStdout(chunk) {
+  async function attach(pid?: number) {
+    // envd can emit before run/connect resolves. Only the current stream owns the parser and stdin.
+    let stream: CommandHandle<undefined> | undefined
+    let early = ''
+    function onStdout(chunk: string) {
+      if (stopped) return
+      if (!stream) {
+        early += chunk
+        if (early.length > 65536) close()
+        return
+      }
+      if (proc !== stream) return
       try {
         const lines = (pending + chunk).split('\n')
         pending = lines.pop()!
@@ -119,15 +134,56 @@ export async function startCubeModel(
           receive(line)
         }
       } catch { close() }
-    },
-  })
-  void proc.wait().then(close, close)
-  if (stopped) stopCommand(proc) // stdout can arrive before commands.run resolves.
+    }
+    const opts = { timeoutMs: 0, retainOutput: false, onStdout } as const
+    stream = pid === undefined
+      ? await box.commands.run(command, {
+        ...opts, user: 'user', cwd: '/workspace/project', stdin: true, background: true,
+      })
+      : await box.commands.connect(pid, { ...opts, requestTimeoutMs: 5000 })
+    if (stopped || (pid !== undefined && stream.pid !== pid)) {
+      await stream.disconnect()
+      throw Error('Cube model relay unavailable')
+    }
+    proc = stream
+    const ended = () => { if (proc === stream) close() }
+    void stream.wait().then(ended, ended)
+    if (early) onStdout(early)
+    return stream.pid
+  }
+
+  const pid = await attach()
+  // Serialize duplicate pause/connect requests. Failed connects leave the original PID retryable.
+  let transition = Promise.resolve()
+  function serialize(fn: () => Promise<void>) {
+    const next = transition.then(async () => {
+      if (stopped) throw Error('Cube model relay closed')
+      await fn()
+    })
+    transition = next.catch(() => {})
+    return next
+  }
+  function detach() {
+    return serialize(async () => {
+      if (!proc) return
+      if (active.size || pending) throw new TaskBusy()
+      const previous = proc
+      // Invalidate before disconnect: its wait() may reject while the guest process is still alive.
+      proc = undefined
+      await previous.disconnect()
+    })
+  }
+  function reconnect() {
+    return serialize(async () => {
+      if (!proc) await attach(pid)
+      if (stopped) throw Error('Cube model relay unavailable')
+    })
+  }
   const timeout = setTimeout(close, 15000)
   try {
     const port = await ready.promise
     if (!port || stopped) throw Error('Cube model relay unavailable')
-    return { baseUrl: `http://127.0.0.1:${port}`, close }
+    return { baseUrl: `http://127.0.0.1:${port}`, close, detach, reconnect }
   } finally {
     clearTimeout(timeout)
   }

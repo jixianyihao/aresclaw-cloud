@@ -187,7 +187,7 @@ export async function handlePortalApi(
   if (pathname === '/_ac/api/sleep' && method === 'POST') {
     const manifest = await deps.pool.sleep(user, 'sleep')
     sendJson(res, 200, {
-      state: 'sleeping',
+      state: deps.pool.getStatus(user).state,
       revision: manifest?.revision ?? 0,
       updatedAt: manifest?.updatedAt ?? null,
     })

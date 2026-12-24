@@ -117,7 +117,11 @@ export async function envdRelay(proxy: string) {
 export class CubeSandboxRuntime implements SandboxRuntime {
   readonly provider = 'cubesandbox'
   readonly control: EnvdControl
-  private readonly active = new WeakMap<SandboxHandle, { box: Sandbox; close: () => void }>()
+  private readonly active = new WeakMap<SandboxHandle, {
+    box: Sandbox
+    model?: Awaited<ReturnType<typeof startCubeModel>>
+    close: () => void
+  }>()
   private standby?: SandboxHandle
   private timer?: NodeJS.Timeout
   private preparing?: Promise<void>
@@ -257,7 +261,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         handle.startupMs.configure = Date.now() - connected
       }
       this.control.attach(handle, box, envs)
-      this.active.set(handle, { box, close: () => {
+      this.active.set(handle, { box, model, close: () => {
         model?.close()
         close()
       } })
@@ -270,12 +274,64 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     }
   }
 
-  private async status(box: Sandbox): Promise<number> {
-    const response = await fetch(this.cfg.apiUrl + '/sandboxes/' + encodeURIComponent(box.sandboxId), {
+  private inspect(box: Sandbox) {
+    return fetch(this.cfg.apiUrl + '/sandboxes/' + encodeURIComponent(box.sandboxId), {
       headers: { 'X-API-Key': this.cfg.apiKey }, signal: AbortSignal.timeout(5000), redirect: 'error',
     })
+  }
+
+  private async status(box: Sandbox): Promise<number> {
+    const response = await this.inspect(box)
     await response.body?.cancel()
     return response.status
+  }
+
+  async pause(handle: SandboxHandle) {
+    const instance = this.active.get(handle)
+    if (!instance) throw Error('Missing CubeSandbox handle')
+    const { box, model } = instance
+    await model?.detach()
+    // A 409 becomes false in the SDK. A timeout may also hide a completed pause.
+    // Confirm the VM state before publishing it or reattaching the original stream.
+    await box.pause({ requestTimeoutMs: 60_000 }).catch(() => false)
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const response = await this.inspect(box)
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw Error('CubeSandbox pause status HTTP ' + response.status)
+      }
+      const { state } = await response.json() as { state: string }
+      if (state === 'paused') return true
+      if (state === 'running') {
+        await model?.reconnect()
+        return false
+      }
+      if (state !== 'pausing') break
+      await delay(250)
+    }
+    throw Error('CubeSandbox pause unconfirmed')
+  }
+
+  async connect(handle: SandboxHandle) {
+    const instance = this.active.get(handle)
+    if (!instance) throw Error('Missing CubeSandbox handle')
+    const { box, model } = instance
+    const start = Date.now()
+    try {
+      // Reuse the original SDK object: Cube does not reissue traffic or envd tokens.
+      await box.connect({ timeoutMs: this.ttlMs, requestTimeoutMs: 60_000 })
+    } catch (error) {
+      if (await this.status(box) !== 404) throw error
+      this.detach(handle)
+      return null
+    }
+    handle.renewedAt = Date.now()
+    const elapsed: Record<string, number> = { connect: handle.renewedAt - start }
+    if (model) {
+      await model.reconnect()
+      elapsed.modelReconnect = Date.now() - handle.renewedAt
+    }
+    return elapsed
   }
 
   private detach(handle: SandboxHandle) {

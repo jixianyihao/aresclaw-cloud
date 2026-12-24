@@ -2,6 +2,7 @@ const el = (id) => document.getElementById(id)
 
 const STATE_LABELS = {
   sleeping: '已休眠 · 零算力',
+  paused: '已暂停 · 保留现场',
   waking: '正在唤醒沙盒',
   running: '运行中',
   syncing: '正在存档',
@@ -11,6 +12,8 @@ const STATE_LABELS = {
 const EVENT_LABELS = {
   wake: '发起唤醒',
   'sandbox-created': '创建沙盒',
+  'sandbox-paused': '原生暂停',
+  'sandbox-resumed': '原实例已恢复',
   'state-restored': '恢复存档',
   'dsh-ready': 'DSH 已就绪',
   'sync-ok': '存档校验完成',
@@ -23,6 +26,10 @@ const EVENT_LABELS = {
 
 const TIMINGS = {
   manifest: '读取存档清单',
+  pause: '暂停沙盒',
+  connect: '唤醒原沙盒',
+  modelReconnect: '重连模型通道',
+  dshProbe: '确认 DSH 响应',
   create: '分配沙盒',
   standby: '接管备用沙盒',
   model: '连接模型代理',
@@ -41,7 +48,7 @@ function timingText(elapsed) {
   if (!elapsed) return ''
   return Object.entries(TIMINGS)
     .filter(([key]) => Number.isFinite(elapsed[key]))
-    .map(([key, label]) => label + ' ' + elapsed[key] + ' ms')
+    .map(([key, label]) => label + ' ' + (elapsed[key] / 1000).toFixed(3) + ' 秒')
     .join(' · ')
 }
 
@@ -196,7 +203,8 @@ async function refresh() {
   el('metricSessions').textContent = String(m?.sessionCount ?? 0)
   el('metricFiles').textContent = String(m?.fileCount ?? 0)
 
-  el('wakeBtn').textContent = sb.state === 'running' ? '回到云工作区 (完整 DSH)' : '进入云工作区 (完整 DSH)'
+  el('wakeBtn').textContent = sb.state === 'paused' ? '唤醒原工作区' :
+    sb.state === 'running' ? '回到云工作区 (完整 DSH)' : '进入云工作区 (完整 DSH)'
   el('syncBtn').disabled = busyAction || sb.state !== 'running'
   el('sleepBtn').disabled = busyAction || sb.state !== 'running'
 
@@ -288,9 +296,11 @@ el('syncBtn').addEventListener('click', () => {
 })
 
 el('sleepBtn').addEventListener('click', () => {
-  void runAction('正在优雅停止 DSH、校验存档并回收沙盒...', async () => {
+  void runAction('正在保存工作区并休眠…', async () => {
     const res = await api('/_ac/api/sleep', { method: 'POST' })
-    showAlert(`已安全休眠，存档版本 v${res.revision}，当前零算力消耗。`)
+    showAlert(res.state === 'paused'
+      ? `原沙盒已暂停，工作区已保存至 v${res.revision}。唤醒后可继续对话。`
+      : `已安全休眠，存档版本 v${res.revision}，当前零算力消耗。`)
   })
 })
 
