@@ -30,7 +30,7 @@ mysql:
 postgres:
   host: poc-pg
   port: 5432
-  database: cube_mvp
+  database: aresclaw_cube
   user: cube
 redis:
   enabled: true

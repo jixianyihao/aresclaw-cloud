@@ -1,5 +1,7 @@
 # AresClaw Cloud
 
+[内网从 Git 构建并部署 K8s + CubeSandbox](deploy/intranet/FROM-GIT.md) · [DSH 插件接入](deploy/intranet/template/README.md) · [两库 SQL](deploy/intranet/sql/README.md)
+
 [Windows 快速开始、SDK 接入与验证记录](docs/implementation.md) · [架构方案](docs/final-architecture-plan.md) · [评审结论](docs/design-review.md) · [OpenAgentCore 选型](docs/sdk-evaluation.md)
 
 本项目独立于 DSH 仓库。当前实现包含 Web 网关、账号环境复用、定时唤醒、任务和产物 API、[Python SDK](sdk/aresclaw.py) 与 [TypeScript SDK](sdk/aresclaw.ts)。以下 19444 部分介绍原有灰度版。新代码尚未部署到该端口。

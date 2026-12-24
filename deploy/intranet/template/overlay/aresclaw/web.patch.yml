@@ -1,0 +1,8 @@
+# 内网 DSH 插件接入点。此文件对应沙盒 /opt/aresclaw/web.patch.yml。
+- id: connection
+  config:
+    trustedHosts: !!js ctx.webStartup.trustedHosts.concat(['directory-picker.preview.invalid'])
+- id: session-log-deepseek
+  disabled: true
+- id: deepseek-chat-import
+  disabled: true

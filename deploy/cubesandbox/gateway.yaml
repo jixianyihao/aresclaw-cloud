@@ -33,6 +33,25 @@ spec:
             - {name: ARES_WEB_ASSETS, value: /srv/app/current/web-assets}
             - {name: ARES_HOST, value: 0.0.0.0}
             - {name: ARES_PUBLIC_ORIGIN, value: 'http://127.0.0.1:14318'}
+            # Omit ac-web-oauth to keep password login. Configure all four required keys together.
+            # Register ARES_PUBLIC_ORIGIN + /_ac/oauth/callback with the issuer.
+            - name: ARES_WEB_OAUTH_ISSUER
+              valueFrom:
+                secretKeyRef: {name: ac-web-oauth, key: issuer, optional: true}
+            - name: ARES_WEB_OAUTH_CLIENT_ID
+              valueFrom:
+                secretKeyRef: {name: ac-web-oauth, key: client-id, optional: true}
+            - name: ARES_WEB_OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: {name: ac-web-oauth, key: client-secret, optional: true}
+            # users is a JSON array of {issuer, sub, user} mappings to existing accounts.
+            - name: ARES_WEB_OAUTH_USERS
+              valueFrom:
+                secretKeyRef: {name: ac-web-oauth, key: users, optional: true}
+            # Defaults to openid when omitted.
+            - name: ARES_WEB_OAUTH_SCOPE
+              valueFrom:
+                secretKeyRef: {name: ac-web-oauth, key: scope, optional: true}
             - {name: ARES_STORAGE_MODE, value: s3}
             - {name: ARES_DATA_DIR, value: /srv/data}
             - {name: ARES_SANDBOX_TTL_MS, value: '360000'}
