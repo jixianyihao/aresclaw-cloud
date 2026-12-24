@@ -3,6 +3,7 @@ import { TaskBusy, hasNativeWork, nextAlarm, type NativePolicy } from '../agent/
 import { OwnerBusy, type Ownership } from '../agent/db.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { inspectWorkspaceTarZst, parseDshStateTarZst } from '../storage/archive.js'
+import { reusableArchives, type ArchiveCheckpoint } from '../storage/reuse.js'
 import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
 import { authenticateDsh, DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
 import type { WebGrant } from '../auth/web-oauth.js'
@@ -45,7 +46,8 @@ export interface SandboxStatusView {
 
 interface ActiveEntry {
   owner?: Ownership
-  paused?: { manifest: UserManifest; checkedAt: number }
+  pendingDestroy?: { manifest: UserManifest | null }
+  paused?: { manifest: UserManifest; checkedAt: number; durable?: boolean }
   protectUntil: number
   renewing?: Promise<void>
   handle: SandboxHandle
@@ -55,7 +57,7 @@ interface ActiveEntry {
   lastSyncedAt: number | null
   lastSyncReason: SyncReason | null
   lastSyncAttemptAt: number
-  lastFingerprint: string | null
+  checkpoint?: ArchiveCheckpoint
   wsConnections: number
   syncError: string | null
   syncFailures: number
@@ -106,6 +108,8 @@ export class AccountSandboxPool {
   private readonly pins = new Map<string, number>()
   private scanning = false
   private timer: NodeJS.Timeout | null = null
+  private nextReconcile = 0
+  private reconciling?: Promise<void>
 
   constructor(options: AccountPoolOptions) {
     this.restic = options.restic
@@ -278,7 +282,11 @@ export class AccountSandboxPool {
   async wake(user: string, grant?: WebGrant): Promise<{ handle: SandboxHandle; dshCookie: string }> {
     if (grant && grant.user !== user) throw new Error('OAuth account mismatch')
     return this.withUserLock(user, async () => {
-      const existing = this.entries.get(user)
+      let existing = this.entries.get(user)
+      if (existing?.pendingDestroy) {
+        await this.finishDestroy(existing, existing.pendingDestroy.manifest)
+        existing = undefined
+      }
       if (existing && existing.state === 'running') {
         await existing.owner?.check()
         return this.bindDsh(existing, grant)
@@ -299,13 +307,16 @@ export class AccountSandboxPool {
             try {
               await hasNativeWork(active)
             } catch (error) {
-              if (!grant || !(error instanceof DshSessionExpired)) throw error
-              existing.webCookies.delete(grant)
+              if (!(error instanceof DshSessionExpired)) throw error
+              if (grant) existing.webCookies.delete(grant)
+              else existing.dshCookie = ''
               active = await this.bindDsh(existing, grant)
               await hasNativeWork(active)
             }
             elapsed.dshProbe = this.clock() - connected
             await existing.owner?.check()
+            // A lost reply after COMMIT leaves durability unknown. Clear by account + VM.
+            if (existing.owner && existing.paused.durable !== false) await this.runtime.consumePaused?.(existing.handle)
             existing.paused = undefined
             existing.state = 'running'
             existing.lastError = null
@@ -337,12 +348,17 @@ export class AccountSandboxPool {
       }
       const manifest = await this.storage.getJson<UserManifest>(userManifestKey(user)).catch(releaseOnFailure)
       const manifestRead = this.clock()
-      const handle = await this.runtime
+      if (manifest && manifest.user !== user) return releaseOnFailure(Error('Unexpected archive owner'))
+      if (owner && this.runtime.recoverPaused) await owner.check().catch(releaseOnFailure)
+      const recovered = owner && this.runtime.recoverPaused
+        ? await this.runtime.recoverPaused(user, manifest).catch(releaseOnFailure)
+        : null
+      const handle = recovered ?? await this.runtime
         .create(user, { deferStart: Boolean(manifest || owner) })
         .catch(releaseOnFailure)
       const elapsed: Record<string, number> = { manifest: manifestRead - began, ...handle.startupMs }
       const connected = this.clock()
-      this.emit(user, 'sandbox-created', `${handle.provider}:${handle.id}`)
+      if (!recovered) this.emit(user, 'sandbox-created', `${handle.provider}:${handle.id}`)
 
       const entry: ActiveEntry = {
         owner,
@@ -354,7 +370,6 @@ export class AccountSandboxPool {
         lastSyncedAt: manifest?.updatedAt ?? null,
         lastSyncReason: manifest?.reason ?? null,
         lastSyncAttemptAt: this.clock(),
-        lastFingerprint: null,
         wsConnections: 0,
         syncError: null,
         syncFailures: 0,
@@ -362,6 +377,27 @@ export class AccountSandboxPool {
         lastError: null,
       }
       this.entries.set(user, entry)
+
+      if (recovered) {
+        // Authenticate this login with the still-running DSH. Never import an archive over a resumed VM.
+        try {
+          await owner!.check()
+          const active = await this.bindDsh(entry, grant)
+          await hasNativeWork(active)
+          await owner!.check()
+          await this.runtime.consumePaused!(handle)
+          entry.state = 'running'
+          elapsed.dshProbe = this.clock() - connected
+          elapsed.total = this.clock() - began
+          this.emit(user, 'sandbox-resumed', handle.id, elapsed)
+          return active
+        } catch (error) {
+          this.entries.delete(user)
+          this.runtime.leavePaused!(handle)
+          this.emit(user, 'error', 'resume-unconfirmed')
+          return releaseOnFailure(error)
+        }
+      }
 
       try {
         if (manifest) {
@@ -401,12 +437,9 @@ export class AccountSandboxPool {
         const bound = this.clock()
         elapsed.workspace = bound - authenticated
 
-        const fp = manifest ? await this.control.fingerprint(handle).catch(() => null) : null
         await owner?.check()
         entry.state = 'running'
-        entry.lastFingerprint = manifest ? (fp?.fingerprint ?? null) : null
         entry.lastSyncAttemptAt = this.clock()
-        elapsed.fingerprint = this.clock() - bound
         elapsed.total = this.clock() - began
         this.emit(user, 'dsh-ready', `pid=${readyState.dshPid ?? 'unknown'}`, elapsed)
         return { handle, dshCookie }
@@ -438,6 +471,7 @@ export class AccountSandboxPool {
 
     await entry.owner?.check()
     const prevManifest = await this.storage.getJson<UserManifest>(userManifestKey(user))
+    if (prevManifest && prevManifest.user !== user) throw new Error('Unexpected archive owner')
     const nextWakeAt = this.native ? await nextAlarm(entry) : undefined
     if (mode !== 'live' && this.native && reason !== 'shutdown') {
       if (
@@ -447,29 +481,27 @@ export class AccountSandboxPool {
       )
         throw new TaskBusy()
     }
+    if (mode === 'stop') {
+      entry.state = 'syncing'
+      // DSH flushes its session journal during shutdown. Sample only after it exits.
+      await this.control.stopDsh(entry.handle)
+    }
     const fp = await this.control.fingerprint(entry.handle)
-    if (
-      reason === 'periodic' &&
-      prevManifest &&
-      prevManifest.nextWakeAt === nextWakeAt &&
-      entry.lastFingerprint === fp.fingerprint
-    ) {
-      this.emit(user, 'sync-skipped', `rev=${prevManifest.revision}`)
+    const reuse = prevManifest ? await reusableArchives(this.storage, prevManifest, entry.checkpoint, fp, {
+      restic: !!this.restic,
+      periodicUnchangedAlarm: reason === 'periodic' && prevManifest.nextWakeAt === nextWakeAt,
+    }) : {}
+    if (!reuse) {
+      this.emit(user, 'sync-skipped', `rev=${prevManifest!.revision}`)
       return prevManifest
     }
 
-    if (mode === 'stop') {
-      entry.state = 'syncing'
-      await this.control.stopDsh(entry.handle)
-    }
-
     const [workspaceBlobData, dshStateBlobData] = await Promise.all([
-      this.control.exportArchive(entry.handle, 'workspace'),
-      this.control.exportArchive(entry.handle, 'dsh-state'),
+      reuse.workspace ? null : this.control.exportArchive(entry.handle, 'workspace'),
+      reuse.dsh ? null : this.control.exportArchive(entry.handle, 'dsh-state'),
     ])
-
-    const files = inspectWorkspaceTarZst(workspaceBlobData)
-    const sessions = parseDshStateTarZst(dshStateBlobData)
+    const files = reuse.workspace?.files ?? inspectWorkspaceTarZst(workspaceBlobData!)
+    const sessions = reuse.dsh?.sessions ?? parseDshStateTarZst(dshStateBlobData!)
     const expectedRevision = prevManifest?.revision ?? 0
     const nextRevision = expectedRevision + 1
     const updatedAt = this.clock()
@@ -483,10 +515,10 @@ export class AccountSandboxPool {
     }
 
     const [wsRef, dshRef, indexRef] = await Promise.all([
-      this.restic
+      !workspaceBlobData ? reuse.workspace!.ref : this.restic
         ? this.restic.backup(user, workspaceBlobData)
         : this.storage.put(`${revPrefix}/workspace.tar.zst`, workspaceBlobData),
-      this.storage.put(`${revPrefix}/dsh-state.tar.zst`, dshStateBlobData),
+      dshStateBlobData ? this.storage.put(`${revPrefix}/dsh-state.tar.zst`, dshStateBlobData) : reuse.dsh!.ref,
       this.storage.putJson(`${revPrefix}/index.json`, index),
     ])
 
@@ -505,19 +537,20 @@ export class AccountSandboxPool {
 
     if (nextWakeAt != null) await entry.owner?.reserveAlarm(nextWakeAt)
     else await entry.owner?.check()
-    await this.storage.putManifestIfRevision(userManifestKey(user), manifest, expectedRevision)
+    const published = await this.storage.putManifestIfRevision(userManifestKey(user), manifest, expectedRevision)
     await entry.owner?.checkpoint(nextWakeAt ?? null, nextRevision)
 
+    entry.checkpoint = { manifestHash: published.sha256, fp }
     entry.lastSyncedAt = updatedAt
     entry.lastSyncReason = reason
-    entry.lastFingerprint = fp.fingerprint
     entry.syncError = null
     entry.syncFailures = 0
     entry.retryAfter = 0
     this.emit(
       user,
       'sync-ok',
-      `rev=${nextRevision} files=${files.length} sessions=${sessions.length} reason=${reason}`,
+      `rev=${nextRevision} files=${files.length} sessions=${sessions.length} reason=${reason}` +
+        ` workspace=${workspaceBlobData ? 'saved' : 'reused'} dsh=${dshStateBlobData ? 'saved' : 'reused'}`,
     )
     return manifest
   }
@@ -526,6 +559,7 @@ export class AccountSandboxPool {
     return this.withUserLock(user, async () => {
       const entry = this.entries.get(user)
       if (!entry) return this.storage.getJson<UserManifest>(userManifestKey(user))
+      if (entry.pendingDestroy) return entry.pendingDestroy.manifest
       if (entry.paused) return entry.paused.manifest
       try {
         return await this.syncEntry(entry, reason, 'live')
@@ -543,16 +577,35 @@ export class AccountSandboxPool {
   async sleep(user: string, reason: SyncReason = 'sleep'): Promise<UserManifest | null> {
     return this.withUserLock(user, async () => {
       const entry = this.entries.get(user)
+      if (!entry && reason === 'logout' && this.runtime.discardPaused && this.native) {
+        const owner = await this.native.environments.acquire(user)
+        try {
+          const manifest = await this.storage.getJson<UserManifest>(userManifestKey(user))
+          await owner.check()
+          if (manifest && !this.pins.has(user) && !this.getUserSessionState(user).activeCount)
+            await this.runtime.discardPaused(user, manifest)
+          return manifest
+        } finally {
+          await owner.release()
+        }
+      }
       if (!entry) return this.storage.getJson<UserManifest>(userManifestKey(user))
 
       if (this.pins.has(user) || (reason !== 'shutdown' && entry.protectUntil > this.clock())) throw new TaskBusy()
       await entry.renewing
       if (this.entries.get(user) !== entry) return this.storage.getJson<UserManifest>(userManifestKey(user))
+      if (entry.pendingDestroy) return this.finishDestroy(entry, entry.pendingDestroy.manifest)
       if (entry.paused) {
         const { manifest } = entry.paused
+        if (reason === 'shutdown' && entry.paused.durable) {
+          // A replacement gateway can obtain the lease and reconnect without a cold start.
+          this.runtime.leavePaused!(entry.handle)
+          this.entries.delete(user)
+          await entry.owner?.release()
+          return manifest
+        }
         if (reason === 'shutdown' || reason === 'logout') {
-          await this.runtime.destroy(entry.handle)
-          await this.forget(user, entry)
+          await this.finishDestroy(entry, manifest)
         }
         return manifest
       }
@@ -593,6 +646,11 @@ export class AccountSandboxPool {
         const started = this.clock()
         try {
           if (!await pause(entry.handle)) throw new TaskBusy()
+          if (entry.owner && this.runtime.savePaused && this.runtime.leavePaused && this.runtime.consumePaused) {
+            await entry.owner.check()
+            const durable = await this.runtime.savePaused(entry.handle, manifest.revision)
+            entry.paused = { manifest, checkedAt: this.clock(), durable }
+          }
         } catch (err) {
           if (err instanceof TaskBusy) {
             entry.state = 'running'
@@ -605,17 +663,34 @@ export class AccountSandboxPool {
           }
           throw err
         }
-        entry.paused = { manifest, checkedAt: this.clock() }
+        entry.paused ??= { manifest, checkedAt: this.clock() }
         entry.state = 'paused'
         this.emit(user, 'sandbox-paused', entry.handle.id, { pause: this.clock() - started })
         return manifest
       }
 
-      await this.runtime.destroy(entry.handle)
-      await this.forget(user, entry)
+      await this.finishDestroy(entry, manifest)
       this.emit(user, 'sleep', `${reason} rev=${manifest?.revision ?? 0}`)
       return manifest
     })
+  }
+
+  // The archive is committed. Retry deletion only, never export again from a stopped VM.
+  private async finishDestroy(entry: ActiveEntry, manifest: UserManifest | null) {
+    const user = entry.handle.user
+    entry.pendingDestroy = { manifest }
+    try {
+      await entry.owner?.check()
+      await this.runtime.destroy(entry.handle)
+    } catch (error) {
+      entry.state = 'error'
+      entry.lastError = 'destroy-unconfirmed'
+      entry.retryAfter = this.clock() + 5000
+      this.emit(user, 'error', entry.lastError)
+      throw error
+    }
+    await this.forget(user, entry)
+    return manifest
   }
 
   private async forget(user: string, entry: ActiveEntry) {
@@ -644,7 +719,8 @@ export class AccountSandboxPool {
       this.emit(user, 'error', 'renew-unconfirmed')
       if (error instanceof Error && error.message === 'environment-lease-lost') {
         entry.state = 'error'
-        await this.runtime.destroy(entry.handle)
+        if (entry.paused?.durable) this.runtime.leavePaused!(entry.handle)
+        else await this.runtime.destroy(entry.handle)
         this.entries.delete(user)
         this.onSandboxDestroyed?.(entry.handle)
       }
@@ -685,9 +761,38 @@ export class AccountSandboxPool {
     }
   }
 
+  private async reconcile() {
+    const lost = await this.runtime.reconcile!()
+    if (!lost.size) return
+    for (const [user, entry] of this.entries) {
+      if (!lost.has(entry.handle.id)) continue
+      await this.withUserLock(user, async () => {
+        if (this.entries.get(user) !== entry) return
+        this.runtime.leavePaused?.(entry.handle)
+        await this.forget(user, entry)
+        this.emit(user, 'error', 'sandbox-lost')
+      })
+    }
+  }
+
   async tick(): Promise<void> {
     const now = this.clock()
+    if (this.runtime.reconcile && !this.reconciling && now >= this.nextReconcile) {
+      this.nextReconcile = now + 30_000
+      this.reconciling = this.reconcile()
+        .catch(() => console.warn('SANDBOX_RECONCILE_FAILED'))
+        .finally(() => { this.reconciling = undefined })
+    }
     const work = [...this.entries].map(async ([user, entry]) => {
+      if (entry.pendingDestroy) {
+        if (!this.busyUsers.has(user) && now >= entry.retryAfter) {
+          await this.withUserLock(user, async () => {
+            if (this.entries.get(user) === entry && entry.pendingDestroy)
+              await this.finishDestroy(entry, entry.pendingDestroy.manifest)
+          }).catch(() => {}) // finishDestroy records the retry and error.
+        }
+        return
+      }
       if (entry.state === 'syncing' || entry.state === 'waking') return
       if (now - (entry.paused?.checkedAt ?? entry.handle.renewedAt) >= this.renewIntervalMs) {
         entry.renewing ??= this.renew(user, entry).finally(() => {
@@ -719,11 +824,12 @@ export class AccountSandboxPool {
         await this.sync(user, 'periodic').catch(() => {})
       }
     })
-    await Promise.all([...work, this.wakeDue()])
+    await Promise.all([...work, this.wakeDue(), this.reconciling])
   }
 
   async shutdownAll(): Promise<void> {
     this.stopTicker()
+    await this.reconciling
     const users = [...this.entries.keys()]
     await Promise.allSettled(users.map((user) => this.sleep(user, 'shutdown')))
   }

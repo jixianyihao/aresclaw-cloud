@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
+import type { SecretBox } from '../auth/seal.js'
 
 type Param = string | number | null
 type Row = Record<string, unknown>
@@ -33,6 +34,8 @@ const schema = [
     cube_sandbox_id TEXT, envd_token TEXT NOT NULL,
     created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL, revoked_ms BIGINT)`,
   `CREATE INDEX IF NOT EXISTS ac_sandbox_keys_account ON ac_sandbox_keys (account,created_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_paused_sandboxes (
+    account TEXT PRIMARY KEY, sandbox_id TEXT NOT NULL, revision BIGINT NOT NULL, sealed TEXT NOT NULL)`,
 ]
 
 export async function openDatabase(dir: string, url?: string): Promise<Database> {
@@ -189,7 +192,19 @@ export type SandboxKeyRecord = {
 
 /** Enterprise-managed per-sandbox envd access tokens stored in PG/SQLite for gateway control and auditability. */
 export class SandboxKeys {
-  constructor(readonly db: Database) {}
+  constructor(readonly db: Database, private readonly box?: SecretBox) {}
+
+  async protectExisting() {
+    if (!this.box) return
+    const rows = await this.db.rows<{sandbox_id: string; envd_token: string}>(
+      "SELECT sandbox_id, envd_token FROM ac_sandbox_keys WHERE revoked_ms IS NULL AND envd_token NOT LIKE 'v1:%'",
+    )
+    for (const row of rows) {
+      await this.db.rows('UPDATE ac_sandbox_keys SET envd_token=? WHERE sandbox_id=? AND envd_token=? AND revoked_ms IS NULL',
+        this.box.seal(row.envd_token, 'envd:' + row.sandbox_id), row.sandbox_id, row.envd_token)
+    }
+    await this.db.rows("UPDATE ac_sandbox_keys SET envd_token='' WHERE revoked_ms IS NOT NULL AND envd_token<>''")
+  }
 
   async record(entry: {
     sandboxId: string
@@ -211,7 +226,7 @@ export class SandboxKeys {
       entry.account,
       entry.provider,
       entry.cubeSandboxId ?? null,
-      entry.envdToken,
+      this.box ? this.box.seal(entry.envdToken, 'envd:' + entry.sandboxId) : entry.envdToken,
     )
   }
 
@@ -225,8 +240,14 @@ export class SandboxKeys {
 
   async revoke(sandboxId: string): Promise<void> {
     await this.db.rows(
-      `UPDATE ac_sandbox_keys SET revoked_ms=db_now_ms(),updated_ms=db_now_ms() WHERE sandbox_id=? AND revoked_ms IS NULL`,
+      `UPDATE ac_sandbox_keys SET envd_token='',revoked_ms=db_now_ms(),updated_ms=db_now_ms() WHERE sandbox_id=? AND revoked_ms IS NULL`,
       sandboxId,
+    )
+  }
+
+  activeCubeBindings() {
+    return this.db.rows<{ account: string; sandbox_id: string; cube_sandbox_id: string }>(
+      "SELECT account,sandbox_id,cube_sandbox_id FROM ac_sandbox_keys WHERE provider='cubesandbox' AND revoked_ms IS NULL AND cube_sandbox_id IS NOT NULL",
     )
   }
 
@@ -235,6 +256,10 @@ export class SandboxKeys {
       `SELECT * FROM ac_sandbox_keys WHERE sandbox_id=? AND revoked_ms IS NULL`,
       sandboxId,
     )
-    return rows[0] ?? null
+    const row = rows[0]
+    if (!row) return null
+    if (this.box) row.envd_token = this.box.open(row.envd_token, 'envd:' + sandboxId)
+    else if (row.envd_token.startsWith('v1:')) throw new Error('Missing ARES_STATE_KEY')
+    return row
   }
 }

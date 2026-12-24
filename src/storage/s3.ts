@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
@@ -64,10 +65,21 @@ export class S3Storage implements StorageBackend {
     return JSON.parse(buf.toString('utf8')) as T
   }
 
+  async matchesBlob(ref: BlobRef): Promise<boolean> {
+    if (!ref.etag) return false
+    try {
+      const obj = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: this.fullKey(ref.key) }))
+      return obj.ETag === ref.etag && obj.ContentLength === ref.bytes
+    } catch (error) {
+      if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404) return false
+      throw error
+    }
+  }
+
   async put(key: string, data: Buffer): Promise<BlobRef> {
     const fullKey = this.fullKey(key)
     const expected = sha256(data)
-    await this.client.send(
+    const result = await this.client.send(
       new PutObjectCommand({
         Bucket: this.bucket,
         Key: fullKey,
@@ -78,7 +90,7 @@ export class S3Storage implements StorageBackend {
     if (!readBack || sha256(readBack) !== expected) {
       throw new Error(`S3 read-back SHA-256 verification failed for ${key}`)
     }
-    return { key, sha256: expected, bytes: data.byteLength }
+    return { key, sha256: expected, bytes: data.byteLength, etag: result.ETag }
   }
 
   async putJson(key: string, value: unknown): Promise<BlobRef> {

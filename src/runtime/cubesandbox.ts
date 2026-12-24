@@ -7,10 +7,14 @@ import https from 'node:https'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Sandbox } from 'e2b'
 import type { SandboxKeys } from '../agent/db.js'
+import type { UserManifest } from '../storage/types.js'
+import type { ResumeStore } from './resume-store.js'
+import type { BusinessTemplates } from '../agent/templates.js'
 import type { CubeConfig } from '../config.js'
 import type { ModelProxy } from '../proxy/model-proxy.js'
 import { startCubeModel } from './cube-model.js'
 import { EnvdControl } from './envd-control.js'
+import { listCubeSandboxes } from './cube-inventory.js'
 import type { SandboxCreateOptions, SandboxHandle, SandboxRuntime } from './types.js'
 
 /** Lock guest envd immediately after VM boot so local processes cannot call localhost:49983 unauthenticated as root. */
@@ -132,8 +136,11 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     private guestDir: string,
     private proxy?: ModelProxy,
     private keys?: SandboxKeys,
+    private resumeStore?: ResumeStore,
+    private templates?: BusinessTemplates,
+    maxArchiveBytes?: number,
   ) {
-    this.control = new EnvdControl(guestDir)
+    this.control = new EnvdControl(guestDir, maxArchiveBytes)
   }
 
   // Keep one unused VM warm. No user state or model credentials are attached until checkout.
@@ -159,7 +166,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     const h = await this.allocate('')
     try {
       const { box } = this.active.get(h)!
-      this.control.attach(h, box, { RES_OPTIONS: 'attempts:0', HOME: '/tmp/ares-prime', DSH_HOME: '/tmp/ares-prime/dsh' })
+      this.control.attach(h, box, { ...this.guestEnv(), HOME: '/tmp/ares-prime', DSH_HOME: '/tmp/ares-prime/dsh' })
       await this.control.startDshAndWait(h)
       await this.control.stopDsh(h)
       this.control.detach(h)
@@ -178,14 +185,20 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     this.standby = undefined
   }
 
-  private async allocate(user: string): Promise<SandboxHandle> {
+  private guestEnv(): Record<string, string> {
+    return this.cfg.pluginMode ? {} : { RES_OPTIONS: 'attempts:0' }
+  }
+
+  private async allocate(user: string, template?: string): Promise<SandboxHandle> {
+    template ??= await this.templateFor(user)
     const relay = await envdRelay(this.cfg.proxyUrl)
     let box: Sandbox | undefined
     try {
-      box = await Sandbox.create(this.cfg.template, {
+      box = await Sandbox.create(template, {
         apiUrl: this.cfg.apiUrl, apiKey: this.cfg.apiKey, sandboxUrl: relay.sandboxUrl,
         domain: 'sandbox.ares.test', secure: true, timeoutMs: this.ttlMs,
-        allowInternetAccess: false, network: { allowPublicTraffic: false },
+        allowInternetAccess: false, network: { allowPublicTraffic: false,
+          ...(this.cfg.allowOut?.length ? { allowOut: this.cfg.allowOut } : {}) },
         requestTimeoutMs: 60_000, httpVersion: '1.1', retries: 0,
       })
       if (!box.trafficAccessToken || !/^[\w-]+$/.test(box.sandboxId)) {
@@ -200,7 +213,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         user, provider: this.provider, cubeSandboxId: box.sandboxId,
         serviceUrl: this.cfg.proxyUrl, serviceToken: box.trafficAccessToken,
         workDir: '/workspace/project', dshHome: '/home/user/.dsh-cloud',
-        createdAt, renewedAt: createdAt,
+        createdAt, renewedAt: createdAt, meta: { cubeTemplate: template },
       }
       await this.keys?.record({
         sandboxId: handle.id,
@@ -220,13 +233,14 @@ export class CubeSandboxRuntime implements SandboxRuntime {
 
   async create(user: string, _options: SandboxCreateOptions): Promise<SandboxHandle> {
     const started = Date.now()
-    const spare = this.standby
-    this.standby = undefined
+    const template = await this.templateFor(user)
+    const spare = this.standby?.meta?.cubeTemplate === template ? this.standby : undefined
+    if (spare) this.standby = undefined
     const warm = spare && await this.extend(spare).catch(async () => {
       await this.destroy(spare).catch(() => {})
       return false
     })
-    const handle = spare && warm ? spare : await this.allocate(user)
+    const handle = spare && warm ? spare : await this.allocate(user, template)
     handle.user = user
     if (spare && warm) {
       await this.keys?.assign(handle.id, user).catch(async (err) => {
@@ -239,8 +253,8 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     const { box, close } = this.active.get(handle)!
     let model: Awaited<ReturnType<typeof startCubeModel>> | undefined
     try {
-      const envs: Record<string, string> = { RES_OPTIONS: 'attempts:0' }
-      if (this.proxy) {
+      const envs = this.guestEnv()
+      if (this.proxy && !this.cfg.pluginMode) {
         model = await startCubeModel(box, this.guestDir, this.proxy.baseUrl)
         const connected = Date.now()
         handle.startupMs.model = connected - allocated
@@ -274,14 +288,123 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     }
   }
 
-  private inspect(box: Sandbox) {
+  private async templateFor(user: string) {
+    return this.templates ? this.templates.forAccount(user) : this.cfg.template
+  }
+
+  async savePaused(handle: SandboxHandle, revision: number) {
+    if (!this.resumeStore || this.proxy || !this.keys) return false
+    const { dshPid, launchPath } = await this.control.suspendedDsh(handle)
+    if (!handle.cubeSandboxId) throw Error('Missing paused VM ID')
+    await this.resumeStore.save(handle.user, handle.id, revision, {
+      cubeId: handle.cubeSandboxId, traffic: handle.serviceToken, createdAt: handle.createdAt,
+      template: String(handle.meta?.cubeTemplate ?? this.cfg.template), dshPid, launchPath,
+    })
+    return true
+  }
+
+  async recoverPaused(user: string, manifest: UserManifest | null) {
+    if (!this.resumeStore) return null
+    const record = await this.resumeStore.load(user, manifest)
+    if (!record) return null
+    if (this.proxy || !this.keys) throw Error('Incompatible CubeSandbox resume mode')
+    // Template selection applies only to creation. A paused VM keeps its original image.
+    const key = await this.keys.getActive(record.id)
+    if (!key || key.account !== user || key.provider !== this.provider ||
+        key.cube_sandbox_id !== record.cubeId || !key.envd_token) throw Error('Paused CubeSandbox credentials unavailable')
+    const relay = await envdRelay(this.cfg.proxyUrl)
+    const start = Date.now()
+    try {
+      let box: Sandbox
+      try {
+        box = await Sandbox.connect(record.cubeId, {
+          apiUrl: this.cfg.apiUrl, apiKey: this.cfg.apiKey, sandboxUrl: relay.sandboxUrl,
+          domain: 'sandbox.ares.test', timeoutMs: this.ttlMs, requestTimeoutMs: 60_000, httpVersion: '1.1', retries: 0,
+        })
+      } catch (error) {
+        if (await this.status({ sandboxId: record.cubeId }) !== 404) throw error
+        await this.resumeStore.clear(user, record.id)
+        await this.keys.revoke(record.id)
+        relay.close()
+        return null
+      }
+      if (box.sandboxId !== record.cubeId) throw Error('Wrong CubeSandbox returned by connect')
+      // Cube does not reissue the original route token. Do not call /init on a restored VM.
+      relay.attach({ sandboxId: record.cubeId, trafficAccessToken: record.traffic }, key.envd_token)
+      const handle: SandboxHandle = {
+        id: record.id, user, provider: this.provider, cubeSandboxId: record.cubeId,
+        serviceUrl: this.cfg.proxyUrl, serviceToken: record.traffic,
+        workDir: '/workspace/project', dshHome: '/home/user/.dsh-cloud',
+        createdAt: record.createdAt, renewedAt: Date.now(), meta: { cubeTemplate: record.template },
+      }
+      await this.control.rejoin(handle, box, record.dshPid, record.launchPath)
+      handle.startupMs = { connect: Date.now() - start }
+      this.active.set(handle, { box, close: relay.close })
+      return handle
+    } catch (error) {
+      relay.close()
+      throw error
+    }
+  }
+
+  async consumePaused(handle: SandboxHandle) {
+    await this.resumeStore?.clear(handle.user, handle.id)
+  }
+
+  async reconcile() {
+    const lost = new Set<string>()
+    if (!this.keys) return lost
+    const bindings = await this.keys.activeCubeBindings()
+    if (!bindings.length) return lost
+    const states = await listCubeSandboxes(this.cfg)
+    for (const binding of bindings) {
+      const { account, sandbox_id: id, cube_sandbox_id: sandboxId } = binding
+      const state = states.get(sandboxId)
+      if (state === 'running' || state === 'paused' || state === 'pausing') continue
+      // Paging can race with creation and deletion. A list gap never proves loss.
+      if (await this.status({ sandboxId }).catch(() => 0) !== 404) continue
+      await this.resumeStore?.clear(account, id)
+      await this.keys.revoke(id)
+      if (this.standby?.id === id) {
+        this.leavePaused(this.standby)
+        this.standby = undefined
+      }
+      lost.add(id)
+    }
+    return lost
+  }
+
+  // Last logout after a gateway restart, before the browser wakes the VM.
+  async discardPaused(user: string, manifest: UserManifest) {
+    if (!this.resumeStore || !this.keys) return
+    const record = await this.resumeStore.load(user, manifest)
+    if (!record) return
+    const box = { sandboxId: record.cubeId }
+    const response = await this.requestBox(box)
+    if (response.ok) {
+      const { state } = await response.json() as { state: string }
+      if (state !== 'paused') throw Error('Refusing to discard an unconfirmed pause')
+      const deleted = await this.requestBox(box, 'DELETE')
+      await deleted.body?.cancel()
+      if (!deleted.ok && deleted.status !== 404) throw Error('CubeSandbox delete HTTP ' + deleted.status)
+      await this.confirmDeletion(box)
+    } else {
+      await response.body?.cancel()
+      if (response.status !== 404) throw Error('CubeSandbox status HTTP ' + response.status)
+    }
+    await this.resumeStore.clear(user, record.id)
+    await this.keys.revoke(record.id)
+  }
+
+  private requestBox(box: Pick<Sandbox,'sandboxId'>, method: 'GET' | 'DELETE' = 'GET') {
     return fetch(this.cfg.apiUrl + '/sandboxes/' + encodeURIComponent(box.sandboxId), {
-      headers: { 'X-API-Key': this.cfg.apiKey }, signal: AbortSignal.timeout(5000), redirect: 'error',
+      method, headers: { 'X-API-Key': this.cfg.apiKey },
+      signal: AbortSignal.timeout(method === 'GET' ? 5000 : 20_000), redirect: 'error',
     })
   }
 
-  private async status(box: Sandbox): Promise<number> {
-    const response = await this.inspect(box)
+  private async status(box: Pick<Sandbox,'sandboxId'>): Promise<number> {
+    const response = await this.requestBox(box)
     await response.body?.cancel()
     return response.status
   }
@@ -295,7 +418,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     // Confirm the VM state before publishing it or reattaching the original stream.
     await box.pause({ requestTimeoutMs: 60_000 }).catch(() => false)
     for (let attempt = 0; attempt < 20; attempt++) {
-      const response = await this.inspect(box)
+      const response = await this.requestBox(box)
       if (!response.ok) {
         await response.body?.cancel()
         throw Error('CubeSandbox pause status HTTP ' + response.status)
@@ -322,6 +445,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       await box.connect({ timeoutMs: this.ttlMs, requestTimeoutMs: 60_000 })
     } catch (error) {
       if (await this.status(box) !== 404) throw error
+      await this.consumePaused(handle)
       this.detach(handle)
       return null
     }
@@ -334,10 +458,14 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     return elapsed
   }
 
-  private detach(handle: SandboxHandle) {
+  leavePaused(handle: SandboxHandle) {
     this.active.get(handle)?.close()
     this.active.delete(handle)
     this.control.detach(handle)
+  }
+
+  private detach(handle: SandboxHandle) {
+    this.leavePaused(handle)
     void this.keys?.revoke(handle.id).catch(() => {})
   }
 
@@ -364,14 +492,17 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     const instance = this.active.get(handle)
     if (!instance) return
     await instance.box.kill({ requestTimeoutMs: 20_000 }).catch(() => {})
+    await this.confirmDeletion(instance.box)
+    await this.consumePaused(handle)
+    await this.keys?.revoke(handle.id)
+    this.leavePaused(handle)
+  }
+
+  private async confirmDeletion(box: Pick<Sandbox, 'sandboxId'>) {
     for (let i = 0; i < 18; i++) {
-      if (await this.status(instance.box).catch(() => 0) === 404) {
-        await this.keys?.revoke(handle.id).catch(() => {})
-        this.detach(handle)
-        return
-      }
+      if (await this.status(box).catch(() => 0) === 404) return
       await delay(450)
     }
-    throw new Error('CubeSandbox deletion unconfirmed for ' + handle.id)
+    throw new Error('CubeSandbox deletion unconfirmed')
   }
 }

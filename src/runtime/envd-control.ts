@@ -7,7 +7,6 @@ import type { ArchiveTarget, GuestControl, SandboxHandle } from './types.js'
 export const DSH_PORT = 3081
 const NODE = '/opt/node/bin/node'
 const DSH = '/opt/dsh/node_modules/.bin/dsh'
-const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
 const guest = { user: 'user', cwd: '/workspace/project' } as const
 const cleanEnv = '/usr/bin/setpriv --no-new-privs /usr/bin/env -i HOME=/home/user PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8'
 
@@ -29,12 +28,31 @@ export class EnvdControl implements GuestControl {
   private readonly instances = new WeakMap<SandboxHandle, Instance>()
   private readonly archiveModule: string
 
-  constructor(guestDir: string) {
+  constructor(guestDir: string, private readonly maxArchiveBytes = 100 * 1024 * 1024) {
+    if (!Number.isSafeInteger(maxArchiveBytes) || maxArchiveBytes < 1) throw new Error('Invalid ARES_MAX_ARCHIVE_BYTES')
     this.archiveModule = readFileSync(join(guestDir, 'archive.mjs'), 'utf8')
   }
 
   attach(handle: SandboxHandle, sandbox: Sandbox, envs: Record<string, string>): void {
     this.instances.set(handle, { sandbox, envs })
+  }
+
+  /** Never launch a second DSH over a VM whose first DSH may still be running. */
+  async rejoin(handle: SandboxHandle, sandbox: Sandbox, dshPid: number, launchPath: string): Promise<void> {
+    const processes = await sandbox.commands.list({ requestTimeoutMs: 10_000 })
+    if (!processes.some(p => p.pid === dshPid && [p.cmd, ...p.args].some(arg => arg.includes(DSH)))) {
+      throw Error('Cannot verify suspended DSH process')
+    }
+    this.instances.set(handle, {
+      sandbox, envs: {}, pid: dshPid,
+      running: Promise.resolve({ ready: true, dshPid, launchPath }),
+    })
+  }
+
+  async suspendedDsh(handle: SandboxHandle): Promise<Ready> {
+    const entry = this.instance(handle)
+    if (!entry.running) throw Error('Missing DSH launch record')
+    return entry.running
   }
 
   detach(handle: SandboxHandle): void {
@@ -166,7 +184,19 @@ ARES_ARCHIVE`
     const value = JSON.parse(result)
     if (!/^[a-f0-9]{64}$/.test(value.fingerprint) || !Number.isSafeInteger(value.workEntries) ||
         !Number.isSafeInteger(value.dshEntries)) throw new Error('Invalid archive fingerprint')
-    return { fingerprint: String(value.fingerprint), workEntries: Number(value.workEntries), dshEntries: Number(value.dshEntries) }
+    const valid = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)
+    return {
+      fingerprint: String(value.fingerprint), workEntries: Number(value.workEntries), dshEntries: Number(value.dshEntries),
+      workspaceFingerprint: valid(value.workspaceFingerprint) ? value.workspaceFingerprint : undefined,
+      dshFingerprint: valid(value.dshFingerprint) ? value.dshFingerprint : undefined,
+    }
+  }
+
+  private checkSize(target: ArchiveTarget, size: number) {
+    if (!Number.isSafeInteger(size) || size < 1) throw new Error(`Invalid ${target} archive size`)
+    if (size > this.maxArchiveBytes) {
+      throw new Error(`${target} archive ${size} bytes exceeds ARES_MAX_ARCHIVE_BYTES=${this.maxArchiveBytes}`)
+    }
   }
 
   async exportArchive(handle: SandboxHandle, target: ArchiveTarget): Promise<Buffer> {
@@ -174,10 +204,13 @@ ARES_ARCHIVE`
     const file = '/tmp/ares-export-' + randomBytes(16).toString('hex')
     const dir = target === 'workspace' ? handle.workDir : handle.dshHome
     try {
-      await this.execute(handle,
-        `await exportTarZstd(fs.createWriteStream('${file}', {flags:'wx'}), '${dir}', ${target === 'workspace'})`)
+      const size = Number(await this.execute(handle,
+        `await exportTarZstd(fs.createWriteStream('${file}', {flags:'wx'}), '${dir}', ${target === 'workspace'})
+         console.log((await fsp.stat('${file}')).size)`))
+      this.checkSize(target, size)
       const data = await sandbox.files.read(file, { user: guest.user, format: 'bytes', requestTimeoutMs: 60_000 })
-      if (!data.length || data.length > MAX_ARCHIVE_BYTES) throw new Error('Invalid archive size')
+      this.checkSize(target, data.length)
+      if (size !== data.length) throw new Error(`Unexpected ${target} archive length`)
       return Buffer.from(data)
     } finally {
       await sandbox.files.remove(file, { user: guest.user }).catch(() => {})
@@ -187,13 +220,13 @@ ARES_ARCHIVE`
   async importArchive(handle: SandboxHandle, target: ArchiveTarget, data: Buffer, clean = true): Promise<void> {
     const instance = this.instance(handle)
     if (instance.pid || instance.running) throw new Error('DSH must be stopped before restore')
-    if (!data.length || data.length > MAX_ARCHIVE_BYTES) throw new Error('Invalid archive size')
+    this.checkSize(target, data.length)
     const file = '/tmp/ares-restore-' + randomBytes(16).toString('hex')
     const dir = target === 'workspace' ? handle.workDir : handle.dshHome
     try {
       await instance.sandbox.files.write(file, new Uint8Array(data), { user: guest.user, requestTimeoutMs: 60_000 })
       await this.execute(handle,
-        `await importTarZstd(fs.createReadStream('${file}'), '${dir}', ${clean}, ${MAX_ARCHIVE_BYTES})`)
+        `await importTarZstd(fs.createReadStream('${file}'), '${dir}', ${clean}, ${this.maxArchiveBytes})`)
     } finally {
       await instance.sandbox.files.remove(file, { user: guest.user }).catch(() => {})
     }

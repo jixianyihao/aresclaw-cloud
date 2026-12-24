@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict'
+import { it } from 'node:test'
+import { randomBytes } from 'node:crypto'
+import { openDatabase, SandboxKeys } from '../src/agent/db.js'
+import { SecretBox } from '../src/auth/seal.js'
+import { BusinessTemplates } from '../src/agent/templates.js'
+import { loadConfig } from '../src/config.js'
+import { tmpdir } from 'node:os'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+
+it('intranet DSH mode ignores host model settings and preserves explicit network targets', () => {
+  const before = process.env
+  try {
+    process.env = { ...before, ARES_MODE: 'cubesandbox', ARES_DSH_PLUGIN_MODE: '1', CUBE_API_KEY: 'test',
+      CUBE_ALLOW_OUT: 'service.internal:443:tcp,10.2.0.50/32', MINIMAX_CN_API_KEY: 'legacy', DEEPSEEK_API_KEY: 'legacy' }
+    const cfg = loadConfig()
+    assert.deepEqual(cfg.cube?.allowOut, ['service.internal:443:tcp', '10.2.0.50/32'])
+    assert.ok(cfg.cube?.pluginMode)
+    assert.equal(cfg.upstreamMinimaxApiKey, undefined)
+    assert.equal(cfg.upstreamModelApiKey, undefined)
+    assert.equal(cfg.useHostDshCredentials, false)
+  } finally { process.env = before }
+})
+
+it('seals old and new envd credentials, binds them to the sandbox and clears revoked values', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ac-keys-'))
+  const db = await openDatabase(dir)
+  try {
+    const box = new SecretBox(randomBytes(32).toString('hex'))
+    const keys = new SandboxKeys(db,box)
+    const legacy = new SandboxKeys(db)
+    const record = { account: 'sub', provider: 'cubesandbox', envdToken: 'test-token' }
+    await legacy.record({...record, sandboxId:'a'})
+    await keys.record({...record, sandboxId:'b'})
+    await keys.protectExisting()
+    await keys.protectExisting()
+    const [one, two] = await db.rows<{envd_token:string}>('SELECT envd_token FROM ac_sandbox_keys ORDER BY sandbox_id')
+    assert.match(one!.envd_token, /^v1:/)
+    assert.notEqual(one!.envd_token, two!.envd_token)
+    assert.throws(() => box.open(one!.envd_token, 'envd:b'))
+    assert.equal((await keys.getActive('a'))?.envd_token, record.envdToken)
+    await keys.revoke('a')
+    assert.equal((await db.rows("SELECT envd_token FROM ac_sandbox_keys WHERE sandbox_id='a'"))[0]!.envd_token,'')
+  } finally { await db.close(); await rm(dir, {recursive:true,force:true}) }
+})
+
+it('selects an enabled, explicitly assigned template without reading plugin settings', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ac-templates-'))
+  const db = await openDatabase(dir)
+  try {
+    const pick = new BusinessTemplates(db, 'warm', '', '{"mobile":"phone","api":"private","n":"off"}')
+    assert.equal(await pick.forAccount('unmapped'), 'warm')
+    await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
+    await db.rows("INSERT INTO business_templates VALUES ('phone','ac-phone',1,1),('private','tpl-123',1,0),('off','no',0,1)")
+    assert.equal(await pick.forAccount('mobile'), 'ac-phone')
+    assert.equal(await pick.forAccount('api'), 'tpl-123')
+    assert.equal(await new BusinessTemplates(db, 'warm', 'phone').forAccount(''), 'ac-phone')
+    await assert.rejects(pick.forAccount('n'), /disabled/)
+    await assert.rejects(new BusinessTemplates(db, 'warm', 'missing').forAccount('u'), /missing/)
+  } finally { await db.close(); await rm(dir,{recursive:true,force:true}) }
+})

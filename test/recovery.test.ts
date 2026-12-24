@@ -1,0 +1,258 @@
+import { it, type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { Environments, openDatabase, OwnerBusy, SandboxKeys } from '../src/agent/db.js'
+import { SecretBox } from '../src/auth/seal.js'
+import { CubeSandboxRuntime } from '../src/runtime/cubesandbox.js'
+import { AccountSandboxPool, userManifestKey } from '../src/runtime/pool.js'
+import { ResumeStore } from '../src/runtime/resume-store.js'
+import { LocalFsStorage } from '../src/storage/local-fs.js'
+import { packDirToTarZst } from '../src/storage/archive.js'
+import type { UserManifest } from '../src/storage/types.js'
+
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ac-recovery-'))
+  const db = await openDatabase(path.join(dir, 'db'))
+  const storage = new LocalFsStorage(path.join(dir,'s3'))
+  const key = new SecretBox(randomBytes(32).toString('hex'))
+  const user = 'u', cubeId = 'paused-cube'
+  const id = createHash('sha256').update(cubeId).digest('hex').slice(0,12)
+  const dshPid = 313, launchPath = '/?token=fixture', template = 'ac-dsh-warm'
+  const traffic = 'fixture-traffic', envdToken = 'fixture-envd'
+  const keys = new SandboxKeys(db,key)
+  const store = new ResumeStore(db,key)
+  const env = new Environments(db, 420000)
+  const state = { connects: 0, lists: 0, creates: 0, vm: 'paused', error: 0, dshPid, login: '', lastSession: '',
+    logins: 0, expireCookie: false, now: 1000, pages: 0, listError: false, omit: false, detailError: false }
+  const server = http.createServer((req,res) => {
+    req.resume()
+    res.setHeader('content-type','application/json')
+    if (req.url?.startsWith('/v2/sandboxes?')) {
+      state.pages++
+      const query = new URL(req.url, 'http://localhost').searchParams
+      if (!query.get('nextToken')) {
+        res.setHeader('x-next-token', 'next+/=')
+        return res.end(JSON.stringify([{ sandboxID: 'unrelated', state: 'running' }]))
+      }
+      if (state.listError || query.get('nextToken') !== 'next+/=') return res.writeHead(503).end()
+      return res.end(JSON.stringify(state.omit ? [] : [{ sandboxID: cubeId, state: state.vm }]))
+    }
+    if (req.url === '/v2/sandboxes/paused-cube/connect' && req.method === 'POST') {
+      state.connects++
+      if (state.error) return res.writeHead(state.error).end(JSON.stringify({message:'failed'}))
+      state.vm = 'running'
+      // Simulate Cube without replacement envd/traffic credentials.
+      return res.end(JSON.stringify({sandboxID:cubeId,envdVersion:'0.2.10'}))
+    }
+    if (req.url === '/sandboxes/paused-cube/pause') {
+      state.vm = 'paused'
+      return res.writeHead(204).end()
+    }
+    if (req.url === '/sandboxes/paused-cube') {
+      if (state.detailError) return res.writeHead(503).end('{}')
+      if (state.vm === 'missing') return res.writeHead(404).end('{}')
+      if (req.method === 'DELETE') {
+        state.vm = 'missing'
+        return res.writeHead(204).end()
+      }
+      return res.end(JSON.stringify({state: state.vm}))
+    }
+    if (req.headers['e2b-sandbox-id'] !== cubeId || req.headers['e2b-traffic-access-token'] !== traffic) {
+      return res.writeHead(401).end('{}')
+    }
+    if (req.url === '/process.Process/List') {
+      if (req.headers['x-access-token'] !== envdToken || req.headers['e2b-sandbox-port'] !== '49983') {
+        return res.writeHead(401).end('{}')
+      }
+      state.lists++
+      return res.end(JSON.stringify({processes:[{pid:state.dshPid, config:{cmd:'/bin/bash',args:['-c','exec /opt/dsh/node_modules/.bin/dsh --profile web']}}]}))
+    }
+    if (req.url === launchPath) {
+      state.logins++
+      state.login = req.headers.cookie ?? ''
+      return res.writeHead(302,{'set-cookie':'dsh=renewed; Path=/; HttpOnly'}).end()
+    }
+    if (req.url === '/api/session/list' || req.url === '/api/schedule/list') {
+      if (state.expireCookie) {
+        state.expireCookie = false
+        return res.writeHead(401).end('{}')
+      }
+      state.lastSession = req.headers.cookie ?? ''
+      return res.end(JSON.stringify({result:{ok:true,value:{items:[],total:0}}}))
+    }
+    res.writeHead(404).end('{}')
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const url = 'http://127.0.0.1:' + (server.address() as {port:number}).port
+  const cfg = { apiUrl:url,proxyUrl:url,apiKey:'fixture',template,pluginMode:true }
+  t.after(async () => {
+    server.closeAllConnections()
+    server.close()
+    await db.close()
+    await rm(dir,{recursive:true,force:true})
+  })
+  await writeFile(path.join(dir,'doc'),'saved')
+  const archive = await packDirToTarZst(dir,['db'])
+  const ref = await storage.put('archive',archive)
+  const manifest: UserManifest = {
+    schemaVersion:1,user,revision:1,updatedAt:1000,workspaceBlob:ref,dshStateBlob:ref,
+    indexBlob:ref,sandboxId:id,reason:'sleep',
+  }
+  await storage.putManifestIfRevision(userManifestKey(user),manifest,0)
+  await keys.record({sandboxId:id,cubeSandboxId:cubeId,account:user,provider:'cubesandbox',envdToken})
+  await store.save(user,id,1,{cubeId,dshPid,launchPath,traffic,template,createdAt:100})
+  function processPool(activeCount = 1) {
+    const runtime = new CubeSandboxRuntime(cfg,360000,path.resolve('guest'),undefined,keys,store)
+    runtime.create = async () => { state.creates++; throw Error('archive-rebuild') }
+    runtime.control.exportArchive = async () => archive
+    runtime.control.fingerprint = async () => ({ fingerprint:'fp',workEntries:1,dshEntries:0 })
+    return new AccountSandboxPool({
+      runtime, storage, getUserSessionState: () => ({ activeCount,lastActiveAt:1000 }),
+      clock: () => state.now,
+      idleTimeoutMs:60000,syncIntervalMs:30000,renewIntervalMs:15000,
+      native:{enabled:()=>true,earlyMs:1000,batchSize:2,environments:env},
+    })
+  }
+  return {processPool,db,keys,store,state,user,id,manifest,env,cfg}
+}
+
+it('hands off confirmed pauses across gateways, with fresh DSH authentication and no VM fork',async t=>{
+  const {processPool,db,store,state,user,id,manifest,env,cfg}=await fixture(t)
+  const first=processPool()
+  const previous=await env.acquire(user)
+  await assert.rejects(first.wake(user),OwnerBusy)
+  assert.equal(state.connects,0)
+  await previous.release()
+  const grant={user, accessToken:async()=> 'fixture-oauth',expired:()=>false}
+  const a=await first.wake(user,grant)
+  assert.equal(a.handle.id,id)
+  assert.equal(state.login,'w3-sso=fixture-oauth')
+  assert.equal(state.lastSession,'dsh=renewed')
+  assert.equal(await store.load(user,manifest),null)
+  const saved=await first.sleep(user)
+  assert.equal(saved?.revision,2)
+  await first.shutdownAll()
+  assert.equal(state.vm,'paused')
+  const rows=await db.rows('SELECT * FROM ac_paused_sandboxes')
+  assert.equal(rows.length,1)
+  assert.doesNotMatch(JSON.stringify(rows),/fixture-|dsh=|token=|paused-cube/)
+  cfg.template = 'updated-template'
+  const second=processPool()
+  const b=await second.wake(user,{...grant,accessToken:async()=> 'new-login'})
+  assert.equal(state.login,'w3-sso=new-login')
+  assert.equal(b.handle.id,id)
+  assert.equal(b.handle.meta?.cubeTemplate, 'ac-dsh-warm')
+  assert.equal(state.connects,2)
+  assert.equal(state.lists,2)
+  assert.equal(state.creates,0)
+  await second.sleep(user)
+  await second.shutdownAll()
+})
+
+it('clears a pause committed before a lost response and retries an expired password login once', async t => {
+  const { processPool, state, user, store, db } = await fixture(t)
+  const pool = processPool()
+  await pool.wake(user)
+  const save = store.save.bind(store)
+  store.save = async (...args) => {
+    await save(...args)
+    throw Error('lost reply')
+  }
+  await assert.rejects(pool.sleep(user), /lost reply/)
+  assert.equal((await db.rows('SELECT account FROM ac_paused_sandboxes')).length, 1)
+  state.expireCookie = true
+  await pool.wake(user)
+  assert.equal(state.logins, 2)
+  assert.equal(state.creates, 0)
+  assert.deepEqual(await db.rows('SELECT account FROM ac_paused_sandboxes'), [])
+  store.save = save
+  await pool.sleep(user)
+  await pool.shutdownAll()
+})
+
+it('reconciles every 30 seconds, tolerates incomplete lists and clears only confirmed losses', async t => {
+  const { processPool, state, store, keys, user, id } = await fixture(t)
+  const pool = processPool()
+  await pool.wake(user)
+  const saved = await pool.sleep(user)
+  await pool.tick()
+  assert.equal(state.pages, 2)
+  state.now += 29_999
+  await pool.tick()
+  assert.equal(state.pages, 2)
+  state.now++
+  state.listError = true
+  await pool.tick()
+  assert.equal(state.pages, 4)
+  assert.ok(await store.load(user, saved))
+  state.listError = false
+  state.omit = true
+  state.detailError = true
+  state.now += 30_000
+  await pool.tick()
+  assert.equal(pool.getStatus(user).state, 'paused')
+  state.detailError = false
+  state.now += 30_000
+  await pool.tick()
+  assert.ok(await keys.getActive(id))
+  state.vm = 'missing'
+  state.now += 30_000
+  await pool.tick()
+  assert.equal(pool.getStatus(user).state, 'sleeping')
+  assert.equal(await store.load(user, saved), null)
+  assert.equal(await keys.getActive(id), null)
+  assert.equal(state.creates, 0)
+})
+
+it('reclaims a confirmed paused VM on last logout after restart without waking it', async t => {
+  const { processPool, state, store, manifest, user, keys, id } = await fixture(t)
+  await processPool(1).sleep(user, 'logout')
+  assert.equal(state.vm, 'paused')
+  state.vm = 'running'
+  const pool = processPool(0)
+  await assert.rejects(pool.sleep(user, 'logout'), /unconfirmed pause/)
+  assert.ok(await store.load(user, manifest))
+  state.vm = 'paused'
+  await pool.sleep(user, 'logout')
+  assert.equal(state.vm, 'missing')
+  assert.equal(await store.load(user, manifest), null)
+  assert.ok(!await keys.getActive(id))
+  assert.equal(state.connects + state.creates, 0)
+})
+
+it('retains the marker on ambiguous errors and falls back only after an independent 404',async t=>{
+  const {processPool,state,store,manifest,user}=await fixture(t)
+  const pool=processPool()
+  state.error=503
+  await assert.rejects(pool.wake(user))
+  state.error=404
+  await assert.rejects(pool.wake(user))
+  assert.ok(await store.load(user,manifest))
+  assert.equal(state.creates,0)
+  state.error=0
+  state.dshPid++
+  await assert.rejects(pool.wake(user),/verify suspended/)
+  assert.equal(state.creates,0)
+  state.error=404
+  state.vm='missing'
+  await assert.rejects(pool.wake(user),/archive-rebuild/)
+  assert.equal(await store.load(user,manifest),null)
+  assert.equal(state.creates,1)
+})
+
+it('refuses cross-account and mismatched-revision handoff before making a connect request',async t=>{
+  const {processPool,db,keys,state,user,id,manifest,store}=await fixture(t)
+  await assert.rejects(store.load(user,{...manifest,revision:2}),/mismatch/)
+  await assert.rejects(store.load(user,null),/mismatch/)
+  await keys.assign(id,'other')
+  await assert.rejects(processPool().wake(user),/credentials unavailable/)
+  await db.rows("UPDATE ac_paused_sandboxes SET account='other' WHERE account=?",user)
+  await assert.rejects(store.load('other',{...manifest,user:'other'}))
+  assert.equal(state.connects+state.creates,0)
+})

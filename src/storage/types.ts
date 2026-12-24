@@ -2,6 +2,8 @@ export interface BlobRef {
   key: string
   sha256: string
   bytes: number
+  /** Identity of an immutable S3 object whose contents passed SHA-256 read-back. */
+  etag?: string
 }
 
 export type SyncReason = 'periodic' | 'manual' | 'sleep' | 'idle' | 'logout' | 'shutdown' | 'migration'
@@ -66,6 +68,7 @@ export class RevisionConflictError extends Error {
 
 export interface StorageBackend {
   get(key: string): Promise<Buffer | null>
+  matchesBlob?(ref: BlobRef): Promise<boolean>
   getJson<T>(key: string): Promise<T | null>
   /** Write bytes and verify SHA-256 by reading back from the backend. */
   put(key: string, data: Buffer): Promise<BlobRef>

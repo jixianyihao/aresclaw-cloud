@@ -1,3 +1,5 @@
+import type { UserManifest } from '../storage/types.js'
+
 export type SandboxProvider = 'local' | 'aliyun-e2b' | 'cubesandbox'
 
 export interface SandboxCreateOptions {
@@ -33,10 +35,18 @@ export interface SandboxHandle {
 
 export type ArchiveTarget = 'workspace' | 'dsh-state'
 
+export interface ArchiveFingerprint {
+  fingerprint: string
+  workEntries: number
+  dshEntries: number
+  workspaceFingerprint?: string
+  dshFingerprint?: string
+}
+
 export interface GuestControl {
   startDshAndWait(handle: SandboxHandle, timeoutMs?: number): Promise<{dshPid: number | null; launchPath: string | null}>
   stopDsh(handle: SandboxHandle): Promise<void>
-  fingerprint(handle: SandboxHandle): Promise<{ fingerprint: string; workEntries: number; dshEntries: number }>
+  fingerprint(handle: SandboxHandle): Promise<ArchiveFingerprint>
   exportArchive(handle: SandboxHandle, target: ArchiveTarget): Promise<Buffer>
   importArchive(handle: SandboxHandle, target: ArchiveTarget, data: Buffer, clean: boolean): Promise<void>
 }
@@ -49,6 +59,15 @@ export interface SandboxRuntime {
   pause?(handle: SandboxHandle): Promise<boolean>
   /** Null only after confirming the original sandbox no longer exists. */
   connect?(handle: SandboxHandle): Promise<Record<string, number> | null>
+  /** Use only after a confirmed pause and a successful archive checkpoint under the account lease. */
+  savePaused?(handle: SandboxHandle, revision: number): Promise<boolean>
+  recoverPaused?(user: string, manifest: UserManifest | null): Promise<SandboxHandle | null>
+  discardPaused?(user: string, manifest: UserManifest): Promise<void>
+  /** Return local handle IDs whose deletion was confirmed by the provider. */
+  reconcile?(): Promise<Set<string>>
+  consumePaused?(handle: SandboxHandle): Promise<void>
+  /** Drop only this process's references. Preserve the VM and its durable credentials. */
+  leavePaused?(handle: SandboxHandle): void
   extend(handle: SandboxHandle): Promise<boolean>
   destroy(handle: SandboxHandle): Promise<void>
   isAlive(handle: SandboxHandle): Promise<boolean>

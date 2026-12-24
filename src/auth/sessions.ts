@@ -1,5 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
+import type { Database } from '../agent/db.js'
+import type { AccountStore } from './accounts.js'
+import { digestToken, PasswordSessionDb } from './session-db.js'
 import type { WebGrant } from './web-oauth.js'
 
 export interface UserSession {
@@ -20,7 +23,8 @@ interface FailureWindow {
 }
 
 export class SessionStore {
-  private readonly sessions = new Map<string, UserSession>()
+  private sessions = new Map<string, UserSession>()
+  private passwords?: PasswordSessionDb
   private readonly failures = new Map<string, FailureWindow>()
   private readonly ttlMs: number
   private readonly clock: () => number
@@ -32,6 +36,24 @@ export class SessionStore {
     this.cookieSecure = options.cookieSecure
     this.cookieName = options.cookieSecure ? '__Host-acaccess' : 'acaccess'
     this.clock = options.clock ?? Date.now
+  }
+
+  /** Call once at startup before listening. Password changes and deleted accounts invalidate old cookies. */
+  async restorePasswords(db: Database, accounts: AccountStore, bindingKey: string, disabled = false) {
+    if (this.sessions.size || this.passwords) throw Error('Session store already in use')
+    const persistence = new PasswordSessionDb(db, accounts, bindingKey, this.cookieName)
+    this.sessions = await persistence.load(this.clock(), this.ttlMs, disabled)
+    if (!disabled) this.passwords = persistence
+  }
+
+  async createPassword(user: string, existingToken?: string): Promise<UserSession> {
+    if (!this.passwords) return this.create(user, existingToken)
+    const session = this.issue(user)
+    const previous = existingToken ? digestToken(existingToken) : undefined
+    await this.passwords.save(session, previous)
+    if (previous) this.sessions.delete(previous)
+    this.sessions.set(digestToken(session.token), session)
+    return session
   }
 
   isRateLimited(ip: string): boolean {
@@ -59,6 +81,13 @@ export class SessionStore {
   }
 
   create(user: string, existingToken?: string): UserSession {
+    const session = this.issue(user)
+    if (existingToken) this.sessions.delete(digestToken(existingToken))
+    this.sessions.set(digestToken(session.token), session)
+    return session
+  }
+
+  private issue(user: string): UserSession {
     this.prune()
     const now = this.clock()
     // Keep one shared epoch across all concurrent devices/tabs for this user.
@@ -69,9 +98,7 @@ export class SessionStore {
         break
       }
     }
-    if (existingToken) this.sessions.delete(existingToken)
-
-    const session: UserSession = {
+    return {
       token: randomBytes(32).toString('base64url'),
       user,
       epoch: epoch ?? randomBytes(12).toString('hex'),
@@ -79,18 +106,19 @@ export class SessionStore {
       expiresAt: now + this.ttlMs,
       lastActiveAt: now,
     }
-    this.sessions.set(session.token, session)
-    return session
   }
 
   getByToken(token: string | undefined): UserSession | undefined {
     if (!token) return undefined
-    const session = this.sessions.get(token)
+    const hash = digestToken(token)
+    const session = this.sessions.get(hash)
     if (!session) return undefined
-    if (session.expiresAt <= this.clock()) {
-      this.sessions.delete(token)
+    if (session.expiresAt <= this.clock() || this.passwords?.valid(hash, session) === false) {
+      this.sessions.delete(hash)
       return undefined
     }
+    // Restored sessions only get a raw token when the browser presents the corresponding cookie.
+    session.token ||= token
     return session
   }
 
@@ -120,10 +148,12 @@ export class SessionStore {
     return this.cookieSecure ? `${attrs}; Secure` : attrs
   }
 
-  revoke(token: string | undefined): UserSession | undefined {
+  async revoke(token: string | undefined): Promise<UserSession | undefined> {
     if (!token) return undefined
-    const existing = this.sessions.get(token)
-    this.sessions.delete(token)
+    const hash = digestToken(token)
+    const existing = this.sessions.get(hash)
+    if (this.passwords) await this.passwords.remove(hash)
+    this.sessions.delete(hash)
     return existing
   }
 
@@ -173,8 +203,8 @@ export class SessionStore {
 
   prune(): void {
     const now = this.clock()
-    for (const [token, s] of this.sessions) {
-      if (s.expiresAt <= now) this.sessions.delete(token)
+    for (const [hash, s] of this.sessions) {
+      if (s.expiresAt <= now || this.passwords?.valid(hash, s) === false) this.sessions.delete(hash)
     }
   }
 }

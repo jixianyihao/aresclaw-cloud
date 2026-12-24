@@ -20,14 +20,27 @@ function shouldExclude(relPath, isWorkspace) {
 }
 
 async function walkFingerprint(rootDir, isWorkspace, hasher, label) {
-  const entries = []
+  const target = createHash('sha256')
+  let entries = 0
+  function add(line, metadata) {
+    // Keep the combined fingerprint readable by older bridges. The per-target
+    // digest also distinguishes paths containing separators and permission changes.
+    hasher.update(line + '\n')
+    target.update(JSON.stringify(metadata) + '\n')
+    entries++
+  }
   async function walk(rel) {
     const full = rel ? path.join(rootDir, rel) : rootDir
     let items
     try {
+      // A transient file may be archived and then removed between scans. Capture
+      // the directory change time before listing, including the root itself.
+      const dir = await fsp.lstat(full, { bigint: true })
+      target.update(JSON.stringify([rel, dir.ino.toString(), dir.ctimeNs.toString()]) + '\n')
       items = await fsp.readdir(full, { withFileTypes: true })
-    } catch {
-      return
+    } catch (error) {
+      if (rel && error.code === 'ENOENT') return
+      throw error
     }
     items.sort((a, b) => a.name.localeCompare(b.name))
     for (const item of items) {
@@ -37,22 +50,24 @@ async function walkFingerprint(rootDir, isWorkspace, hasher, label) {
       let st
       try {
         st = await fsp.lstat(childFull)
-      } catch {
-        continue
+      } catch (error) {
+        if (error.code === 'ENOENT') continue
+        throw error
       }
       if (st.isDirectory()) {
-        entries.push(`${label}:D:${childRel}`)
+        add(`${label}:D:${childRel}`, ['D',childRel,st.mode])
         await walk(childRel)
       } else if (st.isFile()) {
-        entries.push(`${label}:F:${childRel}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
+        add(`${label}:F:${childRel}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`,
+          ['F',childRel,st.size,st.mtimeMs,st.ctimeMs,st.mode,st.ino])
       } else if (st.isSymbolicLink()) {
-        entries.push(`${label}:L:${childRel}:${await fsp.readlink(childFull)}`)
+        const link = await fsp.readlink(childFull)
+        add(`${label}:L:${childRel}:${link}`, ['L',childRel,link])
       }
     }
   }
   await walk('')
-  for (const line of entries) hasher.update(line + '\n')
-  return entries.length
+  return { entries, digest: target.digest('hex') }
 }
 
 async function* tarEntries(rootDir, isWorkspace, rel = '') {
@@ -261,7 +276,10 @@ export async function importTarZstd(req, destDir, clean, maxArchiveBytes) {
 
 export async function fingerprint(workDir, dshHome) {
   const hash = createHash('sha256')
-  const workEntries = await walkFingerprint(workDir, true, hash, 'W')
-  const dshEntries = await walkFingerprint(dshHome, false, hash, 'D')
-  return { fingerprint: hash.digest('hex'), workEntries, dshEntries }
+  const workspace = await walkFingerprint(workDir, true, hash, 'W')
+  const dsh = await walkFingerprint(dshHome, false, hash, 'D')
+  return {
+    fingerprint: hash.digest('hex'), workEntries: workspace.entries, dshEntries: dsh.entries,
+    workspaceFingerprint: workspace.digest, dshFingerprint: dsh.digest,
+  }
 }

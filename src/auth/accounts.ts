@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 
 const USERNAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/
 
@@ -59,6 +59,18 @@ export class AccountStore {
 
   has(user: string): boolean {
     return this.accounts.has(user)
+  }
+
+  /** Bind the session to the current account without copying the password verifier into PG. */
+  sessionProof(user: string, key: Buffer, claims: string): string | undefined {
+    const record = this.accounts.get(user)
+    if (!record) return undefined
+    const mac = createHmac('sha256', key)
+      .update('aresclaw:web-password:v1\0').update(user).update('\0')
+      .update(claims).update('\0').update(record.kind).update('\0')
+    if (record.kind === 'scrypt') mac.update(record.salt).update(record.key)
+    else mac.update(record.digest)
+    return mac.digest('hex')
   }
 
   verify(user: string, password: string): boolean {

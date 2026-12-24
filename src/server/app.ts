@@ -200,7 +200,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       }
       sessions.clearFailures(ip)
       const oldToken = sessions.readCookie(req)
-      const session = sessions.create(user, oldToken)
+      const session = await sessions.createPassword(user, oldToken)
       res.writeHead(303, {
         'set-cookie': sessions.buildSetCookie(session.token),
         'clear-site-data': '"cache", "storage"',
@@ -231,7 +231,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       try {
         await session.oauth.accessToken()
       } catch {
-        sessions.revoke(session.token)
+        await sessions.revoke(session.token)
         res.setHeader('set-cookie', sessions.buildClearCookie())
         return sendJson(res, 401, { error: 'login-required' })
       }
@@ -240,7 +240,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
 
     if (pathname === '/_ac/logout' && method === 'POST') {
       const user = session.user
-      sessions.revoke(session.token)
+      await sessions.revoke(session.token)
       if (autoSession?.token === session.token) autoSession = undefined
       const remaining = sessions.getUserState(user).activeCount
       if (remaining === 0) {

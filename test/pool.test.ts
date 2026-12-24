@@ -158,6 +158,7 @@ describe('AccountSandboxPool', () => {
 
       let created = 0
       let destroyed = 0
+      let failDestroy = false
       let failExport = false
       let now = 10_000
       let activeCount = 1
@@ -185,6 +186,7 @@ describe('AccountSandboxPool', () => {
           return true
         },
         async destroy() {
+          if (failDestroy) throw Error('delete timeout')
           destroyed++
         },
         async isAlive() {
@@ -249,6 +251,14 @@ describe('AccountSandboxPool', () => {
       await pool.tick()
       assert.equal(pool.getActive('demo1')?.handle.id, 'sb-2')
       now += 1_001
+      failDestroy = true
+      await pool.tick()
+      assert.equal(pool.getStatus('demo1').lastError, 'destroy-unconfirmed')
+      await assert.rejects(pool.wake('demo1'), /delete timeout/)
+      assert.equal(created, 2)
+      failDestroy = false
+      failExport = true // Retrying cleanup must not depend on a stopped guest.
+      now += 5_001
       await pool.tick()
       assert.equal(destroyed, 2)
       assert.equal(pool.getStatus('demo1').state, 'sleeping')

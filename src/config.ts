@@ -34,6 +34,8 @@ export interface CubeConfig {
   apiKey: string
   proxyUrl: string
   template: string
+  pluginMode?: boolean
+  allowOut?: string[]
 }
 
 export interface AppConfig {
@@ -161,6 +163,8 @@ export function loadConfig(): AppConfig {
       apiUrl: origin(process.env.CUBE_API_URL || 'http://ac-cube-api:3000'),
       proxyUrl: origin(process.env.CUBE_PROXY_URL || 'http://ac-cube-proxy'),
       template: process.env.CUBE_TEMPLATE || 'ac-dsh-web',
+      pluginMode: process.env.ARES_DSH_PLUGIN_MODE === '1',
+      allowOut: (process.env.CUBE_ALLOW_OUT ?? '').split(',').map(v => v.trim()).filter(Boolean),
     }
   }
   let e2b: E2BConfig | undefined
@@ -210,10 +214,10 @@ export function loadConfig(): AppConfig {
     legacyAccountsDir: process.env.ARES_LEGACY_ACCOUNTS_DIR || undefined,
     allowDevAccounts: mode === 'local' && process.env.ARES_DISABLE_DEV_ACCOUNTS !== '1',
     autoLoginUser: process.env.ARES_AUTO_LOGIN_USER?.trim() || undefined,
-    upstreamModelBaseUrl: process.env.DEEPSEEK_BASE_URL || (process.env.DEEPSEEK_API_KEY ? 'https://api.deepseek.com/anthropic' : undefined),
-    upstreamModelApiKey: process.env.DEEPSEEK_API_KEY || undefined,
-    upstreamMinimaxBaseUrl: process.env.MINIMAX_CN_BASE_URL || 'https://api.minimaxi.com/anthropic',
-    upstreamMinimaxApiKey: process.env.MINIMAX_CN_API_KEY || process.env.MINIMAX_API_KEY || undefined,
+    upstreamModelBaseUrl: cube?.pluginMode ? undefined : process.env.DEEPSEEK_BASE_URL || (process.env.DEEPSEEK_API_KEY ? 'https://api.deepseek.com/anthropic' : undefined),
+    upstreamModelApiKey: cube?.pluginMode ? undefined : process.env.DEEPSEEK_API_KEY || undefined,
+    upstreamMinimaxBaseUrl: cube?.pluginMode ? undefined : process.env.MINIMAX_CN_BASE_URL || 'https://api.minimaxi.com/anthropic',
+    upstreamMinimaxApiKey: cube?.pluginMode ? undefined : process.env.MINIMAX_CN_API_KEY || process.env.MINIMAX_API_KEY || undefined,
     useHostDshCredentials: mode === 'local' && process.env.ARES_USE_HOST_DSH_CREDENTIALS !== '0',
     sessionTtlMs: readInt('ARES_SESSION_TTL_MS', 12 * 3600 * 1000),
     cookieSecure,

@@ -11,6 +11,9 @@ import { loadConfig, type AppConfig } from './config.js'
 import { AccountStore } from './auth/accounts.js'
 import { loadHostDshCredentials } from './auth/host-credentials.js'
 import { SessionStore } from './auth/sessions.js'
+import { SecretBox } from './auth/seal.js'
+import { ResumeStore } from './runtime/resume-store.js'
+import { BusinessTemplates } from './agent/templates.js'
 import { WebOAuth } from './auth/web-oauth.js'
 import { LocalFsStorage } from './storage/local-fs.js'
 import { S3Storage } from './storage/s3.js'
@@ -67,7 +70,16 @@ async function main(): Promise<void> {
   })
   const storage = buildStorage(config)
   const database = await openDatabase(config.dataDir, process.env.ARES_DATABASE_URL)
-  const sandboxKeys = new SandboxKeys(database)
+  const stateKey = process.env.ARES_STATE_KEY
+  const box = stateKey ? new SecretBox(stateKey) : undefined
+  if (config.cube?.pluginMode && process.env.ARES_DATABASE_URL && !box) {
+    throw Error('ARES_STATE_KEY is required for a persistent plugin gateway')
+  }
+  if (process.env.ARES_DATABASE_URL && stateKey) {
+    await sessions.restorePasswords(database, accounts, stateKey, Boolean(oauth || config.autoLoginUser))
+  }
+  const sandboxKeys = new SandboxKeys(database, box)
+  await sandboxKeys.protectExisting()
 
   let modelProxy: ModelProxy | undefined
   let runtime: SandboxRuntime
@@ -110,7 +122,10 @@ async function main(): Promise<void> {
       if (providers['minimax-cn']) minimaxProxyUrl = modelProxy.providerUrl('minimax-cn')
     }
     runtime = config.cube
-      ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys)
+      ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys,
+          config.cube.pluginMode && box ? new ResumeStore(database, box) : undefined,
+          new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
+            process.env.ARES_ACCOUNT_TEMPLATES), config.maxWorkspaceArchiveBytes)
       : new LocalRuntime({
           dataDir: config.dataDir,
           nodeBin: config.localNodeBin,
