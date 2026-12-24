@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Sandbox } from 'e2b'
 import type { SandboxKeys } from '../agent/db.js'
 import type { UserManifest } from '../storage/types.js'
-import type { ResumeStore } from './resume-store.js'
+import type { ResumeRecord, ResumeStore } from './resume-store.js'
 import type { BusinessTemplates } from '../agent/templates.js'
 import type { CubeConfig } from '../config.js'
 import type { ModelProxy } from '../proxy/model-proxy.js'
@@ -292,26 +292,53 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     return this.templates ? this.templates.forAccount(user) : this.cfg.template
   }
 
-  async savePaused(handle: SandboxHandle, revision: number) {
-    if (!this.resumeStore || this.proxy || !this.keys) return false
-    const { dshPid, launchPath } = await this.control.suspendedDsh(handle)
-    if (!handle.cubeSandboxId) throw Error('Missing paused VM ID')
-    await this.resumeStore.save(handle.user, handle.id, revision, {
+  private async attachment(handle: SandboxHandle) {
+    const { dshPid, launchPath } = await this.control.dshLaunch(handle)
+    if (!handle.cubeSandboxId) throw Error('Missing CubeSandbox ID')
+    return {
       cubeId: handle.cubeSandboxId, traffic: handle.serviceToken, createdAt: handle.createdAt,
       template: String(handle.meta?.cubeTemplate ?? this.cfg.template), dshPid, launchPath,
-    })
+    }
+  }
+
+  async saveRunning(handle: SandboxHandle, pausedRevision?: number) {
+    if (!this.resumeStore || this.proxy || !this.keys) return false
+    await this.resumeStore.saveRunning(handle.user, handle.id, await this.attachment(handle), pausedRevision)
     return true
+  }
+
+  async savePaused(handle: SandboxHandle, revision: number) {
+    if (!this.resumeStore || this.proxy || !this.keys) return false
+    await this.resumeStore.save(handle.user, handle.id, revision, await this.attachment(handle))
+    return true
+  }
+
+  async recoverRunning(user: string, expectedId?: string) {
+    const record = await this.resumeStore?.loadRunning(user)
+    if (!record || (expectedId && record.id !== expectedId)) return null
+    return this.rejoin(user, record)
   }
 
   async recoverPaused(user: string, manifest: UserManifest | null) {
     if (!this.resumeStore) return null
     const record = await this.resumeStore.load(user, manifest)
-    if (!record) return null
-    if (this.proxy || !this.keys) throw Error('Incompatible CubeSandbox resume mode')
-    // Template selection applies only to creation. A paused VM keeps its original image.
+    if (record) return this.rejoin(user, record)
+    // An older gateway may have saved only the envd token. Never fork a live workspace.
+    if (!this.keys) throw Error('Incompatible CubeSandbox resume mode')
+    for (const binding of await this.keys.activeCubeBindings(user)) {
+      if (await this.status({ sandboxId: binding.cube_sandbox_id }) !== 404)
+        throw Error('CubeSandbox resume credentials unavailable')
+      await this.keys.revoke(binding.sandbox_id)
+    }
+    return null
+  }
+
+  private async rejoin(user: string, record: ResumeRecord) {
+    if (this.proxy || !this.keys || !this.resumeStore) throw Error('Incompatible CubeSandbox resume mode')
+    // Template selection applies only to creation. A live VM keeps its original image.
     const key = await this.keys.getActive(record.id)
     if (!key || key.account !== user || key.provider !== this.provider ||
-        key.cube_sandbox_id !== record.cubeId || !key.envd_token) throw Error('Paused CubeSandbox credentials unavailable')
+        key.cube_sandbox_id !== record.cubeId || !key.envd_token) throw Error('CubeSandbox credentials unavailable')
     const relay = await envdRelay(this.cfg.proxyUrl)
     const start = Date.now()
     try {
@@ -347,31 +374,29 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     }
   }
 
-  async consumePaused(handle: SandboxHandle) {
-    await this.resumeStore?.clear(handle.user, handle.id)
-  }
-
   async reconcile() {
     const lost = new Set<string>()
-    if (!this.keys) return lost
+    const running = new Map<string, string>()
+    if (!this.keys) return { lost, running }
     const bindings = await this.keys.activeCubeBindings()
-    if (!bindings.length) return lost
+    if (!bindings.length) return { lost, running }
     const states = await listCubeSandboxes(this.cfg)
     for (const binding of bindings) {
       const { account, sandbox_id: id, cube_sandbox_id: sandboxId } = binding
       const state = states.get(sandboxId)
+      if (state === 'running' && this.resumeStore) running.set(account, id)
       if (state === 'running' || state === 'paused' || state === 'pausing') continue
       // Paging can race with creation and deletion. A list gap never proves loss.
       if (await this.status({ sandboxId }).catch(() => 0) !== 404) continue
       await this.resumeStore?.clear(account, id)
       await this.keys.revoke(id)
       if (this.standby?.id === id) {
-        this.leavePaused(this.standby)
+        this.detach(this.standby)
         this.standby = undefined
       }
       lost.add(id)
     }
-    return lost
+    return { lost, running }
   }
 
   // Last logout after a gateway restart, before the browser wakes the VM.
@@ -445,8 +470,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       await box.connect({ timeoutMs: this.ttlMs, requestTimeoutMs: 60_000 })
     } catch (error) {
       if (await this.status(box) !== 404) throw error
-      await this.consumePaused(handle)
-      this.detach(handle)
+      await this.forget(handle)
       return null
     }
     handle.renewedAt = Date.now()
@@ -458,15 +482,16 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     return elapsed
   }
 
-  leavePaused(handle: SandboxHandle) {
+  detach(handle: SandboxHandle) {
     this.active.get(handle)?.close()
     this.active.delete(handle)
     this.control.detach(handle)
   }
 
-  private detach(handle: SandboxHandle) {
-    this.leavePaused(handle)
-    void this.keys?.revoke(handle.id).catch(() => {})
+  private async forget(handle: SandboxHandle) {
+    await this.resumeStore?.clear(handle.user, handle.id)
+    await this.keys?.revoke(handle.id)
+    this.detach(handle)
   }
 
   async extend(handle: SandboxHandle) {
@@ -478,7 +503,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       return true
     } catch (err) {
       if (await this.status(instance.box) !== 404) throw err
-      this.detach(handle)
+      await this.forget(handle)
       return false
     }
   }
@@ -488,9 +513,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     if (!instance) return
     await instance.box.kill({ requestTimeoutMs: 20_000 }).catch(() => {})
     await this.confirmDeletion(instance.box)
-    await this.consumePaused(handle)
-    await this.keys?.revoke(handle.id)
-    this.leavePaused(handle)
+    await this.forget(handle)
   }
 
   private async confirmDeletion(box: Pick<Sandbox, 'sandboxId'>) {

@@ -89,7 +89,7 @@ export class OwnerBusy extends Error {
 }
 
 export interface Ownership {
-  check(): Promise<void>
+  check(ttlMs?: number): Promise<void>
   reserveAlarm(nextMs: number): Promise<void>
   checkpoint(nextMs: number | null, revision: number): Promise<void>
   release(): Promise<void>
@@ -115,11 +115,11 @@ export class Environments {
     )
     if (!acquired.length) throw new OwnerBusy()
     return {
-      check: async () => {
+      check: async (ttlMs = this.ttlMs) => {
         const ok = await this.db.rows(
           `UPDATE ac_environments SET expires_ms=${clock} + ? WHERE account=? AND holder=?
            AND expires_ms>${clock} RETURNING account`,
-          this.ttlMs,
+          Math.min(this.ttlMs, ttlMs),
           account,
           holder,
         )
@@ -245,9 +245,11 @@ export class SandboxKeys {
     )
   }
 
-  activeCubeBindings() {
+  activeCubeBindings(account?: string) {
     return this.db.rows<{ account: string; sandbox_id: string; cube_sandbox_id: string }>(
-      "SELECT account,sandbox_id,cube_sandbox_id FROM ac_sandbox_keys WHERE provider='cubesandbox' AND revoked_ms IS NULL AND cube_sandbox_id IS NOT NULL",
+      "SELECT account,sandbox_id,cube_sandbox_id FROM ac_sandbox_keys WHERE provider='cubesandbox' AND revoked_ms IS NULL AND cube_sandbox_id IS NOT NULL" +
+        (account === undefined ? '' : ' AND account=?'),
+      ...(account === undefined ? [] : [account]),
     )
   }
 

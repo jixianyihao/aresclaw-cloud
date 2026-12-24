@@ -46,6 +46,7 @@ export interface SandboxStatusView {
 
 interface ActiveEntry {
   owner?: Ownership
+  liveHandoff?: boolean
   pendingDestroy?: { manifest: UserManifest | null }
   paused?: { manifest: UserManifest; checkedAt: number; durable?: boolean }
   protectUntil: number
@@ -279,16 +280,47 @@ export class AccountSandboxPool {
     return archive
   }
 
-  async wake(user: string, grant?: WebGrant): Promise<{ handle: SandboxHandle; dshCookie: string }> {
+  // Keep the long lease for startup and stopping DSH. A ready VM must outlive
+  // a crashed gateway's lease, with room for a missed renewal.
+  private async checkRunning(entry: ActiveEntry) {
+    try {
+      await entry.owner?.check(entry.liveHandoff ? 2 * this.renewIntervalMs : undefined)
+    } catch (error) {
+      if (entry.liveHandoff && error instanceof Error && error.message === 'environment-lease-lost') {
+        this.runtime.detach!(entry.handle)
+        if (this.entries.get(entry.handle.user) === entry) this.entries.delete(entry.handle.user)
+      }
+      throw error
+    }
+  }
+
+  private async markRunning(entry: ActiveEntry, pausedRevision?: number) {
+    if ((!entry.liveHandoff || pausedRevision !== undefined) && entry.owner && this.runtime.saveRunning && this.runtime.detach) {
+      await entry.owner.check()
+      entry.liveHandoff = await this.runtime.saveRunning(entry.handle, pausedRevision)
+    }
+    await this.checkRunning(entry)
+    entry.paused = undefined
+    entry.state = 'running'
+    entry.lastError = null
+    entry.lastSyncAttemptAt = this.clock()
+  }
+
+  wake(user: string, grant?: WebGrant) {
+    return this.open(user, grant)
+  }
+
+  private async open(user: string, grant?: WebGrant, expectedRunningId?: string) {
     if (grant && grant.user !== user) throw new Error('OAuth account mismatch')
     return this.withUserLock(user, async () => {
       let existing = this.entries.get(user)
+      if (expectedRunningId && existing) throw new OwnerBusy()
       if (existing?.pendingDestroy) {
         await this.finishDestroy(existing, existing.pendingDestroy.manifest)
         existing = undefined
       }
       if (existing && existing.state === 'running') {
-        await existing.owner?.check()
+        await this.checkRunning(existing)
         return this.bindDsh(existing, grant)
       }
       if (existing?.paused && this.runtime.connect) {
@@ -314,13 +346,7 @@ export class AccountSandboxPool {
               await hasNativeWork(active)
             }
             elapsed.dshProbe = this.clock() - connected
-            await existing.owner?.check()
-            // A lost reply after COMMIT leaves durability unknown. Clear by account + VM.
-            if (existing.owner && existing.paused.durable !== false) await this.runtime.consumePaused?.(existing.handle)
-            existing.paused = undefined
-            existing.state = 'running'
-            existing.lastError = null
-            existing.lastSyncAttemptAt = this.clock()
+            await this.markRunning(existing, existing.paused.manifest.revision)
             elapsed.total = this.clock() - began
             this.emit(user, 'sandbox-resumed', existing.handle.id, elapsed)
             return active
@@ -346,22 +372,29 @@ export class AccountSandboxPool {
         await owner?.release()
         throw error
       }
-      const manifest = await this.storage.getJson<UserManifest>(userManifestKey(user)).catch(releaseOnFailure)
+      const running = owner && this.runtime.recoverRunning
+        ? await this.runtime.recoverRunning(user, expectedRunningId).catch(releaseOnFailure)
+        : null
+      // A list result can go stale. Background reconciliation must never wake a pause or create a VM.
+      if (expectedRunningId && !running) return releaseOnFailure(Error('Running CubeSandbox binding changed'))
+      const manifest = running ? null : await this.storage.getJson<UserManifest>(userManifestKey(user)).catch(releaseOnFailure)
       const manifestRead = this.clock()
       if (manifest && manifest.user !== user) return releaseOnFailure(Error('Unexpected archive owner'))
-      if (owner && this.runtime.recoverPaused) await owner.check().catch(releaseOnFailure)
-      const recovered = owner && this.runtime.recoverPaused
+      if (!running && owner && this.runtime.recoverPaused) await owner.check().catch(releaseOnFailure)
+      const recovered = running ?? (owner && this.runtime.recoverPaused
         ? await this.runtime.recoverPaused(user, manifest).catch(releaseOnFailure)
-        : null
+        : null)
       const handle = recovered ?? await this.runtime
         .create(user, { deferStart: Boolean(manifest || owner) })
         .catch(releaseOnFailure)
-      const elapsed: Record<string, number> = { manifest: manifestRead - began, ...handle.startupMs }
+      const elapsed: Record<string, number> = { ...handle.startupMs }
+      if (!running) elapsed.manifest = manifestRead - began
       const connected = this.clock()
       if (!recovered) this.emit(user, 'sandbox-created', `${handle.provider}:${handle.id}`)
 
       const entry: ActiveEntry = {
         owner,
+        liveHandoff: Boolean(running),
         protectUntil: 0,
         handle,
         dshCookie: '',
@@ -381,19 +414,17 @@ export class AccountSandboxPool {
       if (recovered) {
         // Authenticate this login with the still-running DSH. Never import an archive over a resumed VM.
         try {
-          await owner!.check()
+          await this.checkRunning(entry)
           const active = await this.bindDsh(entry, grant)
           await hasNativeWork(active)
-          await owner!.check()
-          await this.runtime.consumePaused!(handle)
-          entry.state = 'running'
+          await this.markRunning(entry, manifest?.revision)
           elapsed.dshProbe = this.clock() - connected
           elapsed.total = this.clock() - began
           this.emit(user, 'sandbox-resumed', handle.id, elapsed)
           return active
         } catch (error) {
           this.entries.delete(user)
-          this.runtime.leavePaused!(handle)
+          this.runtime.detach!(handle)
           this.emit(user, 'error', 'resume-unconfirmed')
           return releaseOnFailure(error)
         }
@@ -437,9 +468,7 @@ export class AccountSandboxPool {
         const bound = this.clock()
         elapsed.workspace = bound - authenticated
 
-        await owner?.check()
-        entry.state = 'running'
-        entry.lastSyncAttemptAt = this.clock()
+        await this.markRunning(entry)
         elapsed.total = this.clock() - began
         this.emit(user, 'dsh-ready', `pid=${readyState.dshPid ?? 'unknown'}`, elapsed)
         return { handle, dshCookie }
@@ -449,6 +478,11 @@ export class AccountSandboxPool {
         entry.lastError = msg
         this.emit(user, 'error', msg.slice(0, 200))
         this.entries.delete(user)
+        if (entry.liveHandoff) {
+          this.runtime.detach!(handle)
+          await owner?.release()
+          throw err
+        }
         await this.runtime
           .destroy(handle)
           .then(() => owner?.release())
@@ -469,7 +503,8 @@ export class AccountSandboxPool {
     const user = entry.handle.user
     entry.lastSyncAttemptAt = this.clock()
 
-    await entry.owner?.check()
+    if (mode === 'live') await this.checkRunning(entry)
+    else await entry.owner?.check()
     const prevManifest = await this.storage.getJson<UserManifest>(userManifestKey(user))
     if (prevManifest && prevManifest.user !== user) throw new Error('Unexpected archive owner')
     const nextWakeAt = this.native ? await nextAlarm(entry) : undefined
@@ -485,6 +520,7 @@ export class AccountSandboxPool {
       entry.state = 'syncing'
       // DSH flushes its session journal during shutdown. Sample only after it exits.
       await this.control.stopDsh(entry.handle)
+      entry.liveHandoff = false // A restarted DSH gets a new PID and launch path.
     }
     const fp = await this.control.fingerprint(entry.handle)
     const reuse = prevManifest ? await reusableArchives(this.storage, prevManifest, entry.checkpoint, fp, {
@@ -536,7 +572,8 @@ export class AccountSandboxPool {
     }
 
     if (nextWakeAt != null) await entry.owner?.reserveAlarm(nextWakeAt)
-    else await entry.owner?.check()
+    if (mode === 'live' && entry.liveHandoff) await this.checkRunning(entry)
+    else if (nextWakeAt == null) await entry.owner?.check()
     const published = await this.storage.putManifestIfRevision(userManifestKey(user), manifest, expectedRevision)
     await entry.owner?.checkpoint(nextWakeAt ?? null, nextRevision)
 
@@ -595,15 +632,22 @@ export class AccountSandboxPool {
       await entry.renewing
       if (this.entries.get(user) !== entry) return this.storage.getJson<UserManifest>(userManifestKey(user))
       if (entry.pendingDestroy) return this.finishDestroy(entry, entry.pendingDestroy.manifest)
-      if (entry.paused) {
-        const { manifest } = entry.paused
-        if (reason === 'shutdown' && entry.paused.durable) {
-          // A replacement gateway can obtain the lease and reconnect without a cold start.
-          this.runtime.leavePaused!(entry.handle)
+      if (reason === 'shutdown' && (entry.paused?.durable || (!entry.paused && entry.liveHandoff))) {
+        // Preserve the last checkpoint when possible, without stopping DSH or killing the VM.
+        try {
+          if (entry.paused) return entry.paused.manifest
+          return await this.syncEntry(entry, reason, 'live')
+        } catch {
+          this.emit(user, 'sync-error', 'shutdown-checkpoint-failed')
+          return null
+        } finally {
+          this.runtime.detach!(entry.handle)
           this.entries.delete(user)
           await entry.owner?.release()
-          return manifest
         }
+      }
+      if (entry.paused) {
+        const { manifest } = entry.paused
         if (reason === 'shutdown' || reason === 'logout') {
           await this.finishDestroy(entry, manifest)
         }
@@ -618,14 +662,18 @@ export class AccountSandboxPool {
         if (pause && (this.pins.has(user) || (this.native && await hasNativeWork(entry)))) throw new TaskBusy()
       } catch (err) {
         if (pause) entry.state = 'running'
-        if (err instanceof TaskBusy) throw err
+        if (err instanceof TaskBusy) {
+          if (entry.liveHandoff) await this.checkRunning(entry)
+          throw err
+        }
         const msg = err instanceof Error ? err.message : String(err)
         entry.syncError = msg
         entry.syncFailures++
         entry.retryAfter = this.clock() + Math.min(30_000, 2_000 * 2 ** Math.min(entry.syncFailures, 4))
         this.emit(user, 'sync-error', `abort-destroy: ${msg.slice(0, 160)}`)
         // Extend TTL so the sandbox stays alive until storage recovers; NEVER destroy unpersisted data!
-        await entry.owner?.check()
+        if (entry.state === 'running') await this.checkRunning(entry)
+        else await entry.owner?.check()
         await this.runtime.extend(entry.handle).catch(() => {})
         // Restart DSH cleanly so interactive users can continue working.
         if (entry.state === 'running') throw err
@@ -634,7 +682,7 @@ export class AccountSandboxPool {
           if (!restarted.launchPath) throw new Error('DSH restarted without launchPath')
           entry.webCookies = new WeakMap()
           await this.bindDsh(entry, this.activeGrant?.(user), restarted.launchPath)
-          entry.state = 'running'
+          await this.markRunning(entry)
         } catch (restartErr) {
           entry.state = 'error'
           entry.lastError = restartErr instanceof Error ? restartErr.message : String(restartErr)
@@ -646,7 +694,7 @@ export class AccountSandboxPool {
         const started = this.clock()
         try {
           if (!await pause(entry.handle)) throw new TaskBusy()
-          if (entry.owner && this.runtime.savePaused && this.runtime.leavePaused && this.runtime.consumePaused) {
+          if (entry.owner && this.runtime.savePaused && this.runtime.detach && this.runtime.saveRunning) {
             await entry.owner.check()
             const durable = await this.runtime.savePaused(entry.handle, manifest.revision)
             entry.paused = { manifest, checkedAt: this.clock(), durable }
@@ -654,6 +702,7 @@ export class AccountSandboxPool {
         } catch (err) {
           if (err instanceof TaskBusy) {
             entry.state = 'running'
+            if (entry.liveHandoff) await this.checkRunning(entry)
           } else {
             // The VM may already be paused. The next wake reconciles it via connect.
             entry.paused = { manifest, checkedAt: this.clock() }
@@ -701,11 +750,12 @@ export class AccountSandboxPool {
 
   private async renew(user: string, entry: ActiveEntry) {
     try {
-      await entry.owner?.check()
       if (entry.paused) {
+        await entry.owner?.check()
         entry.paused.checkedAt = this.clock()
         return
       }
+      await this.checkRunning(entry)
       const alive = await this.runtime.extend(entry.handle)
       if (this.entries.get(user) !== entry) return
       if (!alive) {
@@ -717,9 +767,9 @@ export class AccountSandboxPool {
     } catch (error) {
       // A transient control-plane outage does not establish that the old instance died.
       this.emit(user, 'error', 'renew-unconfirmed')
-      if (error instanceof Error && error.message === 'environment-lease-lost') {
+      if (this.entries.get(user) === entry && error instanceof Error && error.message === 'environment-lease-lost') {
         entry.state = 'error'
-        if (entry.paused?.durable) this.runtime.leavePaused!(entry.handle)
+        if (entry.paused?.durable || entry.liveHandoff) this.runtime.detach!(entry.handle)
         else await this.runtime.destroy(entry.handle)
         this.entries.delete(user)
         this.onSandboxDestroyed?.(entry.handle)
@@ -762,16 +812,26 @@ export class AccountSandboxPool {
   }
 
   private async reconcile() {
-    const lost = await this.runtime.reconcile!()
-    if (!lost.size) return
+    const { lost, running } = await this.runtime.reconcile!()
     for (const [user, entry] of this.entries) {
       if (!lost.has(entry.handle.id)) continue
       await this.withUserLock(user, async () => {
         if (this.entries.get(user) !== entry) return
-        this.runtime.leavePaused?.(entry.handle)
+        this.runtime.detach?.(entry.handle)
         await this.forget(user, entry)
         this.emit(user, 'error', 'sandbox-lost')
       })
+    }
+    // Restored web sessions can resume immediately. OAuth users reconnect on their
+    // next authenticated wake, without replaying any previous browser credentials.
+    for (const [user, id] of running) {
+      if (!this.native?.enabled(user) || this.entries.has(user) ||
+          this.busyUsers.has(user) || !this.getUserSessionState(user).activeCount) continue
+      try {
+        await this.open(user, this.activeGrant?.(user), id)
+      } catch (error) {
+        if (!(error instanceof OwnerBusy)) this.emit(user, 'error', 'takeover-unconfirmed')
+      }
     }
   }
 

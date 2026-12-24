@@ -15,7 +15,7 @@ import { LocalFsStorage } from '../src/storage/local-fs.js'
 import { packDirToTarZst } from '../src/storage/archive.js'
 import type { UserManifest } from '../src/storage/types.js'
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, seeded = true) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ac-recovery-'))
   const db = await openDatabase(path.join(dir, 'db'))
   const storage = new LocalFsStorage(path.join(dir,'s3'))
@@ -23,15 +23,22 @@ async function fixture(t: TestContext) {
   const user = 'u', cubeId = 'paused-cube'
   const id = createHash('sha256').update(cubeId).digest('hex').slice(0,12)
   const dshPid = 313, launchPath = '/?token=fixture', template = 'ac-dsh-warm'
-  const traffic = 'fixture-traffic', envdToken = 'fixture-envd'
+  const traffic = 'fixture-traffic'
+  let envdToken = 'fixture-envd'
   const keys = new SandboxKeys(db,key)
   const store = new ResumeStore(db,key)
   const env = new Environments(db, 420000)
-  const state = { connects: 0, lists: 0, creates: 0, vm: 'paused', error: 0, dshPid, login: '', lastSession: '',
+  const state = { connects: 0, lists: 0, creates: 0, inits: 0, deletes: 0, pauses: 0, starts: 0, stops: 0,
+    vm: seeded ? 'paused' : 'missing', renewals: 0, error: 0, dshPid, login: '', lastSession: '',
     logins: 0, expireCookie: false, now: 1000, pages: 0, listError: false, omit: false, detailError: false }
   const server = http.createServer((req,res) => {
     req.resume()
     res.setHeader('content-type','application/json')
+    if (req.url === '/v2/sandboxes' && req.method === 'POST') {
+      state.creates++
+      state.vm = 'running'
+      return res.writeHead(201).end(JSON.stringify({sandboxID:cubeId,envdVersion:'0.2.10',trafficAccessToken:traffic}))
+    }
     if (req.url?.startsWith('/v2/sandboxes?')) {
       state.pages++
       const query = new URL(req.url, 'http://localhost').searchParams
@@ -50,13 +57,19 @@ async function fixture(t: TestContext) {
       return res.end(JSON.stringify({sandboxID:cubeId,envdVersion:'0.2.10'}))
     }
     if (req.url === '/sandboxes/paused-cube/pause') {
+      state.pauses++
       state.vm = 'paused'
       return res.writeHead(204).end()
+    }
+    if (req.url === '/sandboxes/paused-cube/timeout') {
+      state.renewals++
+      return res.writeHead(state.vm === 'missing' ? 404 : 204).end()
     }
     if (req.url === '/sandboxes/paused-cube') {
       if (state.detailError) return res.writeHead(503).end('{}')
       if (state.vm === 'missing') return res.writeHead(404).end('{}')
       if (req.method === 'DELETE') {
+        state.deletes++
         state.vm = 'missing'
         return res.writeHead(204).end()
       }
@@ -65,6 +78,17 @@ async function fixture(t: TestContext) {
     if (req.headers['e2b-sandbox-id'] !== cubeId || req.headers['e2b-traffic-access-token'] !== traffic) {
       return res.writeHead(401).end('{}')
     }
+    if (req.url === '/init') {
+      state.inits++
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      return req.on('end', () => {
+        envdToken = JSON.parse(body).accessToken
+        res.writeHead(204).end()
+      })
+    }
+    if (req.url === '/api/workspace/create')
+      return res.end(JSON.stringify({result:{ok:true,value:{workspace:{id:'ws'}}}}))
     if (req.url === '/process.Process/List') {
       if (req.headers['x-access-token'] !== envdToken || req.headers['e2b-sandbox-port'] !== '49983') {
         return res.writeHead(401).end('{}')
@@ -104,12 +128,20 @@ async function fixture(t: TestContext) {
     schemaVersion:1,user,revision:1,updatedAt:1000,workspaceBlob:ref,dshStateBlob:ref,
     indexBlob:ref,sandboxId:id,reason:'sleep',
   }
-  await storage.putManifestIfRevision(userManifestKey(user),manifest,0)
-  await keys.record({sandboxId:id,cubeSandboxId:cubeId,account:user,provider:'cubesandbox',envdToken})
-  await store.save(user,id,1,{cubeId,dshPid,launchPath,traffic,template,createdAt:100})
-  function processPool(activeCount = 1) {
+  if (seeded) {
+    await storage.putManifestIfRevision(userManifestKey(user),manifest,0)
+    await keys.record({sandboxId:id,cubeSandboxId:cubeId,account:user,provider:'cubesandbox',envdToken})
+    await store.save(user,id,1,{cubeId,dshPid,launchPath,traffic,template,createdAt:100})
+  }
+  function processPool(activeCount = 1, coldStart = false) {
     const runtime = new CubeSandboxRuntime(cfg,360000,path.resolve('guest'),undefined,keys,store)
-    runtime.create = async () => { state.creates++; throw Error('archive-rebuild') }
+    if (coldStart) {
+      runtime.control.dshLaunch = async () => ({ ready:true, dshPid, launchPath })
+      runtime.control.startDshAndWait = async handle => { state.starts++; return runtime.control.dshLaunch(handle) }
+    } else {
+      runtime.create = async () => { state.creates++; throw Error('archive-rebuild') }
+    }
+    runtime.control.stopDsh = async () => { state.stops++ }
     runtime.control.exportArchive = async () => archive
     runtime.control.fingerprint = async () => ({ fingerprint:'fp',workEntries:1,dshEntries:0 })
     return new AccountSandboxPool({
@@ -119,8 +151,126 @@ async function fixture(t: TestContext) {
       native:{enabled:()=>true,earlyMs:1000,batchSize:2,environments:env},
     })
   }
-  return {processPool,db,keys,store,state,user,id,manifest,env,cfg}
+  return {processPool,db,keys,store,state,user,id,manifest,env,cfg,storage}
 }
+
+it('takes over a fresh live VM before its first archive, including when storage is down', async t => {
+  const { processPool, state, user, id, store, storage, db } = await fixture(t, false)
+  const first = processPool(1, true)
+  const grant = { user, accessToken: async () => 'first-login', expired: () => false }
+  const original = await first.wake(user, grant)
+  assert.equal((await store.loadRunning(user))?.id, id)
+  assert.equal(await storage.getJson(userManifestKey(user)), null)
+  const rows = await db.rows('SELECT * FROM ac_paused_sandboxes')
+  assert.doesNotMatch(JSON.stringify(rows), /first-login|fixture-|dsh=|token=|paused-cube/)
+  let reads = 0
+  storage.getJson = async () => { reads++; throw Error('storage unavailable') }
+  await first.shutdownAll()
+  assert.equal(state.vm, 'running')
+  const before = reads
+  const second = processPool()
+  const fresh = { ...grant, accessToken: async () => 'second-login' }
+  const [a, b] = await Promise.all([second.wake(user, fresh), second.wake(user, fresh)])
+  assert.equal(reads, before)
+  assert.equal(a.handle, b.handle)
+  assert.equal(a.handle.id, id)
+  assert.equal(a.handle.createdAt, original.handle.createdAt)
+  assert.equal(state.login, 'w3-sso=second-login')
+  assert.equal(state.lastSession, 'dsh=renewed')
+  assert.equal(state.logins, 2)
+  await second.shutdownAll()
+  assert.equal(state.creates, 1)
+  assert.equal(state.inits, 1)
+  assert.equal(state.starts, 1)
+  assert.equal(state.connects, 1)
+  assert.equal(state.lists, 1)
+  assert.equal(state.pauses + state.deletes + state.stops, 0)
+})
+
+it('reclaims an expired live lease from native inventory without letting the stale gateway kill the VM', async t => {
+  const { processPool, db, user, state, id, store } = await fixture(t)
+  const old = processPool()
+  await old.wake(user)
+  await old.sync(user)
+  const [lease] = await db.rows('SELECT expires_ms-db_now_ms() AS remaining FROM ac_environments WHERE account=?', user)
+  assert.ok(Number(lease.remaining) > 0 && Number(lease.remaining) <= 30_000)
+  const next = processPool()
+  await assert.rejects(next.wake(user), OwnerBusy)
+  assert.equal(state.connects, 1)
+  await db.rows('UPDATE ac_environments SET expires_ms=0 WHERE account=?', user)
+  await next.tick()
+  assert.equal(next.getActive(user)?.handle.id, id)
+  assert.equal(state.pages, 2)
+  assert.equal(state.connects, 2)
+  await assert.rejects(old.wake(user), /lease-lost/)
+  assert.equal(old.getActive(user), null)
+  await old.shutdownAll()
+  assert.equal(state.deletes + state.stops + state.creates, 0)
+  assert.equal((await store.loadRunning(user))?.id, id)
+  await next.shutdownAll()
+  assert.equal(state.vm, 'running')
+})
+
+it('detaches a stale renewer and clears both credentials when the new owner confirms loss', async t => {
+  const { processPool, state, db, user, store, keys, id } = await fixture(t)
+  const first = processPool()
+  const a = await first.wake(user)
+  await db.rows('UPDATE ac_environments SET expires_ms=0 WHERE account=?', user)
+  const second = processPool()
+  const b = await second.wake(user)
+  a.handle.renewedAt = b.handle.renewedAt = state.now
+  state.now += 16_000
+  await first.tick()
+  assert.equal(first.getActive(user), null)
+  assert.equal(state.deletes + state.renewals, 0)
+  assert.ok(await store.loadRunning(user))
+  await second.tick()
+  assert.equal(state.renewals, 1)
+  b.handle.renewedAt = state.now
+  state.now += 16_000
+  state.vm = 'missing'
+  await second.tick()
+  assert.equal(state.renewals, 2)
+  assert.equal(second.getActive(user), null)
+  assert.equal(await store.loadRunning(user), null)
+  assert.equal(await keys.getActive(id), null)
+})
+
+it('keeps a live binding for retry after connect, process verification or DSH authentication fails', async t => {
+  const { processPool, state, user, store, keys, id } = await fixture(t)
+  const first = processPool()
+  await first.wake(user)
+  await first.shutdownAll()
+  const next = processPool(0)
+  await next.tick()
+  assert.equal(state.connects, 1)
+  state.error = 503
+  await assert.rejects(next.wake(user))
+  state.error = 404
+  await assert.rejects(next.wake(user))
+  state.error = 0
+  state.dshPid++
+  await assert.rejects(next.wake(user), /verify suspended/)
+  state.dshPid--
+  await assert.rejects(next.wake(user, { user, accessToken: async () => { throw Error('grant expired') },
+    expired: () => true }), /grant expired/)
+  assert.equal((await store.loadRunning(user))?.id, id)
+  assert.equal(state.creates + state.deletes + state.pauses, 0)
+  state.error = 404
+  state.vm = 'missing'
+  await assert.rejects(next.wake(user), /archive-rebuild/)
+  assert.equal(state.creates, 1)
+  assert.equal(await store.loadRunning(user), null)
+  assert.equal(await keys.getActive(id), null)
+})
+
+it('does not duplicate a live VM from an older gateway with incomplete connection details', async t => {
+  const { processPool, state, user, store, id } = await fixture(t)
+  await store.clear(user, id)
+  state.vm = 'running'
+  await assert.rejects(processPool().wake(user), /credentials unavailable/)
+  assert.equal(state.connects + state.creates + state.deletes, 0)
+})
 
 it('hands off confirmed pauses across gateways, with fresh DSH authentication and no VM fork',async t=>{
   const {processPool,db,store,state,user,id,manifest,env,cfg}=await fixture(t)
@@ -155,7 +305,7 @@ it('hands off confirmed pauses across gateways, with fresh DSH authentication an
   await second.shutdownAll()
 })
 
-it('clears a pause committed before a lost response and retries an expired password login once', async t => {
+it('replaces a pause committed before a lost response and retries an expired password login once', async t => {
   const { processPool, state, user, store, db } = await fixture(t)
   const pool = processPool()
   await pool.wake(user)
@@ -170,7 +320,7 @@ it('clears a pause committed before a lost response and retries an expired passw
   await pool.wake(user)
   assert.equal(state.logins, 2)
   assert.equal(state.creates, 0)
-  assert.deepEqual(await db.rows('SELECT account FROM ac_paused_sandboxes'), [])
+  assert.ok(await store.loadRunning(user))
   store.save = save
   await pool.sleep(user)
   await pool.shutdownAll()

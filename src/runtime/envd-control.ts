@@ -49,7 +49,7 @@ export class EnvdControl implements GuestControl {
     })
   }
 
-  async suspendedDsh(handle: SandboxHandle): Promise<Ready> {
+  async dshLaunch(handle: SandboxHandle): Promise<Ready> {
     const entry = this.instance(handle)
     if (!entry.running) throw Error('Missing DSH launch record')
     return entry.running

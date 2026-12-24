@@ -59,15 +59,17 @@ export interface SandboxRuntime {
   pause?(handle: SandboxHandle): Promise<boolean>
   /** Null only after confirming the original sandbox no longer exists. */
   connect?(handle: SandboxHandle): Promise<Record<string, number> | null>
+  /** A live attachment is independent of the last archive, which may not exist yet. */
+  saveRunning?(handle: SandboxHandle, pausedRevision?: number): Promise<boolean>
+  recoverRunning?(user: string, expectedId?: string): Promise<SandboxHandle | null>
   /** Use only after a confirmed pause and a successful archive checkpoint under the account lease. */
   savePaused?(handle: SandboxHandle, revision: number): Promise<boolean>
   recoverPaused?(user: string, manifest: UserManifest | null): Promise<SandboxHandle | null>
   discardPaused?(user: string, manifest: UserManifest): Promise<void>
-  /** Return local handle IDs whose deletion was confirmed by the provider. */
-  reconcile?(): Promise<Set<string>>
-  consumePaused?(handle: SandboxHandle): Promise<void>
+  /** Provider-confirmed losses and running account bindings, using local handle IDs. */
+  reconcile?(): Promise<{ lost: Set<string>; running: Map<string, string> }>
   /** Drop only this process's references. Preserve the VM and its durable credentials. */
-  leavePaused?(handle: SandboxHandle): void
+  detach?(handle: SandboxHandle): void
   extend(handle: SandboxHandle): Promise<boolean>
   destroy(handle: SandboxHandle): Promise<void>
 }
