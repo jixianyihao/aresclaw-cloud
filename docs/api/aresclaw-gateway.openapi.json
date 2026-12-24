@@ -1,0 +1,4278 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "AresClaw 网关",
+    "version": "0.1.0",
+    "description": "网页先访问 GET /_ac/login。启用 OAuth 2.0 时在浏览器完成 OIDC 授权码登录，否则使用表单。后续网页请求使用网关 Cookie。外部系统的 /v1 接口另用 Bearer 令牌。 网关在建立或重建 DSH 登录态时通过 Cookie: w3-sso=<access_token> 传给沙盒认证插件。后续 HTTP 和 WebSocket 请求只使用 DSH 会话 Cookie。"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:14318",
+      "description": "内网部署端口转发示例。使用站点域名时替换为实际网关源地址。"
+    }
+  ],
+  "tags": [
+    {
+      "name": "网站功能 / 登录与沙盒",
+      "description": "先通过浏览器登录。OAuth 模式由认证中心回调，密码模式提交表单。查看上次同步的内容无需唤醒。"
+    },
+    {
+      "name": "网站功能 / 会话记录与导出",
+      "description": "上次同步的记录可以直接查。在线会话的搜索、整理和导出需要沙盒运行。"
+    },
+    {
+      "name": "网站功能 / 文件与工作区",
+      "description": "取回上次保存的文件可直接下载。读取正在编辑的文件时先唤醒沙盒。发给模型的附件在“发消息与选模型”中。"
+    },
+    {
+      "name": "外部系统接入 / 执行任务",
+      "description": "用 prompt 提交任务，保存 run_id，按这个 ID 查询进度和最终回答。"
+    },
+    {
+      "name": "外部系统接入 / 任务输入与结果文件",
+      "description": "上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。"
+    },
+    {
+      "name": "外部系统接入 / 定时计划",
+      "description": "用 at 约定单次执行时间，或用 cron 配置周期。用 schedule_id 管理计划，用 run_id 查询某一次执行。"
+    },
+    {
+      "name": "开发与维护 / 健康检查与网页资源",
+      "description": "仅检查服务是否可访问时，调用健康检查即可。页面和脚本供浏览器加载。"
+    }
+  ],
+  "paths": {
+    "/_ac/login": {
+      "get": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "loginPage",
+        "summary": "打开登录页或发起 OAuth 登录",
+        "description": "未登录时，OAuth 模式返回 302，浏览器转到认证中心，临时 Cookie 有效期为 300 秒。密码模式返回 200 登录页。已有网站会话时返回 303，前往 /_ac/。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "登录页面",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "前往 /_ac/",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "跳转地址"
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          },
+          "302": {
+            "description": "启动 OIDC 授权码流程，设置临时 Cookie 并转向认证中心",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "跳转地址"
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "设置或清除登录会话"
+              }
+            }
+          },
+          "502": {
+            "description": "认证服务暂时不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "oauth-provider-unavailable"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/登录与退出",
+        "x-use-case": "登录与退出"
+      },
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "login",
+        "summary": "使用账号和密码登录",
+        "description": "仅在未启用 OAuth 时提交 user、pass 表单。成功返回 303，后续请求沿用网站 Cookie。启用 OAuth 后返回 405，请从 GET /_ac/login 开始。 使用 URL 编码表单，最多 4096 字节。默认会话有效期 12 小时，可通过配置调整。",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "description": "用户名和口令",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Login"
+              }
+            }
+          }
+        },
+        "responses": {
+          "303": {
+            "description": "登录成功，前往 /_ac/",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "跳转地址"
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "设置或清除登录会话"
+              }
+            }
+          },
+          "401": {
+            "description": "账号或口令错误",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "415": {
+            "description": "请使用 URL 编码表单"
+          },
+          "429": {
+            "description": "尝试过于频繁",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "网站已启用 OAuth，无法提交密码",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "oauth-login-required"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/登录与退出",
+        "x-use-case": "登录与退出"
+      }
+    },
+    "/_ac/oauth/callback": {
+      "get": {
+        "operationId": "oauthCallback",
+        "security": [
+          {
+            "OAuthFlow": []
+          },
+          {
+            "SecureOAuthFlow": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "认证中心返回的一次性授权码，仅允许一个值。"
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "原样返回发起登录时的 state，仅允许一个值。"
+          },
+          {
+            "name": "iss",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "如提供，须与已配置的 issuer 一致。"
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "清除临时 Cookie，创建网站会话并转到 /_ac/",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "跳转地址"
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "设置或清除登录会话"
+              }
+            }
+          },
+          "401": {
+            "description": "授权失败、已过期、重复回调或身份未映射",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "oauth-login-failed"
+                }
+              }
+            }
+          }
+        },
+        "summary": "接收 OAuth 登录回调",
+        "description": "仅 OAuth 模式启用。由认证中心重定向到同一浏览器，保留发起登录时的临时 Cookie。网关校验 state、PKCE 和 ID Token 的签名、签发方、受众及 nonce，再按 issuer 与 sub 显式匹配已有账号。成功设置网站 Cookie 并跳转到 /_ac/。请勿在 Postman 手填或重放授权码。",
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "x-apifox-folder": "网站功能/登录与沙盒/登录与退出",
+        "x-use-case": "登录与退出"
+      }
+    },
+    "/_ac/logout": {
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "logout",
+        "summary": "退出网站并清除 Cookie",
+        "description": "清除当前站点会话并跳转。最后一个网站会话退出时异步尝试保存工作区并回收沙盒。此操作不注销上游认证中心会话。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "清除网关 Cookie，跳转至登录入口或自动登录的门户",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "跳转地址"
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "设置或清除登录会话"
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/登录与退出",
+        "x-use-case": "登录与退出"
+      }
+    },
+    "/_ac/api/overview": {
+      "get": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "overview",
+        "summary": "查看账号、沙盒和最近同步的内容",
+        "description": "登录后即可查看。sessions 和 files 来自上次同步，sandbox 是当前运行状态。\n\n沙盒状态、生命周期事件、最近一次归档的会话和文件。配置资源缓存时可能有 webAssets。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Overview"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/查看运行情况",
+        "x-use-case": "查看运行情况"
+      }
+    },
+    "/_ac/api/state": {
+      "get": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "state",
+        "summary": "查询沙盒状态和最近同步时间",
+        "description": "登录后即可查看。sandbox.state 表示运行状态，manifest 为 null 表示尚无同步记录。\n\n仅读取状态和归档摘要。manifest 在首次归档前为 null。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/State"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/查看运行情况",
+        "x-use-case": "查看运行情况"
+      }
+    },
+    "/_ac/api/activity": {
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "activity",
+        "summary": "记录用户活动，更新空闲时间",
+        "description": "上报用户活动时间。响应 204，无需读取返回体。\n\n更新活跃时间。请求体与响应体均为空。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "已记录"
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/查看运行情况",
+        "x-use-case": "查看运行情况"
+      }
+    },
+    "/_ac/api/wake": {
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "wake",
+        "summary": "唤醒或复用当前用户的沙盒",
+        "description": "等待 state=running 后再调用 DSH。复用在线沙盒，已暂停时先尝试连接原实例。网关在建立或重建 DSH 登录态时通过 Cookie: w3-sso=<access_token> 传给沙盒认证插件。后续 HTTP 和 WebSocket 请求只使用 DSH 会话 Cookie。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "沙盒已就绪",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "running"
+                      ]
+                    },
+                    "sandboxId": {
+                      "type": "string"
+                    },
+                    "redirect": {
+                      "type": "string",
+                      "enum": [
+                        "/"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "sandboxId",
+                    "redirect"
+                  ]
+                },
+                "example": {
+                  "state": "running",
+                  "sandboxId": "example-sandbox",
+                  "redirect": "/"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "409": {
+            "description": "后台任务活跃",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "background-task-active"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "环境由另一个工作进程持有",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "environment-owned-by-another-worker"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "description": "建议 2 秒后重试"
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/唤醒、同步与休眠",
+        "x-use-case": "唤醒、同步与休眠"
+      }
+    },
+    "/_ac/api/sync": {
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "sync",
+        "summary": "立即同步会话和工作区文件",
+        "description": "保存当前工作区与会话。成功后可根据 revision 和 updatedAt 确认本次同步。\n\n归档工作区与会话，返回归档版本和条目数。无请求体。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "revision": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "updatedAt": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "Unix 时间戳，单位为毫秒",
+                      "nullable": true
+                    },
+                    "fileCount": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "sessionCount": {
+                      "type": "integer",
+                      "format": "int64"
+                    }
+                  },
+                  "required": [
+                    "revision",
+                    "updatedAt",
+                    "fileCount",
+                    "sessionCount"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "409": {
+            "description": "后台任务活跃",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "background-task-active"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "环境由另一个工作进程持有",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "environment-owned-by-another-worker"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "description": "建议 2 秒后重试"
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/唤醒、同步与休眠",
+        "x-use-case": "唤醒、同步与休眠"
+      }
+    },
+    "/_ac/api/sleep": {
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "sleep",
+        "summary": "保存数据并休眠沙盒",
+        "description": "先保存再尝试暂停或回收。下次使用 wake 恢复，返回状态以 state 为准。\n\n保存状态并尝试暂停或回收，实际状态以 state 为准。无请求体。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "sleeping",
+                        "paused",
+                        "waking",
+                        "running",
+                        "syncing",
+                        "error"
+                      ]
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "updatedAt": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "Unix 时间戳，单位为毫秒",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "revision",
+                    "updatedAt"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "409": {
+            "description": "后台任务活跃",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "background-task-active"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "环境由另一个工作进程持有",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "environment-owned-by-another-worker"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "description": "建议 2 秒后重试"
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/唤醒、同步与休眠",
+        "x-use-case": "唤醒、同步与休眠"
+      }
+    },
+    "/_ac/api/sessions": {
+      "get": {
+        "tags": [
+          "网站功能 / 会话记录与导出"
+        ],
+        "operationId": "archiveSessions",
+        "summary": "列出上次同步的会话",
+        "description": "登录即可查看。用 sessions 数组中的 sessionId 查询对应的已同步消息。\n\n读取归档索引，未归档时 revision 为 0，updatedAt 为 null。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "revision": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "updatedAt": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "Unix 时间戳，单位为毫秒",
+                      "nullable": true
+                    },
+                    "sessions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SessionSummary"
+                      }
+                    }
+                  },
+                  "required": [
+                    "revision",
+                    "updatedAt",
+                    "sessions"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/会话记录与导出/上次同步的会话 · 无需唤醒",
+        "x-use-case": "上次同步的会话 · 无需唤醒"
+      }
+    },
+    "/_ac/api/sessions/{sessionId}": {
+      "get": {
+        "tags": [
+          "网站功能 / 会话记录与导出"
+        ],
+        "operationId": "archiveSession",
+        "summary": "读取已同步的消息与工具记录",
+        "description": "传入已同步的 sessionId。如果要接着聊天，先唤醒沙盒，再用同一个会话 ID 发消息。\n\n包含消息、思考和工具记录。使用已归档的会话 ID。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "归档会话 ID，不能包含斜杠"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "session": {
+                      "$ref": "#/components/schemas/Session"
+                    }
+                  },
+                  "required": [
+                    "session"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "会话 ID 无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "invalid-session-id"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "404": {
+            "description": "归档中无此会话",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "session-not-found"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/会话记录与导出/上次同步的会话 · 无需唤醒",
+        "x-use-case": "上次同步的会话 · 无需唤醒"
+      }
+    },
+    "/_ac/api/files": {
+      "get": {
+        "tags": [
+          "网站功能 / 文件与工作区"
+        ],
+        "operationId": "archiveFiles",
+        "summary": "列出上次同步的文件",
+        "description": "无需唤醒。下一步把列表中的 path 用作下载接口的查询参数。\n\n读取最近一次归档的文件索引。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "revision": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "updatedAt": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "Unix 时间戳，单位为毫秒",
+                      "nullable": true
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ArchivedFile"
+                      }
+                    }
+                  },
+                  "required": [
+                    "revision",
+                    "updatedAt",
+                    "files"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/文件与工作区/上次同步的文件 · 无需唤醒",
+        "x-use-case": "上次同步的文件 · 无需唤醒"
+      }
+    },
+    "/_ac/api/files/download": {
+      "get": {
+        "tags": [
+          "网站功能 / 文件与工作区"
+        ],
+        "operationId": "archiveDownload",
+        "summary": "按工作区相对路径下载已同步文件",
+        "description": "使用上次同步所得的相对路径，查询参数需 URL 编码。返回文件字节。\n\n按工作区相对路径读取最近归档。路径须 URL 编码。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "从 files 列表取得的相对路径"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "二进制文件",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "附件及 UTF-8 文件名"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "缺少路径或路径无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "invalid-path"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "404": {
+            "description": "归档或文件不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "file-not-found"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "网站功能/文件与工作区/上次同步的文件 · 无需唤醒",
+        "x-use-case": "上次同步的文件 · 无需唤醒"
+      }
+    },
+    "/v1/agent/runs": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "createRun",
+        "summary": "提交一次任务，获取 run_id",
+        "description": "prompt 必填。batch 使用独立环境，personal 需要绑定网站账号。返回 202 后按 run_id 查询。\n\n异步提交，记录 run_id 后查询结果。personal 可以复用会话，batch 在隔离环境执行。仅在 batch 模式使用输入制品。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[\\w.:-]{1,128}$"
+            },
+            "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "JSON 最多 128 KiB。只允许声明过的字段。",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunRequest"
+              },
+              "examples": {
+                "batch": {
+                  "value": {
+                    "mode": "batch",
+                    "prompt": "请简短介绍你的能力。"
+                  }
+                },
+                "personal": {
+                  "value": {
+                    "mode": "personal",
+                    "prompt": "继续上一轮的讨论。",
+                    "session_id": "example-session"
+                  }
+                },
+                "withFile": {
+                  "value": {
+                    "mode": "batch",
+                    "prompt": "请总结输入文件，并保存为 summary.txt。",
+                    "input_artifact_ids": [
+                      "10000000-0000-4000-8000-000000000001"
+                    ],
+                    "outputs": [
+                      "summary.txt"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "任务已受理",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "客户端未绑定网页账号",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "personal-access-denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "相同幂等键对应不同请求",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "idempotency-conflict"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "JSON 超出 128 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too-large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "请使用 application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "expected-json"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/提交与查询",
+        "x-use-case": "提交与查询"
+      },
+      "get": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "listRuns",
+        "summary": "列出最近提交的任务",
+        "description": "按创建时间倒序返回最新 100 条，当前不支持分页。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Run"
+                      },
+                      "maxItems": 100
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/提交与查询",
+        "x-use-case": "提交与查询"
+      }
+    },
+    "/v1/agent/runs/{runId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "getRun",
+        "summary": "查询任务进度、回答和结果文件",
+        "description": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。\n\n成功后读取 text 和 artifacts。waiting 表示需要人工处理。unknown 时先确认原任务的执行结果。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "任务 run_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/提交与查询",
+        "x-use-case": "提交与查询"
+      }
+    },
+    "/v1/agent/runs/{runId}/cancel": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "cancelRun",
+        "summary": "取消指定任务",
+        "description": "无请求体。可能先进入 cancelling。已经运行或等待中的 personal 任务需在原会话取消。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "任务 run_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "请回到原会话取消",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "cancel-in-original-conversation"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/提交与查询",
+        "x-use-case": "提交与查询"
+      }
+    },
+    "/v1/artifacts": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 任务输入与结果文件"
+        ],
+        "operationId": "uploadArtifact",
+        "summary": "上传任务输入文件",
+        "description": "文件名放在查询参数 name，直接发送二进制文件，单个文件最大 16 MiB。返回的 id 传入 batch 任务的 input_artifact_ids。\n\nname 放在查询串，请求体直接传文件字节，最多 16 MiB。返回的 id 用于输入制品列表或下载。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 240,
+              "description": "仅文件名，最多 255 个 UTF-8 字节。不得含路径分隔符、控制字符、Windows 保留名或以空格和点结尾。"
+            },
+            "description": "文件名，须 URL 编码"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "原始文件字节，不使用 multipart",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "上传成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Artifact"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "文件超过 16 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too-large"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/任务输入与结果文件/上传与下载",
+        "x-use-case": "上传与下载"
+      }
+    },
+    "/v1/artifacts/{artifactId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 任务输入与结果文件"
+        ],
+        "operationId": "downloadArtifact",
+        "summary": "下载任务文件",
+        "description": "用上传返回的 id，或执行结果 artifacts 中的 id 下载。\n\n当前客户端的制品，服务端校验 SHA-256 后返回附件。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "制品 id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "二进制文件",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "附件及 UTF-8 文件名"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "数据缺失或校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "artifact-incomplete"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/任务输入与结果文件/上传与下载",
+        "x-use-case": "上传与下载"
+      }
+    },
+    "/v1/agent/schedules": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "createSchedule",
+        "summary": "创建一次性或周期计划",
+        "description": "at 和 cron 二选一。使用 at 指定带时区的日期时间，或用五段 cron 指定周期。默认时区 Asia/Shanghai。\n\n选择 at 或 cron 其中一项。at 必须带时区，cron 默认按 Asia/Shanghai 解析。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[\\w.:-]{1,128}$"
+            },
+            "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "JSON 最多 128 KiB。只允许声明过的字段。",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleRequest"
+              },
+              "examples": {
+                "weekday": {
+                  "value": {
+                    "mode": "batch",
+                    "prompt": "请简短介绍你的能力。",
+                    "cron": "0 9 * * 1-5",
+                    "timezone": "Asia/Shanghai"
+                  }
+                },
+                "once": {
+                  "value": {
+                    "mode": "batch",
+                    "prompt": "请简短介绍你的能力。",
+                    "at": "2030-01-01T09:00:00+08:00"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "已创建计划",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "客户端未绑定网页账号",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "personal-access-denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "相同幂等键对应不同请求",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "idempotency-conflict"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "JSON 超出 128 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too-large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "请使用 application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "expected-json"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/创建与查询",
+        "x-use-case": "创建与查询"
+      },
+      "get": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "listSchedules",
+        "summary": "列出当前客户端的计划",
+        "description": "仅返回未删除的计划。按创建时间倒序返回最新 100 条，当前不支持分页。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Schedule"
+                      },
+                      "maxItems": 100
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/创建与查询",
+        "x-use-case": "创建与查询"
+      }
+    },
+    "/v1/agent/schedules/{scheduleId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "getSchedule",
+        "summary": "查看计划详情和下次执行时间",
+        "description": "next_at 为下次触发的 Unix 毫秒时间戳，可为 null。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scheduleId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "计划 schedule_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/创建与查询",
+        "x-use-case": "创建与查询"
+      },
+      "delete": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "deleteSchedule",
+        "summary": "删除计划",
+        "description": "计划进入 deleted 状态，后续查询返回 404。无请求体。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scheduleId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "计划 schedule_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "计划已结束或状态被并发修改",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/执行与管理",
+        "x-use-case": "执行与管理"
+      }
+    },
+    "/v1/agent/schedules/{scheduleId}/run": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "triggerSchedule",
+        "summary": "立即额外执行一次",
+        "description": "按计划已有配置提交新任务。用返回的 run_id 查询本次结果。\n\n创建一次关联计划的独立任务，无请求体。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scheduleId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "计划 schedule_id"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[\\w.:-]{1,128}$"
+            },
+            "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "已受理",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "相同幂等键对应不同请求",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "idempotency-conflict"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/执行与管理",
+        "x-use-case": "执行与管理"
+      }
+    },
+    "/v1/agent/schedules/{scheduleId}/runs": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "listScheduleRuns",
+        "summary": "查看计划历次执行结果",
+        "description": "按创建时间倒序返回最新 100 条，当前不支持分页。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scheduleId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "计划 schedule_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Run"
+                      },
+                      "maxItems": 100
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/执行与管理",
+        "x-use-case": "执行与管理"
+      }
+    },
+    "/v1/agent/schedules/{scheduleId}/pause": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "pauseSchedule",
+        "summary": "暂停计划",
+        "description": "暂停后 next_at 为空。无请求体。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scheduleId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "计划 schedule_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "计划已结束或状态被并发修改",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/执行与管理",
+        "x-use-case": "执行与管理"
+      }
+    },
+    "/v1/agent/schedules/{scheduleId}/resume": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 定时计划"
+        ],
+        "operationId": "resumeSchedule",
+        "summary": "恢复计划",
+        "description": "重新计算下次触发时间。无请求体。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scheduleId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "计划 schedule_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或幂等键无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的客户端凭据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bearer-required"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或不属于当前客户端",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不支持",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "method-not-allowed"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "计划已结束或状态被并发修改",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/定时计划/执行与管理",
+        "x-use-case": "执行与管理"
+      }
+    },
+    "/_ac/health": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "health",
+        "summary": "检查网关运行和存储模式",
+        "description": "任何人都能查询网关运行模式和存储类型，不涉及登录或启动沙盒。\n\n无需登录。仅返回网关状态、运行模式和存储类型。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "网关运行中",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "mode": {
+                      "type": "string",
+                      "enum": [
+                        "local",
+                        "aliyun-e2b",
+                        "cubesandbox"
+                      ]
+                    },
+                    "storage": {
+                      "type": "string",
+                      "enum": [
+                        "local-fs",
+                        "s3"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "mode",
+                    "storage"
+                  ]
+                },
+                "example": {
+                  "ok": true,
+                  "mode": "cubesandbox",
+                  "storage": "s3"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/服务检查",
+        "x-use-case": "服务检查"
+      }
+    },
+    "/_ac": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "portalRedirect",
+        "summary": "跳转到门户首页",
+        "description": "未登录时前往登录页。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "前往 /_ac/ 或 /_ac/login",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "跳转地址"
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/网页入口",
+        "x-use-case": "网页入口"
+      }
+    },
+    "/_ac/": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "portalPage",
+        "summary": "显示门户首页",
+        "description": "HTML 页面。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "门户页面",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "前往登录页",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "跳转地址"
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/网页入口",
+        "x-use-case": "网页入口"
+      }
+    },
+    "/_ac/portal.css": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "portalCss",
+        "summary": "加载门户样式",
+        "description": "公开静态资源。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "门户样式",
+            "content": {
+              "text/css": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/静态资源",
+        "x-use-case": "静态资源"
+      }
+    },
+    "/_ac/portal.js": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "portalJs",
+        "summary": "加载门户脚本",
+        "description": "公开静态资源。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "门户脚本",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/静态资源",
+        "x-use-case": "静态资源"
+      }
+    },
+    "/_ac/activity.mjs": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "activityJs",
+        "summary": "加载活动上报脚本",
+        "description": "公开静态资源。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "活动上报模块",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/静态资源",
+        "x-use-case": "静态资源"
+      }
+    },
+    "/_ac/http-compat.js": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "httpCompat",
+        "summary": "加载浏览器兼容脚本",
+        "description": "公开静态资源。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "兼容脚本",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/静态资源",
+        "x-use-case": "静态资源"
+      }
+    },
+    "/_ac/api/web-assets": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "webAssets",
+        "summary": "获取已缓存的前端资源清单",
+        "description": "仅在模板匹配且缓存非空时提供，不能添加查询参数。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要网页登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "login-required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "同源校验失败"
+          },
+          "404": {
+            "description": "没有可用资源清单",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "not-found"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal-error"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/静态资源",
+        "x-use-case": "静态资源"
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "WebSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "acaccess",
+        "description": "网页登录成功后由 Cookie 管理器自动保存。"
+      },
+      "SecureWebSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-acaccess",
+        "description": "启用安全 Cookie 的 HTTPS 部署。"
+      },
+      "AgentToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "已注册客户端的 PAT 或带 aresclaw.run 权限的 JWT。仅用于 /v1。"
+      },
+      "OAuthFlow": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "ac-oauth",
+        "description": "发起 OIDC 登录的浏览器自动携带，仅限回调使用。"
+      },
+      "SecureOAuthFlow": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-ac-oauth",
+        "description": "发起 OIDC 登录的浏览器自动携带，仅限回调使用。"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "Sandbox": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "sleeping",
+              "paused",
+              "waking",
+              "running",
+              "syncing",
+              "error"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "nullable": true
+          },
+          "provider": {
+            "type": "string",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒",
+            "nullable": true
+          },
+          "renewedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒",
+            "nullable": true
+          },
+          "lastSyncedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒",
+            "nullable": true
+          },
+          "lastSyncReason": {
+            "type": "string",
+            "enum": [
+              "periodic",
+              "manual",
+              "sleep",
+              "idle",
+              "logout",
+              "shutdown",
+              "migration",
+              null
+            ],
+            "nullable": true
+          },
+          "idleDeadline": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒",
+            "nullable": true
+          },
+          "wsConnections": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "syncError": {
+            "type": "string",
+            "nullable": true
+          },
+          "lastError": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "required": [
+          "state",
+          "id",
+          "provider",
+          "createdAt",
+          "renewedAt",
+          "lastSyncedAt",
+          "lastSyncReason",
+          "idleDeadline",
+          "wsConnections",
+          "syncError",
+          "lastError"
+        ]
+      },
+      "Event": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "wake",
+              "sandbox-created",
+              "sandbox-paused",
+              "sandbox-resumed",
+              "state-restored",
+              "dsh-ready",
+              "sync-ok",
+              "sync-skipped",
+              "sync-error",
+              "sleep",
+              "renew",
+              "error"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "elapsedMs": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "分步耗时，单位为毫秒"
+          }
+        },
+        "required": [
+          "at",
+          "type"
+        ]
+      },
+      "Manifest": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "periodic",
+              "manual",
+              "sleep",
+              "idle",
+              "logout",
+              "shutdown",
+              "migration"
+            ]
+          },
+          "fileCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessionCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "workspaceBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "dshStateBytes": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "revision",
+          "updatedAt",
+          "reason",
+          "fileCount",
+          "sessionCount",
+          "workspaceBytes",
+          "dshStateBytes"
+        ],
+        "nullable": true
+      },
+      "SessionSummary": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          },
+          "messageCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "preview": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId",
+          "title",
+          "createdAt",
+          "updatedAt",
+          "messageCount",
+          "preview"
+        ]
+      },
+      "Message": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "user",
+              "assistant",
+              "tool"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "thinking": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          }
+        },
+        "required": [
+          "role",
+          "text"
+        ]
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          },
+          "messageCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "preview": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Message"
+            }
+          }
+        },
+        "required": [
+          "sessionId",
+          "title",
+          "createdAt",
+          "updatedAt",
+          "messageCount",
+          "preview",
+          "cwd",
+          "messages"
+        ]
+      },
+      "ArchivedFile": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "文件大小，单位为字节"
+          },
+          "mtimeMs": {
+            "type": "number"
+          },
+          "isDotfile": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "size",
+          "mtimeMs",
+          "isDotfile"
+        ]
+      },
+      "State": {
+        "type": "object",
+        "properties": {
+          "user": {
+            "type": "string"
+          },
+          "activeSessions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "有效的网页登录会话数"
+          },
+          "sandbox": {
+            "$ref": "#/components/schemas/Sandbox"
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/Manifest"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          }
+        },
+        "required": [
+          "user",
+          "activeSessions",
+          "sandbox",
+          "manifest",
+          "events"
+        ]
+      },
+      "Overview": {
+        "type": "object",
+        "properties": {
+          "user": {
+            "type": "string"
+          },
+          "activeSessions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "有效的网页登录会话数"
+          },
+          "sandbox": {
+            "$ref": "#/components/schemas/Sandbox"
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/Manifest"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionSummary"
+            }
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArchivedFile"
+            }
+          },
+          "webAssets": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          }
+        },
+        "required": [
+          "user",
+          "activeSessions",
+          "sandbox",
+          "manifest",
+          "events",
+          "sessions",
+          "files"
+        ]
+      },
+      "Login": {
+        "type": "object",
+        "properties": {
+          "user": {
+            "type": "string"
+          },
+          "pass": {
+            "type": "string",
+            "format": "password",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "user",
+          "pass"
+        ]
+      },
+      "RunRequest": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32000,
+            "pattern": "\\S",
+            "description": "非空白文本，最多 32000 个 UTF-16 码元。"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "personal",
+              "batch"
+            ],
+            "description": "绑定网页账号时默认 personal，否则默认 batch。"
+          },
+          "session_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
+            "description": "personal 模式下续聊，与 workspace_id 互斥。"
+          },
+          "workspace_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
+            "description": "personal 模式下在指定工作区开启会话。"
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 240,
+              "description": "仅文件名，最多 255 个 UTF-8 字节。不得含路径分隔符、控制字符、Windows 保留名或以空格和点结尾。"
+            },
+            "maxItems": 20,
+            "description": "任务结束时收集的工作区根目录文件名。"
+          },
+          "input_artifact_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "maxItems": 20,
+            "description": "非空列表仅限 batch，去重后合计最多 16 MiB。"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "additionalProperties": false,
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "workspace_id",
+                "session_id"
+              ]
+            },
+            {
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "batch"
+                  ]
+                }
+              },
+              "anyOf": [
+                {
+                  "required": [
+                    "workspace_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "session_id"
+                  ]
+                }
+              ]
+            },
+            {
+              "required": [
+                "mode",
+                "input_artifact_ids"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "personal"
+                  ]
+                },
+                "input_artifact_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^[0-9a-f-]{36}$"
+                  },
+                  "minItems": 1
+                }
+              }
+            }
+          ]
+        }
+      },
+      "ScheduleRequest": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32000,
+            "pattern": "\\S",
+            "description": "非空白文本，最多 32000 个 UTF-16 码元。"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "personal",
+              "batch"
+            ],
+            "description": "绑定网页账号时默认 personal，否则默认 batch。"
+          },
+          "session_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
+            "description": "personal 模式下续聊，与 workspace_id 互斥。"
+          },
+          "workspace_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
+            "description": "personal 模式下在指定工作区开启会话。"
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 240,
+              "description": "仅文件名，最多 255 个 UTF-8 字节。不得含路径分隔符、控制字符、Windows 保留名或以空格和点结尾。"
+            },
+            "maxItems": 20,
+            "description": "任务结束时收集的工作区根目录文件名。"
+          },
+          "input_artifact_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "maxItems": 20,
+            "description": "非空列表仅限 batch，去重后合计最多 16 MiB。"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "一次性执行时间，需带 Z 或 ±hh:mm。"
+          },
+          "cron": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "五段 cron，分钟、小时、日、月、周。"
+          },
+          "timezone": {
+            "type": "string",
+            "maxLength": 64,
+            "default": "Asia/Shanghai"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "additionalProperties": false,
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "workspace_id",
+                "session_id"
+              ]
+            },
+            {
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "batch"
+                  ]
+                }
+              },
+              "anyOf": [
+                {
+                  "required": [
+                    "workspace_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "session_id"
+                  ]
+                }
+              ]
+            },
+            {
+              "required": [
+                "mode",
+                "input_artifact_ids"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "personal"
+                  ]
+                },
+                "input_artifact_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^[0-9a-f-]{36}$"
+                  },
+                  "minItems": 1
+                }
+              }
+            }
+          ]
+        },
+        "oneOf": [
+          {
+            "required": [
+              "at"
+            ]
+          },
+          {
+            "required": [
+              "cron"
+            ]
+          }
+        ]
+      },
+      "Artifact": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f-]{36}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "description": "仅文件名，最多 255 个 UTF-8 字节。不得含路径分隔符、控制字符、Windows 保留名或以空格和点结尾。"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "bytes",
+          "sha256"
+        ]
+      },
+      "Run": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f-]{36}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "starting",
+              "running",
+              "waiting",
+              "cancelling",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "unknown"
+            ]
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒"
+          },
+          "session_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "schedule_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f-]{36}$",
+            "nullable": true
+          },
+          "error": {
+            "type": "string",
+            "nullable": true
+          },
+          "text": {
+            "type": "string"
+          },
+          "turn": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "end_seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Artifact"
+            }
+          }
+        },
+        "required": [
+          "run_id",
+          "state",
+          "created_at",
+          "session_id",
+          "schedule_id",
+          "error"
+        ]
+      },
+      "Schedule": {
+        "type": "object",
+        "properties": {
+          "schedule_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f-]{36}$"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "personal",
+              "batch"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused",
+              "ended",
+              "deleted"
+            ]
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "cron": {
+            "type": "string"
+          },
+          "next_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 时间戳，单位为毫秒",
+            "nullable": true
+          }
+        },
+        "required": [
+          "schedule_id",
+          "mode",
+          "state",
+          "timezone",
+          "next_at"
+        ]
+      }
+    }
+  },
+  "x-tagGroups": [
+    {
+      "name": "网站功能",
+      "tags": [
+        "网站功能 / 登录与沙盒",
+        "网站功能 / 会话记录与导出",
+        "网站功能 / 文件与工作区"
+      ]
+    },
+    {
+      "name": "外部系统接入",
+      "tags": [
+        "外部系统接入 / 执行任务",
+        "外部系统接入 / 任务输入与结果文件",
+        "外部系统接入 / 定时计划"
+      ]
+    },
+    {
+      "name": "开发与维护",
+      "tags": [
+        "开发与维护 / 健康检查与网页资源"
+      ]
+    }
+  ]
+}

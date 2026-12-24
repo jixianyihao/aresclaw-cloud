@@ -1,0 +1,3353 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'">
+<title>AresClaw · API 手册</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#132d43;--muted:#536b7e;--line:#dce6eb;--pale:#edf8f5;--teal:#076d61;--code:ui-monospace,Consolas,monospace}
+body{margin:0;color:var(--ink);background:white;font:14px/1.6 "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif}
+button,input,select{font:inherit;color:inherit}
+button,summary,select{cursor:pointer}
+button{background:none;border:0;padding:0}
+button:hover,summary:hover{color:var(--teal)}
+:focus-visible{outline:2px solid #129987;outline-offset:3px}
+h1,h2,h3,p{margin:0}h1{font-size:24px;line-height:1.4}h2{font-size:16px}
+p{color:var(--muted)}.wrap{max-width:1280px;margin:auto;padding:0 36px}
+header{border-bottom:1px solid var(--line)}
+.bar,.brand,nav,.search,.steps,.meta,.railTitle,.tools{display:flex;align-items:center}
+.bar{gap:26px;padding:20px 0;justify-content:space-between}
+.brand{gap:11px;font-size:17px;white-space:nowrap}
+.brand b{font-size:21px;letter-spacing:-.75px}.brand span{color:#a7b8c3}.brand svg{width:34px;height:34px}
+.search{padding:8px 12px;gap:9px;width:365px;border:1px solid #d2dfe6;border-radius:9px;background:#f7fafb;color:var(--muted)}
+.search:focus-within{border-color:var(--teal);box-shadow:0 0 0 3px var(--pale)}
+.search input{width:100%;min-width:0;background:transparent;border:none;outline:none;color:var(--ink);line-height:24px}
+.search input::placeholder{color:#60788a}
+kbd{border-radius:4px;padding:0 6px;border:1px solid var(--line);background:white}
+nav{gap:32px}nav button{border-bottom:3px solid transparent;font-size:15px;padding:8px 2px 12px;font-weight:600;color:var(--muted)}
+nav button[aria-pressed=true]{color:var(--teal);border-color:var(--teal)}
+.layout{display:grid;grid-template-columns:232px minmax(0,1fr);gap:36px;align-items:start}
+aside{position:sticky;top:0;padding:29px 22px 40px 0;border-right:1px solid var(--line);height:calc(100vh - 128px);overflow:auto;min-height:365px}
+.railTitle{justify-content:space-between;margin:0 10px 11px;color:var(--muted);font-size:13px;font-weight:600}
+#sections button{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;text-align:left;padding:10px 12px;border-radius:7px;margin:4px 0}
+#sections button:hover{background:#f5f8fa}
+#sections button[aria-pressed=true]{background:var(--pale);color:var(--teal);font-weight:600}
+small{font-size:12px;font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+#areaDesc{border-top:1px solid var(--line);margin-top:24px;padding:16px 10px 0;font-size:13px;line-height:1.85}
+main{padding:26px 0 70px;min-width:0}
+.quick{margin-bottom:24px;background:#f3f8fa;border:1px solid #e0ebf0;border-radius:10px;padding:14px 18px}
+.quick label{font-size:13px;font-weight:600;margin-right:9px;color:var(--muted)}
+select{font-weight:600;background:transparent;border:0;max-width:75%;padding:0 4px}
+.steps{gap:7px;flex-wrap:wrap;margin-top:11px}
+.steps button{display:flex;gap:6px;align-items:center;border-radius:6px;border:1px solid #cfe2e0;background:white;color:var(--teal);font-size:13px;padding:4px 9px;text-align:left;max-width:100%}
+.steps button:hover{border-color:var(--teal)}
+.steps i{font:600 12px var(--code);opacity:.8}
+.steps span{color:#7193a1}
+main p{margin-top:5px}
+.meta{justify-content:space-between;gap:9px}
+section{margin-top:24px}
+section h2{margin-bottom:9px}section h2 small{margin-left:8px}
+.group{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+details{scroll-margin:24px}
+details+details{border-top:1px solid var(--line)}
+summary{list-style:none;display:grid;grid-template-columns:58px minmax(0,1fr) minmax(0,1.35fr) 14px;gap:13px;align-items:center;padding:13px 16px}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"";width:7px;height:7px;border-right:1.6px solid #668194;border-bottom:1.6px solid #668194;transform:rotate(45deg);justify-self:center;margin-top:-4px}
+details[open] summary::after{transform:rotate(225deg);margin-top:4px}
+summary:hover{background:#f8fbfc}
+details[open] summary{background:#f0f8f7;color:var(--teal)}
+summary strong{font-weight:550}
+code{font:13px/1.6 var(--code);overflow-wrap:anywhere;color:#35566e}
+.verb{font:700 12px/23px var(--code);text-align:center;color:#256092;background:#eaf3fe;border-radius:5px}
+.POST{color:#02674f;background:#dcf5eb}.WS{color:#6241a3;background:#f0eaff}.DELETE{color:#aa3131;background:#feecec}.HEAD{color:#685721;background:#fbf3d7}
+.detail{padding:15px 18px 19px;background:#fcfdfd;overflow-wrap:anywhere}
+.tools{gap:14px;justify-content:space-between;flex-wrap:wrap;margin-bottom:9px}
+.copy{color:var(--teal);font-size:13px;font-weight:600;border:1px solid #c4ded7;background:white;border-radius:6px;white-space:nowrap;padding:4px 10px}
+.copy:hover{background:var(--pale)}
+dl{display:grid;grid-template-columns:68px minmax(0,1fr);gap:6px 12px;margin:12px 0 0;font-size:13px}
+dt{color:var(--muted)}dd{margin:0;white-space:pre-wrap}
+pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8px;padding:15px 18px;overflow:auto;max-height:440px;margin:0;tab-size:2}
+.sample{margin-top:14px;font-weight:600}.blank{margin-top:28px;padding:22px;background:#f5f9fb;border-radius:10px}
+@media(max-width:960px){.wrap{padding:0 22px}.layout{grid-template-columns:186px minmax(0,1fr);gap:22px}aside{padding-right:12px}summary{grid-template-columns:55px minmax(0,1fr) 13px;gap:4px 10px}summary code{grid-area:2/2}summary::after{grid-area:1/3/3/4}summary strong{grid-area:1/2}}
+@media(max-width:720px){.wrap{padding:0 16px}.bar{flex-wrap:wrap;gap:12px;padding:14px 0 8px}.brand{font-size:15px}.brand b{font-size:19px}.brand svg{width:29px;height:29px}.search{width:100%;padding:6px 11px}kbd{display:none}nav{gap:0;justify-content:space-between}nav button{font-size:14px;padding:9px 0}.layout{display:block}aside{position:static;min-height:0;height:auto;padding:9px 0 0;border:0}.railTitle{display:none}#areaDesc{font-size:12px;padding:4px 2px;margin:0;border:none}#sections{display:flex;flex-wrap:wrap;gap:5px}#sections button{width:auto;padding:6px 9px;background:#f5f8fa;margin:0;font-size:13px}#sections small{display:none}main{padding-top:14px}.quick{padding:11px 12px;margin-bottom:18px}.steps{gap:5px}.steps span{display:none}.steps button{font-size:12px;padding:3px 6px}.group summary{padding:10px;gap:3px 8px}h1{font-size:21px}h2{font-size:15px}.detail{padding:12px}.tools{gap:7px}code{font-size:12px}section{margin-top:20px}dl{grid-template-columns:56px minmax(0,1fr);gap:6px 8px}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="bar">
+<div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#10354a"/><path d="M7 26 17 8h3l9 18h-5l-5.6-12L12 26Z" fill="#fff"/><path d="m15 26 3.3-6.8 3.1 6.8Z" fill="#63dbc2"/></svg><b>AresClaw</b><span>/</span>API 手册</div>
+<label class="search"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="query" aria-label="搜索全部接口" type="search" placeholder="搜索全部接口，如 续聊、上传、/v1/" autocomplete="off"><kbd>/</kbd></label>
+</div><nav id="areas" aria-label="选择使用场景"></nav>
+</div></header>
+<div class="wrap layout">
+<aside><div class="railTitle">功能目录</div><div id="sections"></div><p id="areaDesc"></p></aside>
+<main><div id="quick" class="quick"><label for="flow">常用流程</label><select id="flow"></select><div id="steps" class="steps"></div></div>
+<div class="meta"><h1 id="title"></h1><small id="count" aria-live="polite"></small></div><p id="hint"></p>
+<div id="content"></div></main>
+</div>
+<script type="application/json" id="data">{
+  "areas": [
+    {
+      "name": "网站功能",
+      "desc": "用户登录后操作自己的沙盒、聊天与文件。使用网站登录后的 Cookie。",
+      "sections": [
+        {
+          "name": "登录与沙盒",
+          "desc": "先通过浏览器登录。OAuth 模式由认证中心回调，密码模式提交表单。查看上次同步的内容无需唤醒。",
+          "sub": [
+            "登录与退出",
+            "查看运行情况",
+            "唤醒、同步与休眠"
+          ],
+          "items": [
+            {
+              "key": "loginPage",
+              "sub": "登录与退出",
+              "title": "打开登录页或发起 OAuth 登录",
+              "verb": "GET",
+              "path": "/_ac/login",
+              "auth": "无需登录",
+              "note": "未登录时，OAuth 模式返回 302，浏览器转到认证中心，临时 Cookie 有效期为 300 秒。密码模式返回 200 登录页。已有网站会话时返回 303，前往 /_ac/。",
+              "params": "无必填参数",
+              "codes": "200/302/303",
+              "example": ""
+            },
+            {
+              "key": "oauthCallback",
+              "sub": "登录与退出",
+              "title": "接收 OAuth 登录回调",
+              "verb": "GET",
+              "path": "/_ac/oauth/callback",
+              "auth": "同一浏览器的临时 Cookie",
+              "note": "仅 OAuth 模式启用。由认证中心重定向到同一浏览器，保留发起登录时的临时 Cookie。网关校验 state、PKCE 和 ID Token 的签名、签发方、受众及 nonce，再按 issuer 与 sub 显式匹配已有账号。成功设置网站 Cookie 并跳转到 /_ac/。请勿在 Postman 手填或重放授权码。",
+              "params": "查询 code、state，iss 可选",
+              "codes": "303",
+              "example": ""
+            },
+            {
+              "key": "login",
+              "sub": "登录与退出",
+              "title": "使用账号和密码登录",
+              "verb": "POST",
+              "path": "/_ac/login",
+              "auth": "无需登录",
+              "note": "仅在未启用 OAuth 时提交 user、pass 表单。成功返回 303，后续请求沿用网站 Cookie。启用 OAuth 后返回 405，请从 GET /_ac/login 开始。",
+              "params": "表单 user、pass",
+              "codes": "303",
+              "example": "user={{user}}&pass={{pass}}"
+            },
+            {
+              "key": "logout",
+              "sub": "登录与退出",
+              "title": "退出网站并清除 Cookie",
+              "verb": "POST",
+              "path": "/_ac/logout",
+              "auth": "网站登录",
+              "note": "清除当前站点会话并跳转。最后一个网站会话退出时异步尝试保存工作区并回收沙盒。此操作不注销上游认证中心会话。",
+              "params": "无请求体",
+              "codes": "303",
+              "example": ""
+            },
+            {
+              "key": "overview",
+              "sub": "查看运行情况",
+              "title": "查看账号、沙盒和最近同步的内容",
+              "verb": "GET",
+              "path": "/_ac/api/overview",
+              "auth": "网站登录",
+              "note": "登录后即可查看。sessions 和 files 来自上次同步，sandbox 是当前运行状态。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "state",
+              "sub": "查看运行情况",
+              "title": "查询沙盒状态和最近同步时间",
+              "verb": "GET",
+              "path": "/_ac/api/state",
+              "auth": "网站登录",
+              "note": "登录后即可查看。sandbox.state 表示运行状态，manifest 为 null 表示尚无同步记录。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "activity",
+              "sub": "查看运行情况",
+              "title": "记录用户活动，更新空闲时间",
+              "verb": "POST",
+              "path": "/_ac/api/activity",
+              "auth": "网站登录",
+              "note": "上报用户活动时间。响应 204，无需读取返回体。",
+              "example": "",
+              "params": "无请求体",
+              "codes": "204"
+            },
+            {
+              "key": "wake",
+              "sub": "唤醒、同步与休眠",
+              "title": "唤醒或复用当前用户的沙盒",
+              "verb": "POST",
+              "path": "/_ac/api/wake",
+              "auth": "网站登录",
+              "note": "等待 state=running 后再调用 DSH。复用在线沙盒，已暂停时先尝试连接原实例。网关在建立或重建 DSH 登录态时通过 Cookie: w3-sso=\u003caccess_token> 传给沙盒认证插件。后续 HTTP 和 WebSocket 请求只使用 DSH 会话 Cookie。",
+              "example": "",
+              "params": "无请求体",
+              "codes": "200"
+            },
+            {
+              "key": "sync",
+              "sub": "唤醒、同步与休眠",
+              "title": "立即同步会话和工作区文件",
+              "verb": "POST",
+              "path": "/_ac/api/sync",
+              "auth": "网站登录",
+              "note": "保存当前工作区与会话。成功后可根据 revision 和 updatedAt 确认本次同步。",
+              "example": "",
+              "params": "无请求体",
+              "codes": "200"
+            },
+            {
+              "key": "sleep",
+              "sub": "唤醒、同步与休眠",
+              "title": "保存数据并休眠沙盒",
+              "verb": "POST",
+              "path": "/_ac/api/sleep",
+              "auth": "网站登录",
+              "note": "先保存再尝试暂停或回收。下次使用 wake 恢复，返回状态以 state 为准。",
+              "example": "",
+              "params": "无请求体",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s1-1"
+        },
+        {
+          "name": "发消息与选模型",
+          "desc": "新对话先创建会话，续聊用已有 sessionId。提交消息后可等待结果，也可在发送前订阅实时回复。",
+          "sub": [
+            "新对话与续聊",
+            "选择模型",
+            "发送与接收",
+            "附件与用户确认"
+          ],
+          "items": [
+            {
+              "key": "session/create",
+              "sub": "新对话与续聊",
+              "title": "新建对话，获取会话 ID",
+              "verb": "POST",
+              "path": "/api/session/create",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。新对话使用 result.value.sessionId。续聊时改用已有会话 ID，跳过创建。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/create\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {}\n    }\n  }\n}",
+              "params": "args.request",
+              "codes": "200"
+            },
+            {
+              "key": "session/list",
+              "sub": "新对话与续聊",
+              "title": "查找可继续的对话",
+              "verb": "POST",
+              "path": "/api/session/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询沙盒内可见会话，从 result.value.items 取 sessionId。注意参数名是 _request。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/list\",\n  \"payload\": {\n    \"args\": {\n      \"_request\": {}\n    }\n  }\n}",
+              "params": "args._request",
+              "codes": "200"
+            },
+            {
+              "key": "session/state",
+              "sub": "新对话与续聊",
+              "title": "查看会话是否正在回答或等待输入",
+              "verb": "POST",
+              "path": "/api/session/state",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看会话是否正在回答或等待输入。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/state\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "models/catalog",
+              "sub": "选择模型",
+              "title": "列出可选模型",
+              "verb": "POST",
+              "path": "/api/models/catalog",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。返回当前可选择的模型。把提供方和模型标识传入 session/selectModel。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"models/catalog\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "session/selectModel",
+              "sub": "选择模型",
+              "title": "切换当前会话的模型",
+              "verb": "POST",
+              "path": "/api/session/selectModel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。使用 models/catalog 中的 provider 和 model。DSH 会切换此会话的模型并在后台保存默认选择。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/selectModel\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"provider\": \"{{provider}}\",\n        \"model\": \"{{model}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、provider、model）",
+              "codes": "200"
+            },
+            {
+              "key": "session/prompt",
+              "sub": "发送与接收",
+              "title": "发送消息",
+              "verb": "POST",
+              "path": "/api/session/prompt",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。每条新消息使用新的 requestId。accepted 表示已接收。等待结果可调 session/wait，实时接收需先打开 session/follow。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/prompt\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"requestId\": \"{{$guid}}\",\n        \"mode\": \"queue\",\n        \"content\": [\n          {\n            \"type\": \"text\",\n            \"text\": \"你好，请简短回复。\"\n          }\n        ]\n      }\n    }\n  }\n}",
+              "params": "args.request（requestId、sessionId、mode、content）",
+              "codes": "200"
+            },
+            {
+              "key": "session/follow",
+              "sub": "发送与接收",
+              "title": "实时接收回复和工具调用进度",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。收到 snapshot 后发送消息。按 streamId 区分订阅，text-delta 是增量文本，turn/end 标记一轮结束。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"session/follow\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"address\": {\n          \"kind\": \"session\",\n          \"sessionId\": \"{{sessionId}}\"\n        },\n        \"maxMessages\": 10,\n        \"activate\": true,\n        \"assistantStream\": true\n      }\n    }\n  }\n}",
+              "params": "args.request（address）",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "session/wait",
+              "sub": "发送与接收",
+              "title": "等待本轮回答或用户输入",
+              "verb": "POST",
+              "path": "/api/session/wait",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。等待本轮空闲或需要人工输入。超时后可以继续等待，完整记录通过 session/events 读取。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/wait\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"timeoutMs\": 1500,\n        \"maxMessages\": 1\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "session/events",
+              "sub": "发送与接收",
+              "title": "读取消息和工具调用记录",
+              "verb": "POST",
+              "path": "/api/session/events",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。读取消息和工具调用记录。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/events\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"address\": {\n          \"kind\": \"session\",\n          \"sessionId\": \"{{sessionId}}\"\n        },\n        \"maxMessages\": 20\n      }\n    }\n  }\n}",
+              "params": "args.request（address）",
+              "codes": "200"
+            },
+            {
+              "key": "session/cancel",
+              "sub": "发送与接收",
+              "title": "停止本轮回答",
+              "verb": "POST",
+              "path": "/api/session/cancel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。中止正在进行的回答，保留排队中的输入。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/cancel\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "session/updateQueue",
+              "sub": "发送与接收",
+              "title": "修改排队中的消息",
+              "verb": "POST",
+              "path": "/api/session/updateQueue",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。修改排队中的消息。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/updateQueue\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"itemId\": \"\",\n        \"action\": {\n          \"kind\": \"edit\",\n          \"content\": []\n        }\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、itemId、action）",
+              "codes": "200"
+            },
+            {
+              "key": "uploadSessionFile",
+              "sub": "附件与用户确认",
+              "title": "上传聊天附件或图片",
+              "verb": "POST",
+              "path": "/api/session/uploadFileBinary",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。上传原始文件，提供 mediaType 时按图片处理。检查响应顶层的 ok。",
+              "example": "",
+              "params": "查询 sessionId，查询 name（可选），查询 mediaType（可选），原始文件字节（application/octet-stream）",
+              "codes": "200"
+            },
+            {
+              "key": "fileUploads/upload",
+              "sub": "附件与用户确认",
+              "title": "上传 Base64 编码的附件",
+              "verb": "POST",
+              "path": "/api/fileUploads/upload",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。上传 Base64 编码的附件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"fileUploads/upload\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"request\": {\n        \"data\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.request（data）",
+              "codes": "200"
+            },
+            {
+              "key": "session/attachment",
+              "sub": "附件与用户确认",
+              "title": "读取对话中的图片附件",
+              "verb": "POST",
+              "path": "/api/session/attachment",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。读取对话中的图片附件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/attachment\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"attachment\": {\n          \"attachmentId\": \"\",\n          \"mediaType\": \"image/png\",\n          \"bytes\": 1,\n          \"width\": 1,\n          \"height\": 1\n        }\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、attachment）",
+              "codes": "200"
+            },
+            {
+              "key": "userQuestions/answer",
+              "sub": "附件与用户确认",
+              "title": "回答智能体提出的问题",
+              "verb": "POST",
+              "path": "/api/userQuestions/answer",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。回答智能体提出的问题。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"userQuestions/answer\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"callId\": \"\",\n      \"answer\": {\n        \"answers\": []\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.callId，args.answer（answers）",
+              "codes": "200"
+            },
+            {
+              "key": "actionCards/act",
+              "sub": "附件与用户确认",
+              "title": "处理对话中的操作卡片",
+              "verb": "POST",
+              "path": "/api/actionCards/act",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。处理对话中的操作卡片。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"actionCards/act\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"cardId\": \"\",\n      \"verb\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.cardId，args.verb",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s1-2"
+        },
+        {
+          "name": "会话记录与导出",
+          "desc": "上次同步的记录可以直接查。在线会话的搜索、整理和导出需要沙盒运行。",
+          "sub": [
+            "上次同步的会话 · 无需唤醒",
+            "查找与导出在线记录",
+            "整理在线会话",
+            "已读状态与反馈"
+          ],
+          "items": [
+            {
+              "key": "archiveSessions",
+              "sub": "上次同步的会话 · 无需唤醒",
+              "title": "列出上次同步的会话",
+              "verb": "GET",
+              "path": "/_ac/api/sessions",
+              "auth": "网站登录",
+              "note": "登录即可查看。用 sessions 数组中的 sessionId 查询对应的已同步消息。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "archiveSession",
+              "sub": "上次同步的会话 · 无需唤醒",
+              "title": "读取已同步的消息与工具记录",
+              "verb": "GET",
+              "path": "/_ac/api/sessions/{sessionId}",
+              "auth": "网站登录",
+              "note": "传入已同步的 sessionId。如果要接着聊天，先唤醒沙盒，再用同一个会话 ID 发消息。",
+              "example": "",
+              "params": "路径 sessionId",
+              "codes": "200"
+            },
+            {
+              "key": "session/search",
+              "sub": "查找与导出在线记录",
+              "title": "搜索对话内容",
+              "verb": "POST",
+              "path": "/api/session/search",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。搜索对话内容。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/search\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"query\": \"示例\"\n      }\n    }\n  }\n}",
+              "params": "args.request（query）",
+              "codes": "200"
+            },
+            {
+              "key": "session/page",
+              "sub": "查找与导出在线记录",
+              "title": "分页读取历史消息",
+              "verb": "POST",
+              "path": "/api/session/page",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。分页读取历史消息。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/page\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"address\": {\n          \"kind\": \"session\",\n          \"sessionId\": \"{{sessionId}}\"\n        }\n      }\n    }\n  }\n}",
+              "params": "args.request（address）",
+              "codes": "200"
+            },
+            {
+              "key": "getSessionmarkdown",
+              "sub": "查找与导出在线记录",
+              "title": "导出对话为 Markdown",
+              "verb": "GET",
+              "path": "/api/session.markdown",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。从运行中的 DSH 读取会话。",
+              "example": "",
+              "params": "查询 sessionId",
+              "codes": "200"
+            },
+            {
+              "key": "getSessionexport",
+              "sub": "查找与导出在线记录",
+              "title": "下载会话日志 ZIP",
+              "verb": "GET",
+              "path": "/api/session.export",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。从运行中的 DSH 读取会话。",
+              "example": "",
+              "params": "查询 sessionId，查询 includeDescendants（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "headSessionmarkdown",
+              "sub": "查找与导出在线记录",
+              "title": "查询 Markdown 导出文件信息",
+              "verb": "HEAD",
+              "path": "/api/session.markdown",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。从运行中的 DSH 读取会话。",
+              "example": "",
+              "params": "查询 sessionId",
+              "codes": "200"
+            },
+            {
+              "key": "headSessionexport",
+              "sub": "查找与导出在线记录",
+              "title": "查询 ZIP 导出文件信息",
+              "verb": "HEAD",
+              "path": "/api/session.export",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。从运行中的 DSH 读取会话。",
+              "example": "",
+              "params": "查询 sessionId，查询 includeDescendants（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "session/rename",
+              "sub": "整理在线会话",
+              "title": "修改对话标题",
+              "verb": "POST",
+              "path": "/api/session/rename",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。修改对话标题。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/rename\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"title\": \"示例会话\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、title）",
+              "codes": "200"
+            },
+            {
+              "key": "session/fork",
+              "sub": "整理在线会话",
+              "title": "从历史消息创建对话分支",
+              "verb": "POST",
+              "path": "/api/session/fork",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。从历史消息创建对话分支。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/fork\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/pinSession",
+              "sub": "整理在线会话",
+              "title": "置顶会话",
+              "verb": "POST",
+              "path": "/api/workspace/pinSession",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。置顶会话。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/pinSession\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/unpinSession",
+              "sub": "整理在线会话",
+              "title": "取消置顶",
+              "verb": "POST",
+              "path": "/api/workspace/unpinSession",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。取消置顶。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/unpinSession\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/insertSessionBefore",
+              "sub": "整理在线会话",
+              "title": "调整会话显示顺序",
+              "verb": "POST",
+              "path": "/api/workspace/insertSessionBefore",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。调整会话显示顺序。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/insertSessionBefore\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"workspaceId\": \"{{workspaceId}}\",\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（workspaceId、sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/archiveSession",
+              "sub": "整理在线会话",
+              "title": "从工作区列表隐藏会话",
+              "verb": "POST",
+              "path": "/api/workspace/archiveSession",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。仅从工作区列表隐藏这条会话。保存数据使用 POST /_ac/api/sync。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/archiveSession\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/unarchiveSession",
+              "sub": "整理在线会话",
+              "title": "将隐藏的会话放回工作区",
+              "verb": "POST",
+              "path": "/api/workspace/unarchiveSession",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。将隐藏的会话放回工作区。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/unarchiveSession\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/archiveAllSessions",
+              "sub": "整理在线会话",
+              "title": "隐藏工作区中全部可见会话",
+              "verb": "POST",
+              "path": "/api/workspace/archiveAllSessions",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。会隐藏当前工作区中全部未隐藏的会话，仍可恢复显示。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/archiveAllSessions\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"workspaceId\": \"{{workspaceId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（workspaceId）",
+              "codes": "200"
+            },
+            {
+              "key": "sessionStatus/mark",
+              "sub": "已读状态与反馈",
+              "title": "更新已读或未读状态",
+              "verb": "POST",
+              "path": "/api/sessionStatus/mark",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。更新已读或未读状态。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"sessionStatus/mark\",\n  \"payload\": {\n    \"args\": {\n      \"sessionId\": \"{{sessionId}}\",\n      \"action\": {\n        \"type\": \"unread\"\n      }\n    }\n  }\n}",
+              "params": "args.sessionId，args.action",
+              "codes": "200"
+            },
+            {
+              "key": "sessionStatus/follow",
+              "sub": "已读状态与反馈",
+              "title": "订阅阅读进度变化",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅阅读进度变化。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"sessionStatus/follow\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "messageFeedback/put",
+              "sub": "已读状态与反馈",
+              "title": "提交消息反馈",
+              "verb": "POST",
+              "path": "/api/messageFeedback/put",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。提交消息反馈。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"messageFeedback/put\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"messageId\": \"\",\n        \"rating\": \"positive\",\n        \"ifVersion\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、messageId、rating、ifVersion）",
+              "codes": "200"
+            },
+            {
+              "key": "messageFeedback/list",
+              "sub": "已读状态与反馈",
+              "title": "列出消息反馈",
+              "verb": "POST",
+              "path": "/api/messageFeedback/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出消息反馈。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"messageFeedback/list\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "messageFeedback/delete",
+              "sub": "已读状态与反馈",
+              "title": "删除消息反馈",
+              "verb": "POST",
+              "path": "/api/messageFeedback/delete",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。删除消息反馈。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"messageFeedback/delete\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"messageId\": \"\",\n        \"ifVersion\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、messageId、ifVersion）",
+              "codes": "200"
+            },
+            {
+              "key": "sessionFeedback/record",
+              "sub": "已读状态与反馈",
+              "title": "提交会话反馈",
+              "verb": "POST",
+              "path": "/api/sessionFeedback/record",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。提交会话反馈。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"sessionFeedback/record\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s1-3"
+        },
+        {
+          "name": "文件与工作区",
+          "desc": "取回上次保存的文件可直接下载。读取正在编辑的文件时先唤醒沙盒。发给模型的附件在“发消息与选模型”中。",
+          "sub": [
+            "上次同步的文件 · 无需唤醒",
+            "查看在线文件",
+            "工作区和目录",
+            "文件变更与预览"
+          ],
+          "items": [
+            {
+              "key": "archiveFiles",
+              "sub": "上次同步的文件 · 无需唤醒",
+              "title": "列出上次同步的文件",
+              "verb": "GET",
+              "path": "/_ac/api/files",
+              "auth": "网站登录",
+              "note": "无需唤醒。下一步把列表中的 path 用作下载接口的查询参数。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "archiveDownload",
+              "sub": "上次同步的文件 · 无需唤醒",
+              "title": "按工作区相对路径下载已同步文件",
+              "verb": "GET",
+              "path": "/_ac/api/files/download",
+              "auth": "网站登录",
+              "note": "使用上次同步所得的相对路径，查询参数需 URL 编码。返回文件字节。",
+              "example": "",
+              "params": "查询 path",
+              "codes": "200"
+            },
+            {
+              "key": "workspaceFiles/list",
+              "sub": "查看在线文件",
+              "title": "浏览工作区目录",
+              "verb": "POST",
+              "path": "/api/workspaceFiles/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspaceFiles/list\",\n  \"payload\": {\n    \"args\": {\n      \"workspaceFileScopeId\": \"{{sessionId}}\",\n      \"path\": \".\"\n    }\n  }\n}",
+              "params": "args.workspaceFileScopeId，args.path",
+              "codes": "200"
+            },
+            {
+              "key": "workspaceFiles/search",
+              "sub": "查看在线文件",
+              "title": "搜索工作区文件",
+              "verb": "POST",
+              "path": "/api/workspaceFiles/search",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspaceFiles/search\",\n  \"payload\": {\n    \"args\": {\n      \"workspaceFileScopeId\": \"{{sessionId}}\",\n      \"request\": {\n        \"query\": \"示例\",\n        \"excludedPaths\": [],\n        \"includeHidden\": false,\n        \"respectGitignore\": false\n      }\n    }\n  }\n}",
+              "params": "args.workspaceFileScopeId，args.request（query、excludedPaths、includeHidden、respectGitignore）",
+              "codes": "200"
+            },
+            {
+              "key": "workspaceFiles/read",
+              "sub": "查看在线文件",
+              "title": "分页读取文本文件",
+              "verb": "POST",
+              "path": "/api/workspaceFiles/read",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspaceFiles/read\",\n  \"payload\": {\n    \"args\": {\n      \"workspaceFileScopeId\": \"{{sessionId}}\",\n      \"path\": \"example.txt\",\n      \"range\": {}\n    }\n  }\n}",
+              "params": "args.workspaceFileScopeId，args.path，args.range",
+              "codes": "200"
+            },
+            {
+              "key": "workspaceFiles/readBytes",
+              "sub": "查看在线文件",
+              "title": "读取文件的全部或部分字节",
+              "verb": "POST",
+              "path": "/api/workspaceFiles/readBytes",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspaceFiles/readBytes\",\n  \"payload\": {\n    \"args\": {\n      \"workspaceFileScopeId\": \"{{sessionId}}\",\n      \"path\": \"example.txt\",\n      \"options\": {}\n    }\n  }\n}",
+              "params": "args.workspaceFileScopeId，args.path，args.options",
+              "codes": "200"
+            },
+            {
+              "key": "workspaceFiles/stat",
+              "sub": "查看在线文件",
+              "title": "查询文件大小、路径和版本",
+              "verb": "POST",
+              "path": "/api/workspaceFiles/stat",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspaceFiles/stat\",\n  \"payload\": {\n    \"args\": {\n      \"workspaceFileScopeId\": \"{{sessionId}}\",\n      \"path\": \"example.txt\"\n    }\n  }\n}",
+              "params": "args.workspaceFileScopeId，args.path",
+              "codes": "200"
+            },
+            {
+              "key": "getLiveFile",
+              "sub": "查看在线文件",
+              "title": "按沙盒内绝对路径获取文件",
+              "verb": "GET",
+              "path": "/api/file",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。使用沙盒内绝对路径。版本缺失或已变化时返回带 v 的新地址。",
+              "example": "",
+              "params": "查询 path，查询 v（可选）",
+              "codes": "200 / 302"
+            },
+            {
+              "key": "headLiveFile",
+              "sub": "查看在线文件",
+              "title": "查询在线文件的响应头",
+              "verb": "HEAD",
+              "path": "/api/file",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。使用沙盒内绝对路径。版本缺失或已变化时返回带 v 的新地址。",
+              "example": "",
+              "params": "查询 path，查询 v（可选）",
+              "codes": "200 / 302"
+            },
+            {
+              "key": "workspaceFiles/changes",
+              "sub": "查看在线文件",
+              "title": "订阅文件或目录变化",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"workspaceFiles/changes\",\n  \"payload\": {\n    \"args\": {\n      \"workspaceFileScopeId\": \"{{sessionId}}\",\n      \"path\": \".\"\n    }\n  }\n}",
+              "params": "args.workspaceFileScopeId，args.path",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "fileReferences/list",
+              "sub": "查看在线文件",
+              "title": "查找可引用的文件",
+              "verb": "POST",
+              "path": "/api/fileReferences/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查找可引用的文件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"fileReferences/list\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"query\": \"示例\"\n    }\n  }\n}",
+              "params": "args.agentId，args.query",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/follow",
+              "sub": "工作区和目录",
+              "title": "订阅工作区与会话列表",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅工作区与会话列表。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"workspace/follow\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "workspace/create",
+              "sub": "工作区和目录",
+              "title": "将已有目录添加为工作区",
+              "verb": "POST",
+              "path": "/api/workspace/create",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /workspace/project。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/create\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"path\": \"/workspace/project\"\n      }\n    }\n  }\n}",
+              "params": "args.request（path）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/rename",
+              "sub": "工作区和目录",
+              "title": "修改工作区名称",
+              "verb": "POST",
+              "path": "/api/workspace/rename",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。修改工作区名称。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/rename\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"workspaceId\": \"{{workspaceId}}\",\n        \"title\": \"示例\"\n      }\n    }\n  }\n}",
+              "params": "args.request（workspaceId、title）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/insertBefore",
+              "sub": "工作区和目录",
+              "title": "调整工作区显示顺序",
+              "verb": "POST",
+              "path": "/api/workspace/insertBefore",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。调整工作区显示顺序。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/insertBefore\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"workspaceId\": \"{{workspaceId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（workspaceId）",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/initializeDefault",
+              "sub": "工作区和目录",
+              "title": "初始化默认工作区",
+              "verb": "POST",
+              "path": "/api/workspace/initializeDefault",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。初始化默认工作区。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/initializeDefault\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "workspace/delete",
+              "sub": "工作区和目录",
+              "title": "移除工作区，保留文件与会话",
+              "verb": "POST",
+              "path": "/api/workspace/delete",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。仅移除工作区登记，保留原有文件和会话。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/delete\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"workspaceId\": \"{{workspaceId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（workspaceId）",
+              "codes": "200"
+            },
+            {
+              "key": "directoryPicker/list",
+              "sub": "工作区和目录",
+              "title": "列出可选择的目录",
+              "verb": "POST",
+              "path": "/api/directoryPicker/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出可选择的目录。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"directoryPicker/list\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "directoryPicker/createDirectory",
+              "sub": "工作区和目录",
+              "title": "创建目录",
+              "verb": "POST",
+              "path": "/api/directoryPicker/createDirectory",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。创建目录。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"directoryPicker/createDirectory\",\n  \"payload\": {\n    \"args\": {\n      \"path\": \"example.txt\",\n      \"name\": \"\"\n    }\n  }\n}",
+              "params": "args.path，args.name",
+              "codes": "200"
+            },
+            {
+              "key": "directoryPicker/pick",
+              "sub": "工作区和目录",
+              "title": "打开目录选择器",
+              "verb": "POST",
+              "path": "/api/directoryPicker/pick",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。打开目录选择器。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"directoryPicker/pick\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "getChangeSummary",
+              "sub": "文件变更与预览",
+              "title": "查看本轮改动的文件清单",
+              "verb": "GET",
+              "path": "/api/changes.summary",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。以会话和事件序号定位变更。",
+              "example": "",
+              "params": "查询 sessionId，查询 seq",
+              "codes": "200"
+            },
+            {
+              "key": "getChangeDiff",
+              "sub": "文件变更与预览",
+              "title": "对比单个文件的修改内容",
+              "verb": "GET",
+              "path": "/api/changes.diff",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。指定变更摘要中的文件下标。",
+              "example": "",
+              "params": "查询 sessionId，查询 seq，查询 index",
+              "codes": "200"
+            },
+            {
+              "key": "officeKit/render",
+              "sub": "文件变更与预览",
+              "title": "转换并预览办公文档",
+              "verb": "POST",
+              "path": "/api/officeKit/render",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"officeKit/render\",\n  \"payload\": {\n    \"args\": {\n      \"workspaceFileScopeId\": \"{{sessionId}}\",\n      \"path\": \"example.txt\",\n      \"priority\": \"foreground\"\n    }\n  }\n}",
+              "params": "args.workspaceFileScopeId，args.path，args.priority",
+              "codes": "200"
+            },
+            {
+              "key": "officeKit/generation",
+              "sub": "文件变更与预览",
+              "title": "查询文档预览版本",
+              "verb": "POST",
+              "path": "/api/officeKit/generation",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询文档预览版本。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"officeKit/generation\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s1-4"
+        },
+        {
+          "name": "网页定时任务",
+          "desc": "任务由沙盒内的 DSH 执行，结果投递到会话。外部系统创建的计划在“外部系统接入”下管理。",
+          "sub": [
+            "创建和执行",
+            "查询与清理"
+          ],
+          "items": [
+            {
+              "key": "schedule/create",
+              "sub": "创建和执行",
+              "title": "创建网页定时任务",
+              "verb": "POST",
+              "path": "/api/schedule/create",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。网页计划由 DSH 管理。传入任务名称 title、提示词 prompt 与执行时间 timing。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/create\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"title\": \"工作进度\",\n        \"prompt\": \"请汇总本次会话的工作进度。\",\n        \"timing\": {\n          \"kind\": \"after\",\n          \"after_seconds\": 3600\n        }\n      }\n    }\n  }\n}",
+              "params": "args.request（title、prompt、timing）",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/edit",
+              "sub": "创建和执行",
+              "title": "修改或删除指定网页任务",
+              "verb": "POST",
+              "path": "/api/schedule/edit",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在网页任务中使用，和外部系统的定时计划分别管理。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/edit\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"id\": \"\",\n        \"action\": \"update\",\n        \"patch\": {}\n      }\n    }\n  }\n}",
+              "params": "args.request",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/run",
+              "sub": "创建和执行",
+              "title": "立即执行一次，保留原定时间",
+              "verb": "POST",
+              "path": "/api/schedule/run",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在网页任务中使用，和外部系统的定时计划分别管理。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/run\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"id\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.request（id）",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/list",
+              "sub": "查询与清理",
+              "title": "分页列出网页任务",
+              "verb": "POST",
+              "path": "/api/schedule/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在网页任务中使用，和外部系统的定时计划分别管理。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/list\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"active\": true,\n        \"limit\": 100,\n        \"offset\": 0\n      }\n    }\n  }\n}",
+              "params": "args.request",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/catalog",
+              "sub": "查询与清理",
+              "title": "查看完整任务目录",
+              "verb": "POST",
+              "path": "/api/schedule/catalog",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看完整任务目录。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/catalog\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/view",
+              "sub": "查询与清理",
+              "title": "查看单个任务详情",
+              "verb": "POST",
+              "path": "/api/schedule/view",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在网页任务中使用，和外部系统的定时计划分别管理。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/view\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"id\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.request（id）",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/history",
+              "sub": "查询与清理",
+              "title": "查看执行历史",
+              "verb": "POST",
+              "path": "/api/schedule/history",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在网页任务中使用，和外部系统的定时计划分别管理。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/history\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"id\": \"\",\n        \"limit\": 1\n      }\n    }\n  }\n}",
+              "params": "args.request（id、limit）",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/deliveryLimits",
+              "sub": "查询与清理",
+              "title": "查询任务结果的投递限制",
+              "verb": "POST",
+              "path": "/api/schedule/deliveryLimits",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询任务结果的投递限制。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/deliveryLimits\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "schedule/deleteInactive",
+              "sub": "查询与清理",
+              "title": "删除所有已结束的网页任务",
+              "verb": "POST",
+              "path": "/api/schedule/deleteInactive",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。批量删除所有已结束的网页定时任务，仍在执行的计划会保留。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"schedule/deleteInactive\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s1-5"
+        }
+      ],
+      "anchor": "area1"
+    },
+    {
+      "name": "外部系统接入",
+      "desc": "业务客户端使用独立的 Bearer 令牌。网站登录和 DSH 插件的凭据不用于这些操作。",
+      "sections": [
+        {
+          "name": "执行任务",
+          "desc": "用 prompt 提交任务，保存 run_id，按这个 ID 查询进度和最终回答。",
+          "sub": [
+            "提交与查询"
+          ],
+          "items": [
+            {
+              "key": "createRun",
+              "sub": "提交与查询",
+              "title": "提交一次任务，获取 run_id",
+              "verb": "POST",
+              "path": "/v1/agent/runs",
+              "auth": "Bearer 令牌",
+              "note": "prompt 必填。batch 使用独立环境，personal 需要绑定网站账号。返回 202 后按 run_id 查询。",
+              "example": "{\n  \"mode\": \"batch\",\n  \"prompt\": \"请简短介绍你的能力。\"\n}",
+              "params": "请求头 Idempotency-Key（可选），JSON 必填 prompt",
+              "codes": "202"
+            },
+            {
+              "key": "getRun",
+              "sub": "提交与查询",
+              "title": "查询任务进度、回答和结果文件",
+              "verb": "GET",
+              "path": "/v1/agent/runs/{runId}",
+              "auth": "Bearer 令牌",
+              "note": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。",
+              "example": "",
+              "params": "路径 runId",
+              "codes": "200"
+            },
+            {
+              "key": "listRuns",
+              "sub": "提交与查询",
+              "title": "列出最近提交的任务",
+              "verb": "GET",
+              "path": "/v1/agent/runs",
+              "auth": "Bearer 令牌",
+              "note": "按创建时间倒序返回最新 100 条，当前不支持分页。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "cancelRun",
+              "sub": "提交与查询",
+              "title": "取消指定任务",
+              "verb": "POST",
+              "path": "/v1/agent/runs/{runId}/cancel",
+              "auth": "Bearer 令牌",
+              "note": "无请求体。可能先进入 cancelling。已经运行或等待中的 personal 任务需在原会话取消。",
+              "example": "",
+              "params": "路径 runId",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s2-1"
+        },
+        {
+          "name": "任务输入与结果文件",
+          "desc": "上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。",
+          "sub": [
+            "上传与下载"
+          ],
+          "items": [
+            {
+              "key": "uploadArtifact",
+              "sub": "上传与下载",
+              "title": "上传任务输入文件",
+              "verb": "POST",
+              "path": "/v1/artifacts",
+              "auth": "Bearer 令牌",
+              "note": "文件名放在查询参数 name，直接发送二进制文件，单个文件最大 16 MiB。返回的 id 传入 batch 任务的 input_artifact_ids。",
+              "example": "",
+              "params": "查询 name，原始文件字节（application/octet-stream）",
+              "codes": "201"
+            },
+            {
+              "key": "downloadArtifact",
+              "sub": "上传与下载",
+              "title": "下载任务文件",
+              "verb": "GET",
+              "path": "/v1/artifacts/{artifactId}",
+              "auth": "Bearer 令牌",
+              "note": "用上传返回的 id，或执行结果 artifacts 中的 id 下载。",
+              "example": "",
+              "params": "路径 artifactId",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s2-2"
+        },
+        {
+          "name": "定时计划",
+          "desc": "用 at 约定单次执行时间，或用 cron 配置周期。用 schedule_id 管理计划，用 run_id 查询某一次执行。",
+          "sub": [
+            "创建与查询",
+            "执行与管理"
+          ],
+          "items": [
+            {
+              "key": "createSchedule",
+              "sub": "创建与查询",
+              "title": "创建一次性或周期计划",
+              "verb": "POST",
+              "path": "/v1/agent/schedules",
+              "auth": "Bearer 令牌",
+              "note": "at 和 cron 二选一。使用 at 指定带时区的日期时间，或用五段 cron 指定周期。默认时区 Asia/Shanghai。",
+              "example": "{\n  \"mode\": \"batch\",\n  \"prompt\": \"请简短介绍你的能力。\",\n  \"cron\": \"0 9 * * 1-5\",\n  \"timezone\": \"Asia/Shanghai\"\n}",
+              "params": "请求头 Idempotency-Key（可选），JSON 必填 prompt 和 at 或 cron",
+              "codes": "201"
+            },
+            {
+              "key": "listSchedules",
+              "sub": "创建与查询",
+              "title": "列出当前客户端的计划",
+              "verb": "GET",
+              "path": "/v1/agent/schedules",
+              "auth": "Bearer 令牌",
+              "note": "仅返回未删除的计划。按创建时间倒序返回最新 100 条，当前不支持分页。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "getSchedule",
+              "sub": "创建与查询",
+              "title": "查看计划详情和下次执行时间",
+              "verb": "GET",
+              "path": "/v1/agent/schedules/{scheduleId}",
+              "auth": "Bearer 令牌",
+              "note": "next_at 为下次触发的 Unix 毫秒时间戳，可为 null。",
+              "example": "",
+              "params": "路径 scheduleId",
+              "codes": "200"
+            },
+            {
+              "key": "triggerSchedule",
+              "sub": "执行与管理",
+              "title": "立即额外执行一次",
+              "verb": "POST",
+              "path": "/v1/agent/schedules/{scheduleId}/run",
+              "auth": "Bearer 令牌",
+              "note": "按计划已有配置提交新任务。用返回的 run_id 查询本次结果。",
+              "example": "",
+              "params": "路径 scheduleId，请求头 Idempotency-Key（可选）",
+              "codes": "202"
+            },
+            {
+              "key": "listScheduleRuns",
+              "sub": "执行与管理",
+              "title": "查看计划历次执行结果",
+              "verb": "GET",
+              "path": "/v1/agent/schedules/{scheduleId}/runs",
+              "auth": "Bearer 令牌",
+              "note": "按创建时间倒序返回最新 100 条，当前不支持分页。",
+              "example": "",
+              "params": "路径 scheduleId",
+              "codes": "200"
+            },
+            {
+              "key": "pauseSchedule",
+              "sub": "执行与管理",
+              "title": "暂停计划",
+              "verb": "POST",
+              "path": "/v1/agent/schedules/{scheduleId}/pause",
+              "auth": "Bearer 令牌",
+              "note": "暂停后 next_at 为空。无请求体。",
+              "example": "",
+              "params": "路径 scheduleId",
+              "codes": "200"
+            },
+            {
+              "key": "resumeSchedule",
+              "sub": "执行与管理",
+              "title": "恢复计划",
+              "verb": "POST",
+              "path": "/v1/agent/schedules/{scheduleId}/resume",
+              "auth": "Bearer 令牌",
+              "note": "重新计算下次触发时间。无请求体。",
+              "example": "",
+              "params": "路径 scheduleId",
+              "codes": "200"
+            },
+            {
+              "key": "deleteSchedule",
+              "sub": "执行与管理",
+              "title": "删除计划",
+              "verb": "DELETE",
+              "path": "/v1/agent/schedules/{scheduleId}",
+              "auth": "Bearer 令牌",
+              "note": "计划进入 deleted 状态，后续查询返回 404。无请求体。",
+              "example": "",
+              "params": "路径 scheduleId",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s2-3"
+        }
+      ],
+      "anchor": "area2"
+    },
+    {
+      "name": "开发与维护",
+      "desc": "排查运行问题、管理智能体和插件、接入客户端时使用。扩展功能取决于宿主环境及插件状态。",
+      "sections": [
+        {
+          "name": "智能体与工具",
+          "desc": "查看技能、命令和权限，管理智能体预设、目标与子任务。",
+          "sub": [
+            "技能、命令与工具",
+            "智能体预设与权限",
+            "目标管理",
+            "团队与子智能体"
+          ],
+          "items": [
+            {
+              "key": "skills/list",
+              "sub": "技能、命令与工具",
+              "title": "查看当前会话可用技能",
+              "verb": "POST",
+              "path": "/api/skills/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看当前会话可用技能。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"skills/list\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "commands/list",
+              "sub": "技能、命令与工具",
+              "title": "列出可执行命令",
+              "verb": "POST",
+              "path": "/api/commands/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出可执行命令。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"commands/list\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\"\n    }\n  }\n}",
+              "params": "args.agentId",
+              "codes": "200"
+            },
+            {
+              "key": "commands/execute",
+              "sub": "技能、命令与工具",
+              "title": "直接执行已注册命令",
+              "verb": "POST",
+              "path": "/api/commands/execute",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。直接执行已注册命令。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"commands/execute\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"line\": \"\",\n      \"submittedAttachments\": []\n    }\n  }\n}",
+              "params": "args.agentId，args.line，args.submittedAttachments",
+              "codes": "200"
+            },
+            {
+              "key": "toolResults/watch",
+              "sub": "技能、命令与工具",
+              "title": "订阅指定工具的执行结果",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅指定工具的执行结果。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"toolResults/watch\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"seq\": 1\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、seq）",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "mcpManager/probe",
+              "sub": "技能、命令与工具",
+              "title": "检查 MCP 服务连接",
+              "verb": "POST",
+              "path": "/api/mcpManager/probe",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。检查 MCP 服务连接。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"mcpManager/probe\",\n  \"payload\": {\n    \"args\": {\n      \"name\": \"\"\n    }\n  }\n}",
+              "params": "args.name",
+              "codes": "200"
+            },
+            {
+              "key": "mcpManager/watch",
+              "sub": "技能、命令与工具",
+              "title": "订阅 MCP 服务状态",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅 MCP 服务状态。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"mcpManager/watch\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "mcpManager/restart",
+              "sub": "技能、命令与工具",
+              "title": "重启 MCP 服务",
+              "verb": "POST",
+              "path": "/api/mcpManager/restart",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。重启 MCP 服务。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"mcpManager/restart\",\n  \"payload\": {\n    \"args\": {\n      \"name\": \"\"\n    }\n  }\n}",
+              "params": "args.name",
+              "codes": "200"
+            },
+            {
+              "key": "web/listProviders",
+              "sub": "技能、命令与工具",
+              "title": "列出网页搜索服务",
+              "verb": "POST",
+              "path": "/api/web/listProviders",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出网页搜索服务。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"web/listProviders\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "agentPresets/list",
+              "sub": "智能体预设与权限",
+              "title": "列出智能体预设",
+              "verb": "POST",
+              "path": "/api/agentPresets/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出智能体预设。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"agentPresets/list\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "agentPresets/read",
+              "sub": "智能体预设与权限",
+              "title": "查看预设的插件配置",
+              "verb": "POST",
+              "path": "/api/agentPresets/read",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看预设的插件配置。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"agentPresets/read\",\n  \"payload\": {\n    \"args\": {\n      \"agentPreset\": \"\"\n    }\n  }\n}",
+              "params": "args.agentPreset",
+              "codes": "200"
+            },
+            {
+              "key": "agentPresets/composed",
+              "sub": "智能体预设与权限",
+              "title": "查看会话当前生效的预设",
+              "verb": "POST",
+              "path": "/api/agentPresets/composed",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看会话当前生效的预设。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"agentPresets/composed\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\"\n    }\n  }\n}",
+              "params": "args.agentId",
+              "codes": "200"
+            },
+            {
+              "key": "agentPresets/select",
+              "sub": "智能体预设与权限",
+              "title": "为会话选择预设",
+              "verb": "POST",
+              "path": "/api/agentPresets/select",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。为会话选择预设。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"agentPresets/select\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"agentPreset\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.agentPreset",
+              "codes": "200"
+            },
+            {
+              "key": "permissionPresets/catalog",
+              "sub": "智能体预设与权限",
+              "title": "列出权限方案",
+              "verb": "POST",
+              "path": "/api/permissionPresets/catalog",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出权限方案。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"permissionPresets/catalog\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "permissionPresets/set",
+              "sub": "智能体预设与权限",
+              "title": "切换权限方案",
+              "verb": "POST",
+              "path": "/api/permissionPresets/set",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。切换权限方案。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"permissionPresets/set\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"preset\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、preset）",
+              "codes": "200"
+            },
+            {
+              "key": "goals/create",
+              "sub": "目标管理",
+              "title": "创建目标",
+              "verb": "POST",
+              "path": "/api/goals/create",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。创建目标。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"goals/create\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"request\": {\n        \"objective\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.request（objective）",
+              "codes": "200"
+            },
+            {
+              "key": "goals/get",
+              "sub": "目标管理",
+              "title": "查询当前目标",
+              "verb": "POST",
+              "path": "/api/goals/get",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询当前目标。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"goals/get\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\"\n    }\n  }\n}",
+              "params": "args.agentId",
+              "codes": "200"
+            },
+            {
+              "key": "goals/edit",
+              "sub": "目标管理",
+              "title": "修改目标或轮数上限",
+              "verb": "POST",
+              "path": "/api/goals/edit",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。修改目标或轮数上限。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"goals/edit\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"ref\": {\n        \"id\": \"\",\n        \"revision\": 1\n      },\n      \"request\": {}\n    }\n  }\n}",
+              "params": "args.agentId，args.ref（id、revision），args.request",
+              "codes": "200"
+            },
+            {
+              "key": "goals/pause",
+              "sub": "目标管理",
+              "title": "暂停追踪目标",
+              "verb": "POST",
+              "path": "/api/goals/pause",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。暂停追踪目标。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"goals/pause\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"ref\": {\n        \"id\": \"\",\n        \"revision\": 1\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.ref（id、revision）",
+              "codes": "200"
+            },
+            {
+              "key": "goals/resume",
+              "sub": "目标管理",
+              "title": "恢复追踪目标",
+              "verb": "POST",
+              "path": "/api/goals/resume",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。恢复追踪目标。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"goals/resume\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"ref\": {\n        \"id\": \"\",\n        \"revision\": 1\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.ref（id、revision）",
+              "codes": "200"
+            },
+            {
+              "key": "goals/complete",
+              "sub": "目标管理",
+              "title": "标记目标完成",
+              "verb": "POST",
+              "path": "/api/goals/complete",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。标记目标完成。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"goals/complete\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"ref\": {\n        \"id\": \"\",\n        \"revision\": 1\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.ref（id、revision）",
+              "codes": "200"
+            },
+            {
+              "key": "goals/clear",
+              "sub": "目标管理",
+              "title": "清除当前目标",
+              "verb": "POST",
+              "path": "/api/goals/clear",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。清除当前目标。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"goals/clear\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"ref\": {\n        \"id\": \"\",\n        \"revision\": 1\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.ref（id、revision）",
+              "codes": "200"
+            },
+            {
+              "key": "agentTeams/setEnabled",
+              "sub": "团队与子智能体",
+              "title": "开关智能体团队",
+              "verb": "POST",
+              "path": "/api/agentTeams/setEnabled",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。开关智能体团队。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"agentTeams/setEnabled\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"enabled\": false\n    }\n  }\n}",
+              "params": "args.agentId，args.enabled",
+              "codes": "200"
+            },
+            {
+              "key": "subagents/prompt",
+              "sub": "团队与子智能体",
+              "title": "向子智能体发送消息",
+              "verb": "POST",
+              "path": "/api/subagents/prompt",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。向子智能体发送消息。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"subagents/prompt\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"requestId\": \"{{$guid}}\",\n        \"childSessionId\": \"\",\n        \"delivery\": \"queue\",\n        \"content\": []\n      }\n    }\n  }\n}",
+              "params": "args.request（requestId、childSessionId、delivery、content）",
+              "codes": "200"
+            },
+            {
+              "key": "subagents/selectModelByUser",
+              "sub": "团队与子智能体",
+              "title": "为子智能体选择模型",
+              "verb": "POST",
+              "path": "/api/subagents/selectModelByUser",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。为子智能体选择模型。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"subagents/selectModelByUser\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"childSessionId\": \"\",\n        \"provider\": \"{{provider}}\",\n        \"model\": \"{{model}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（childSessionId、provider、model）",
+              "codes": "200"
+            },
+            {
+              "key": "subagents/interruptByUser",
+              "sub": "团队与子智能体",
+              "title": "停止子智能体执行",
+              "verb": "POST",
+              "path": "/api/subagents/interruptByUser",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。停止子智能体执行。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"subagents/interruptByUser\",\n  \"payload\": {\n    \"args\": {\n      \"childSessionId\": \"\"\n    }\n  }\n}",
+              "params": "args.childSessionId",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s3-1"
+        },
+        {
+          "name": "终端与后台进程",
+          "desc": "这里管理沙盒中的终端和进程。业务系统提交的任务使用外部系统接入下的执行任务。",
+          "sub": [
+            "终端",
+            "后台进程"
+          ],
+          "items": [
+            {
+              "key": "terminal/environment",
+              "sub": "终端",
+              "title": "查询工作目录和终端限制",
+              "verb": "POST",
+              "path": "/api/terminal/environment",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询工作目录和终端限制。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"terminal/environment\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\"\n    }\n  }\n}",
+              "params": "args.agentId",
+              "codes": "200"
+            },
+            {
+              "key": "terminal/shells",
+              "sub": "终端",
+              "title": "列出可用 Shell",
+              "verb": "POST",
+              "path": "/api/terminal/shells",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出可用 Shell。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"terminal/shells\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\"\n    }\n  }\n}",
+              "params": "args.agentId",
+              "codes": "200"
+            },
+            {
+              "key": "terminal/create",
+              "sub": "终端",
+              "title": "创建终端",
+              "verb": "POST",
+              "path": "/api/terminal/create",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。创建终端。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"terminal/create\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"request\": {\n        \"id\": \"\",\n        \"cols\": 1,\n        \"rows\": 1\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.request（id、cols、rows）",
+              "codes": "200"
+            },
+            {
+              "key": "terminal/list",
+              "sub": "终端",
+              "title": "列出终端",
+              "verb": "POST",
+              "path": "/api/terminal/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出终端。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"terminal/list\",\n  \"payload\": {\n    \"args\": {\n      \"sessionId\": \"{{sessionId}}\"\n    }\n  }\n}",
+              "params": "args.sessionId",
+              "codes": "200"
+            },
+            {
+              "key": "terminal/attach",
+              "sub": "终端",
+              "title": "连接终端输入和输出",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。连接终端输入和输出。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"terminal/attach\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.id",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "terminal/retain",
+              "sub": "终端",
+              "title": "保持终端连接",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。保持终端连接。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"terminal/retain\",\n  \"payload\": {\n    \"args\": {\n      \"sessionId\": \"{{sessionId}}\",\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.sessionId，args.id",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "terminal/watch",
+              "sub": "终端",
+              "title": "订阅终端列表变化",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅终端列表变化。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"terminal/watch\",\n  \"payload\": {\n    \"args\": {\n      \"sessionId\": \"{{sessionId}}\"\n    }\n  }\n}",
+              "params": "args.sessionId",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "terminal/rename",
+              "sub": "终端",
+              "title": "修改终端名称",
+              "verb": "POST",
+              "path": "/api/terminal/rename",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。修改终端名称。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"terminal/rename\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"id\": \"\",\n      \"title\": \"示例\"\n    }\n  }\n}",
+              "params": "args.agentId，args.id，args.title",
+              "codes": "200"
+            },
+            {
+              "key": "terminal/handBack",
+              "sub": "终端",
+              "title": "把输入控制权交回智能体",
+              "verb": "POST",
+              "path": "/api/terminal/handBack",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。把输入控制权交回智能体。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"terminal/handBack\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"id\": \"\",\n      \"confirmed\": false\n    }\n  }\n}",
+              "params": "args.agentId，args.id，args.confirmed",
+              "codes": "200"
+            },
+            {
+              "key": "terminal/close",
+              "sub": "终端",
+              "title": "关闭终端并结束进程",
+              "verb": "POST",
+              "path": "/api/terminal/close",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。关闭终端并结束进程。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"terminal/close\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.id",
+              "codes": "200"
+            },
+            {
+              "key": "job/list",
+              "sub": "后台进程",
+              "title": "订阅后台进程列表",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅后台进程列表。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"job/list\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "job/follow",
+              "sub": "后台进程",
+              "title": "订阅指定进程的输出",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅指定进程的输出。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"job/follow\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"jobId\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.request（jobId）",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "job/kill",
+              "sub": "后台进程",
+              "title": "终止指定后台进程",
+              "verb": "POST",
+              "path": "/api/job/kill",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。终止指定后台进程。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"job/kill\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\",\n        \"jobId\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId、jobId）",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s3-2"
+        },
+        {
+          "name": "模型服务与设置",
+          "desc": "配置模型来源和服务凭据。只想更换对话模型时，使用网站功能下的选模型接口。",
+          "sub": [
+            "模型服务",
+            "服务凭据",
+            "应用配置"
+          ],
+          "items": [
+            {
+              "key": "llm/listProviders",
+              "sub": "模型服务",
+              "title": "列出已接入的模型服务",
+              "verb": "POST",
+              "path": "/api/llm/listProviders",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出已接入的模型服务。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"llm/listProviders\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "llm/listConfigurableProviders",
+              "sub": "模型服务",
+              "title": "查询可配置的模型服务",
+              "verb": "POST",
+              "path": "/api/llm/listConfigurableProviders",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询可配置的模型服务。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"llm/listConfigurableProviders\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "llm/discoverModels",
+              "sub": "模型服务",
+              "title": "探测服务支持的模型",
+              "verb": "POST",
+              "path": "/api/llm/discoverModels",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。探测服务支持的模型。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"llm/discoverModels\",\n  \"payload\": {\n    \"args\": {\n      \"settingsNs\": \"\",\n      \"request\": {}\n    }\n  }\n}",
+              "params": "args.settingsNs，args.request",
+              "codes": "200"
+            },
+            {
+              "key": "models/initializeDefaultModel",
+              "sub": "模型服务",
+              "title": "初始化账号默认模型",
+              "verb": "POST",
+              "path": "/api/models/initializeDefaultModel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。初始化账号默认模型。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"models/initializeDefaultModel\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "credentials/describe",
+              "sub": "服务凭据",
+              "title": "查询凭据配置状态",
+              "verb": "POST",
+              "path": "/api/credentials/describe",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询凭据配置状态。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"credentials/describe\",\n  \"payload\": {\n    \"args\": {\n      \"refs\": []\n    }\n  }\n}",
+              "params": "args.refs",
+              "codes": "200"
+            },
+            {
+              "key": "credentials/set",
+              "sub": "服务凭据",
+              "title": "保存服务凭据",
+              "verb": "POST",
+              "path": "/api/credentials/set",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。保存服务凭据。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"credentials/set\",\n  \"payload\": {\n    \"args\": {\n      \"ref\": \"\",\n      \"value\": \"\"\n    }\n  }\n}",
+              "params": "args.ref，args.value",
+              "codes": "200"
+            },
+            {
+              "key": "credentials/unset",
+              "sub": "服务凭据",
+              "title": "移除服务凭据",
+              "verb": "POST",
+              "path": "/api/credentials/unset",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。移除服务凭据。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"credentials/unset\",\n  \"payload\": {\n    \"args\": {\n      \"ref\": \"\"\n    }\n  }\n}",
+              "params": "args.ref",
+              "codes": "200"
+            },
+            {
+              "key": "settings/describe",
+              "sub": "应用配置",
+              "title": "查看配置项和脱敏值",
+              "verb": "POST",
+              "path": "/api/settings/describe",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看配置项和脱敏值。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"settings/describe\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "settings/update",
+              "sub": "应用配置",
+              "title": "合并更新配置",
+              "verb": "POST",
+              "path": "/api/settings/update",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。合并更新配置。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"settings/update\",\n  \"payload\": {\n    \"args\": {\n      \"ns\": \"\",\n      \"patch\": {}\n    }\n  }\n}",
+              "params": "args.ns，args.patch",
+              "codes": "200"
+            },
+            {
+              "key": "settings/mutate",
+              "sub": "应用配置",
+              "title": "按字段路径修改配置",
+              "verb": "POST",
+              "path": "/api/settings/mutate",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。按字段路径修改配置。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"settings/mutate\",\n  \"payload\": {\n    \"args\": {\n      \"ns\": \"\",\n      \"ops\": []\n    }\n  }\n}",
+              "params": "args.ns，args.ops",
+              "codes": "200"
+            },
+            {
+              "key": "settings/replace",
+              "sub": "应用配置",
+              "title": "整体替换指定配置",
+              "verb": "POST",
+              "path": "/api/settings/replace",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。整体替换指定配置。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"settings/replace\",\n  \"payload\": {\n    \"args\": {\n      \"ns\": \"\",\n      \"section\": {}\n    }\n  }\n}",
+              "params": "args.ns，args.section",
+              "codes": "200"
+            },
+            {
+              "key": "settings/openSettingsDocument",
+              "sub": "应用配置",
+              "title": "在本机编辑器打开配置文件",
+              "verb": "POST",
+              "path": "/api/settings/openSettingsDocument",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在本机编辑器打开配置文件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"settings/openSettingsDocument\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s3-3"
+        },
+        {
+          "name": "账号与设备",
+          "desc": "这里管理 DSH 账号、连接器和远程设备。网站登录使用“网站功能”中的登录接口。",
+          "sub": [
+            "DSH 账号与通知",
+            "连接器账号",
+            "设备与远程访问"
+          ],
+          "items": [
+            {
+              "key": "account/startSignIn",
+              "sub": "DSH 账号与通知",
+              "title": "发起 DSH 账号登录",
+              "verb": "POST",
+              "path": "/api/account/startSignIn",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。发起 DSH 账号登录。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/startSignIn\",\n  \"payload\": {\n    \"args\": {\n      \"client\": {\n        \"version\": \"\",\n        \"locale\": \"\",\n        \"timezoneOffsetSeconds\": 1\n      },\n      \"callbackOrigin\": \"\",\n      \"loginSource\": \"web\"\n    }\n  }\n}",
+              "params": "args.client（version、locale、timezoneOffsetSeconds），args.callbackOrigin，args.loginSource",
+              "codes": "200"
+            },
+            {
+              "key": "account/cancelSignIn",
+              "sub": "DSH 账号与通知",
+              "title": "取消 DSH 账号登录",
+              "verb": "POST",
+              "path": "/api/account/cancelSignIn",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。取消 DSH 账号登录。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/cancelSignIn\",\n  \"payload\": {\n    \"args\": {\n      \"attemptId\": \"\"\n    }\n  }\n}",
+              "params": "args.attemptId",
+              "codes": "200"
+            },
+            {
+              "key": "account/getState",
+              "sub": "DSH 账号与通知",
+              "title": "查看账号登录状态",
+              "verb": "POST",
+              "path": "/api/account/getState",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看账号登录状态。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/getState\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "account/watch",
+              "sub": "DSH 账号与通知",
+              "title": "订阅账号状态",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅账号状态。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"account/watch\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "account/watchExpiry",
+              "sub": "DSH 账号与通知",
+              "title": "接收凭据到期通知",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。接收凭据到期通知。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"account/watchExpiry\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "account/getProfile",
+              "sub": "DSH 账号与通知",
+              "title": "读取账号资料",
+              "verb": "POST",
+              "path": "/api/account/getProfile",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。读取账号资料。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/getProfile\",\n  \"payload\": {\n    \"args\": {\n      \"client\": {\n        \"version\": \"\",\n        \"locale\": \"\",\n        \"timezoneOffsetSeconds\": 1\n      }\n    }\n  }\n}",
+              "params": "args.client（version、locale、timezoneOffsetSeconds）",
+              "codes": "200"
+            },
+            {
+              "key": "account/getBalance",
+              "sub": "DSH 账号与通知",
+              "title": "查询账号余额",
+              "verb": "POST",
+              "path": "/api/account/getBalance",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询账号余额。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/getBalance\",\n  \"payload\": {\n    \"args\": {\n      \"client\": {\n        \"version\": \"\",\n        \"locale\": \"\",\n        \"timezoneOffsetSeconds\": 1\n      }\n    }\n  }\n}",
+              "params": "args.client（version、locale、timezoneOffsetSeconds）",
+              "codes": "200"
+            },
+            {
+              "key": "account/hasRunningAccountTasks",
+              "sub": "DSH 账号与通知",
+              "title": "检查账号是否有任务在运行",
+              "verb": "POST",
+              "path": "/api/account/hasRunningAccountTasks",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。检查账号是否有任务在运行。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/hasRunningAccountTasks\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "account/getNotifications",
+              "sub": "DSH 账号与通知",
+              "title": "查询通知列表",
+              "verb": "POST",
+              "path": "/api/account/getNotifications",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询通知列表。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/getNotifications\",\n  \"payload\": {\n    \"args\": {\n      \"client\": {\n        \"version\": \"\",\n        \"locale\": \"\",\n        \"timezoneOffsetSeconds\": 1\n      }\n    }\n  }\n}",
+              "params": "args.client（version、locale、timezoneOffsetSeconds）",
+              "codes": "200"
+            },
+            {
+              "key": "account/getNotificationContent",
+              "sub": "DSH 账号与通知",
+              "title": "查看通知内容",
+              "verb": "POST",
+              "path": "/api/account/getNotificationContent",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看通知内容。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/getNotificationContent\",\n  \"payload\": {\n    \"args\": {\n      \"id\": \"\",\n      \"client\": {\n        \"version\": \"\",\n        \"locale\": \"\",\n        \"timezoneOffsetSeconds\": 1\n      }\n    }\n  }\n}",
+              "params": "args.id，args.client（version、locale、timezoneOffsetSeconds）",
+              "codes": "200"
+            },
+            {
+              "key": "account/reportNotificationEvent",
+              "sub": "DSH 账号与通知",
+              "title": "上报通知操作",
+              "verb": "POST",
+              "path": "/api/account/reportNotificationEvent",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。上报通知操作。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/reportNotificationEvent\",\n  \"payload\": {\n    \"args\": {\n      \"id\": \"\",\n      \"event\": \"displayed\",\n      \"client\": {\n        \"version\": \"\",\n        \"locale\": \"\",\n        \"timezoneOffsetSeconds\": 1\n      }\n    }\n  }\n}",
+              "params": "args.id，args.event，args.client（version、locale、timezoneOffsetSeconds）",
+              "codes": "200"
+            },
+            {
+              "key": "account/signOut",
+              "sub": "DSH 账号与通知",
+              "title": "退出 DSH 账号",
+              "verb": "POST",
+              "path": "/api/account/signOut",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。退出 DSH 账号。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"account/signOut\",\n  \"payload\": {\n    \"args\": {\n      \"client\": {\n        \"version\": \"\",\n        \"locale\": \"\",\n        \"timezoneOffsetSeconds\": 1\n      }\n    }\n  }\n}",
+              "params": "args.client（version、locale、timezoneOffsetSeconds）",
+              "codes": "200"
+            },
+            {
+              "key": "connectorAccounts/start",
+              "sub": "连接器账号",
+              "title": "发起连接器授权",
+              "verb": "POST",
+              "path": "/api/connectorAccounts/start",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。发起连接器授权。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"connectorAccounts/start\",\n  \"payload\": {\n    \"args\": {\n      \"key\": \"\",\n      \"operation\": \"\"\n    }\n  }\n}",
+              "params": "args.key，args.operation",
+              "codes": "200"
+            },
+            {
+              "key": "connectorAccounts/watch",
+              "sub": "连接器账号",
+              "title": "订阅连接器账号状态",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅连接器账号状态。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"connectorAccounts/watch\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "connectorAccounts/cancel",
+              "sub": "连接器账号",
+              "title": "取消连接器授权",
+              "verb": "POST",
+              "path": "/api/connectorAccounts/cancel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。取消连接器授权。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"connectorAccounts/cancel\",\n  \"payload\": {\n    \"args\": {\n      \"key\": \"\",\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.key，args.id",
+              "codes": "200"
+            },
+            {
+              "key": "deviceHub/list",
+              "sub": "设备与远程访问",
+              "title": "列出关联设备",
+              "verb": "POST",
+              "path": "/api/deviceHub/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出关联设备。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"deviceHub/list\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "deviceHub/presence",
+              "sub": "设备与远程访问",
+              "title": "维持当前设备在线状态",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。维持当前设备在线状态。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"deviceHub/presence\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "deviceHub/reportBrowserDetails",
+              "sub": "设备与远程访问",
+              "title": "上报浏览器信息",
+              "verb": "POST",
+              "path": "/api/deviceHub/reportBrowserDetails",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。上报浏览器信息。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"deviceHub/reportBrowserDetails\",\n  \"payload\": {\n    \"args\": {\n      \"details\": {}\n    }\n  }\n}",
+              "params": "args.details",
+              "codes": "200"
+            },
+            {
+              "key": "deviceHub/reportRecognition",
+              "sub": "设备与远程访问",
+              "title": "上报设备识别结果",
+              "verb": "POST",
+              "path": "/api/deviceHub/reportRecognition",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。上报设备识别结果。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"deviceHub/reportRecognition\",\n  \"payload\": {\n    \"args\": {\n      \"source\": \"\",\n      \"evidence\": {}\n    }\n  }\n}",
+              "params": "args.source，args.evidence",
+              "codes": "200"
+            },
+            {
+              "key": "deviceHub/requestLogout",
+              "sub": "设备与远程访问",
+              "title": "请求指定设备退出",
+              "verb": "POST",
+              "path": "/api/deviceHub/requestLogout",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。请求指定设备退出。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"deviceHub/requestLogout\",\n  \"payload\": {\n    \"args\": {\n      \"deviceId\": \"\"\n    }\n  }\n}",
+              "params": "args.deviceId",
+              "codes": "200"
+            },
+            {
+              "key": "remoteAccess/follow",
+              "sub": "设备与远程访问",
+              "title": "订阅远程访问权限",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅远程访问权限。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"remoteAccess/follow\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "remoteConnection/create",
+              "sub": "设备与远程访问",
+              "title": "发起远程连接邀请",
+              "verb": "POST",
+              "path": "/api/remoteConnection/create",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。发起远程连接邀请。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"remoteConnection/create\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "remoteConnection/loginUrl",
+              "sub": "设备与远程访问",
+              "title": "获取远程登录链接",
+              "verb": "POST",
+              "path": "/api/remoteConnection/loginUrl",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。获取远程登录链接。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"remoteConnection/loginUrl\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "remoteConnection/status",
+              "sub": "设备与远程访问",
+              "title": "查询邀请状态",
+              "verb": "POST",
+              "path": "/api/remoteConnection/status",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询邀请状态。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"remoteConnection/status\",\n  \"payload\": {\n    \"args\": {\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.id",
+              "codes": "200"
+            },
+            {
+              "key": "remoteConnection/cancel",
+              "sub": "设备与远程访问",
+              "title": "撤销连接邀请",
+              "verb": "POST",
+              "path": "/api/remoteConnection/cancel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。撤销连接邀请。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"remoteConnection/cancel\",\n  \"payload\": {\n    \"args\": {\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.id",
+              "codes": "200"
+            },
+            {
+              "key": "remoteConnection/pairingRequests",
+              "sub": "设备与远程访问",
+              "title": "查询设备配对请求",
+              "verb": "POST",
+              "path": "/api/remoteConnection/pairingRequests",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询设备配对请求。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"remoteConnection/pairingRequests\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "remoteConnection/decidePairing",
+              "sub": "设备与远程访问",
+              "title": "处理设备配对请求",
+              "verb": "POST",
+              "path": "/api/remoteConnection/decidePairing",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。处理设备配对请求。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"remoteConnection/decidePairing\",\n  \"payload\": {\n    \"args\": {\n      \"id\": \"\",\n      \"decision\": \"allow\"\n    }\n  }\n}",
+              "params": "args.id，args.decision",
+              "codes": "200"
+            },
+            {
+              "key": "nativePairing_request",
+              "sub": "设备与远程访问",
+              "title": "提交原生配对申请",
+              "verb": "POST",
+              "path": "/pairing/request",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。DSH 原生配对功能，取决于插件和上游来源校验。网关会移除上游 Set-Cookie。",
+              "example": "{\n  \"id\": \"{{pairingId}}\",\n  \"secret\": \"{{pairingSecret}}\"\n}",
+              "params": "JSON 必填 id、secret",
+              "codes": "200"
+            },
+            {
+              "key": "nativePairing_status",
+              "sub": "设备与远程访问",
+              "title": "查询原生配对状态",
+              "verb": "POST",
+              "path": "/pairing/status",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。DSH 原生配对功能，取决于插件和上游来源校验。网关会移除上游 Set-Cookie。",
+              "example": "{\n  \"id\": \"{{pairingId}}\",\n  \"secret\": \"{{pairingSecret}}\"\n}",
+              "params": "JSON 必填 id、secret",
+              "codes": "200"
+            },
+            {
+              "key": "nativePairing_cancel",
+              "sub": "设备与远程访问",
+              "title": "取消原生配对",
+              "verb": "POST",
+              "path": "/pairing/cancel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。DSH 原生配对功能，取决于插件和上游来源校验。网关会移除上游 Set-Cookie。",
+              "example": "{\n  \"id\": \"{{pairingId}}\",\n  \"secret\": \"{{pairingSecret}}\"\n}",
+              "params": "JSON 必填 id、secret",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s3-4"
+        },
+        {
+          "name": "插件管理",
+          "desc": "查询已装插件、安装与更新插件包，或排查动态插件运行问题。",
+          "sub": [
+            "查询插件",
+            "安装、升级与停用",
+            "动态插件运行与排错"
+          ],
+          "items": [
+            {
+              "key": "pluginInventory/list",
+              "sub": "查询插件",
+              "title": "查看插件加载状态",
+              "verb": "POST",
+              "path": "/api/pluginInventory/list",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看插件加载状态。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginInventory/list\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/listPlugins",
+              "sub": "查询插件",
+              "title": "列出插件",
+              "verb": "POST",
+              "path": "/api/pluginManager/listPlugins",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出插件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/listPlugins\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/listBundles",
+              "sub": "查询插件",
+              "title": "列出插件包",
+              "verb": "POST",
+              "path": "/api/pluginManager/listBundles",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出插件包。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/listBundles\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/readBundleDetail",
+              "sub": "查询插件",
+              "title": "查询插件包详情",
+              "verb": "POST",
+              "path": "/api/pluginManager/readBundleDetail",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询插件包详情。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/readBundleDetail\",\n  \"payload\": {\n    \"args\": {\n      \"name\": \"\",\n      \"language\": \"\"\n    }\n  }\n}",
+              "params": "args.name，args.language",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/listVersions",
+              "sub": "查询插件",
+              "title": "查询可用版本",
+              "verb": "POST",
+              "path": "/api/pluginManager/listVersions",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询可用版本。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/listVersions\",\n  \"payload\": {\n    \"args\": {\n      \"name\": \"\"\n    }\n  }\n}",
+              "params": "args.name",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/registries",
+              "sub": "查询插件",
+              "title": "查询插件源",
+              "verb": "POST",
+              "path": "/api/pluginManager/registries",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询插件源。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/registries\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "pluginRegistryProbe/fastest",
+              "sub": "查询插件",
+              "title": "选择响应最快的插件源",
+              "verb": "POST",
+              "path": "/api/pluginRegistryProbe/fastest",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。选择响应最快的插件源。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginRegistryProbe/fastest\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/inspect",
+              "sub": "查询插件",
+              "title": "检查插件包",
+              "verb": "POST",
+              "path": "/api/pluginManager/inspect",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。检查插件包。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/inspect\",\n  \"payload\": {\n    \"args\": {\n      \"spec\": \"\"\n    }\n  }\n}",
+              "params": "args.spec",
+              "codes": "200"
+            },
+            {
+              "key": "pluginRecommendations/describe",
+              "sub": "查询插件",
+              "title": "查看推荐插件",
+              "verb": "POST",
+              "path": "/api/pluginRecommendations/describe",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查看推荐插件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginRecommendations/describe\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"cardId\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.cardId",
+              "codes": "200"
+            },
+            {
+              "key": "getDetailFile",
+              "sub": "查询插件",
+              "title": "读取插件详情图片",
+              "verb": "GET",
+              "path": "/api/plugin-manager/detail-file",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。按插件包、文档和图片路径读取。",
+              "example": "",
+              "params": "查询 bundle，查询 document，查询 path，查询 sources（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/installBundle",
+              "sub": "安装、升级与停用",
+              "title": "安装插件包",
+              "verb": "POST",
+              "path": "/api/pluginManager/installBundle",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。安装插件包。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/installBundle\",\n  \"payload\": {\n    \"args\": {\n      \"spec\": \"\"\n    }\n  }\n}",
+              "params": "args.spec",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/waitForInstall",
+              "sub": "安装、升级与停用",
+              "title": "等待安装完成",
+              "verb": "POST",
+              "path": "/api/pluginManager/waitForInstall",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。等待安装完成。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/waitForInstall\",\n  \"payload\": {\n    \"args\": {\n      \"requestId\": \"{{$guid}}\"\n    }\n  }\n}",
+              "params": "args.requestId",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/cancelInstall",
+              "sub": "安装、升级与停用",
+              "title": "取消安装",
+              "verb": "POST",
+              "path": "/api/pluginManager/cancelInstall",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。取消安装。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/cancelInstall\",\n  \"payload\": {\n    \"args\": {\n      \"requestId\": \"{{$guid}}\"\n    }\n  }\n}",
+              "params": "args.requestId",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/updateBundle",
+              "sub": "安装、升级与停用",
+              "title": "更新插件包",
+              "verb": "POST",
+              "path": "/api/pluginManager/updateBundle",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。更新插件包。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/updateBundle\",\n  \"payload\": {\n    \"args\": {\n      \"name\": \"\",\n      \"version\": \"\"\n    }\n  }\n}",
+              "params": "args.name，args.version",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/setBundleEnabled",
+              "sub": "安装、升级与停用",
+              "title": "启用或停用插件包",
+              "verb": "POST",
+              "path": "/api/pluginManager/setBundleEnabled",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。启用或停用插件包。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/setBundleEnabled\",\n  \"payload\": {\n    \"args\": {\n      \"name\": \"\",\n      \"enabled\": false\n    }\n  }\n}",
+              "params": "args.name，args.enabled",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/setPluginEnabled",
+              "sub": "安装、升级与停用",
+              "title": "启用或停用单个插件",
+              "verb": "POST",
+              "path": "/api/pluginManager/setPluginEnabled",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。启用或停用单个插件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/setPluginEnabled\",\n  \"payload\": {\n    \"args\": {\n      \"id\": \"\",\n      \"enabled\": false\n    }\n  }\n}",
+              "params": "args.id，args.enabled",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/removeBundle",
+              "sub": "安装、升级与停用",
+              "title": "移除插件包",
+              "verb": "POST",
+              "path": "/api/pluginManager/removeBundle",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。移除插件包。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/removeBundle\",\n  \"payload\": {\n    \"args\": {\n      \"name\": \"\"\n    }\n  }\n}",
+              "params": "args.name",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/listVersionExemptions",
+              "sub": "安装、升级与停用",
+              "title": "查询版本兼容例外",
+              "verb": "POST",
+              "path": "/api/pluginManager/listVersionExemptions",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询版本兼容例外。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/listVersionExemptions\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "pluginManager/setVersionExemption",
+              "sub": "安装、升级与停用",
+              "title": "修改版本兼容例外",
+              "verb": "POST",
+              "path": "/api/pluginManager/setVersionExemption",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。修改版本兼容例外。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"pluginManager/setVersionExemption\",\n  \"payload\": {\n    \"args\": {\n      \"packageVersion\": \"\",\n      \"runtimeVersion\": \"\",\n      \"enabled\": false\n    }\n  }\n}",
+              "params": "args.packageVersion，args.runtimeVersion，args.enabled",
+              "codes": "200"
+            },
+            {
+              "key": "pluginEvents/follow",
+              "sub": "安装、升级与停用",
+              "title": "订阅前端插件更新",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅前端插件更新。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"pluginEvents/follow\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "dynamicCordisRunner/inventory",
+              "sub": "动态插件运行与排错",
+              "title": "查询动态插件清单",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/inventory",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询动态插件清单。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/inventory\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/getClientCode",
+              "sub": "动态插件运行与排错",
+              "title": "获取客户端代码",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/getClientCode",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。获取客户端代码。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/getClientCode\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"pluginId\": \"\",\n      \"pluginRunId\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.pluginId，args.pluginRunId",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/invoke",
+              "sub": "动态插件运行与排错",
+              "title": "调用宿主方法",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/invoke",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。调用宿主方法。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/invoke\",\n  \"payload\": {\n    \"args\": {\n      \"pluginId\": \"\",\n      \"pluginRunId\": \"\",\n      \"method\": \"\",\n      \"args\": {}\n    }\n  }\n}",
+              "params": "args.pluginId，args.pluginRunId，args.method，args.args",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/resolveRequestRun",
+              "sub": "动态插件运行与排错",
+              "title": "处理插件运行请求",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/resolveRequestRun",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。处理插件运行请求。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/resolveRequestRun\",\n  \"payload\": {\n    \"args\": {\n      \"requestId\": \"{{$guid}}\",\n      \"resolution\": {\n        \"ok\": true,\n        \"pluginRunId\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.requestId，args.resolution",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/runHostHalf",
+              "sub": "动态插件运行与排错",
+              "title": "启动宿主端代码",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/runHostHalf",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。启动宿主端代码。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/runHostHalf\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"pluginId\": \"\",\n      \"packageId\": \"\",\n      \"mode\": \"run\",\n      \"requestId\": \"{{$guid}}\",\n      \"approveFutureVersions\": false\n    }\n  }\n}",
+              "params": "args.agentId，args.pluginId，args.packageId，args.mode，args.requestId，args.approveFutureVersions",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/settleUserRun",
+              "sub": "动态插件运行与排错",
+              "title": "提交客户端运行结果",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/settleUserRun",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。提交客户端运行结果。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/settleUserRun\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"pluginId\": \"\",\n      \"resolution\": {\n        \"ok\": true,\n        \"pluginRunId\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.pluginId，args.resolution",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/stopFromPanel",
+              "sub": "动态插件运行与排错",
+              "title": "从面板停止插件",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/stopFromPanel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。从面板停止插件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/stopFromPanel\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"pluginId\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.pluginId",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/undefineFromPanel",
+              "sub": "动态插件运行与排错",
+              "title": "从面板移除插件",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/undefineFromPanel",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。从面板移除插件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/undefineFromPanel\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"pluginId\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.pluginId",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/syncInspectManifest",
+              "sub": "动态插件运行与排错",
+              "title": "同步检查清单",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/syncInspectManifest",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。同步检查清单。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/syncInspectManifest\",\n  \"payload\": {\n    \"args\": {\n      \"providers\": []\n    }\n  }\n}",
+              "params": "args.providers",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/resolveInspectQuery",
+              "sub": "动态插件运行与排错",
+              "title": "回传检查结果",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/resolveInspectQuery",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。回传检查结果。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/resolveInspectQuery\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"requestId\": \"{{$guid}}\",\n      \"resolution\": {\n        \"ok\": true,\n        \"data\": {}\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.requestId，args.resolution",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/reportClientGuardFailure",
+              "sub": "动态插件运行与排错",
+              "title": "上报客户端检查失败",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/reportClientGuardFailure",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。上报客户端检查失败。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/reportClientGuardFailure\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"pluginId\": \"\",\n      \"pluginRunId\": \"\",\n      \"failure\": {\n        \"message\": \"\"\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.pluginId，args.pluginRunId，args.failure（message）",
+              "codes": "200"
+            },
+            {
+              "key": "dynamicCordisRunner/reportRenderFailure",
+              "sub": "动态插件运行与排错",
+              "title": "上报渲染错误",
+              "verb": "POST",
+              "path": "/api/dynamicCordisRunner/reportRenderFailure",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。上报渲染错误。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"dynamicCordisRunner/reportRenderFailure\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"pluginId\": \"\",\n      \"pluginRunId\": \"\",\n      \"failure\": {\n        \"slot\": \"\",\n        \"message\": \"\",\n        \"abdicated\": false\n      }\n    }\n  }\n}",
+              "params": "args.agentId，args.pluginId，args.pluginRunId，args.failure（slot、message、abdicated）",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s3-5"
+        },
+        {
+          "name": "客户端与桌面",
+          "desc": "供前端同步界面和调用宿主桌面。桌面打开操作依赖宿主系统支持。",
+          "sub": [
+            "界面状态与实时事件",
+            "宿主桌面"
+          ],
+          "items": [
+            {
+              "key": "session/control",
+              "sub": "界面状态与实时事件",
+              "title": "订阅会话控制状态",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅会话控制状态。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"session/control\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "session/observeState",
+              "sub": "界面状态与实时事件",
+              "title": "订阅会话运行状态",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅会话运行状态。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"session/observeState\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "session/observeEvent",
+              "sub": "界面状态与实时事件",
+              "title": "仅接收新增会话事件",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。仅接收新增会话事件。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"session/observeEvent\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"address\": {\n          \"kind\": \"session\",\n          \"sessionId\": \"{{sessionId}}\"\n        }\n      }\n    }\n  }\n}",
+              "params": "args.request（address）",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "session/projections",
+              "sub": "界面状态与实时事件",
+              "title": "读取会话界面数据",
+              "verb": "POST",
+              "path": "/api/session/projections",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。读取会话界面数据。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"session/projections\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "200"
+            },
+            {
+              "key": "session/observeProjections",
+              "sub": "界面状态与实时事件",
+              "title": "订阅会话界面数据变化",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅会话界面数据变化。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"session/observeProjections\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"sessionId\": \"{{sessionId}}\"\n      }\n    }\n  }\n}",
+              "params": "args.request（sessionId）",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "sessionReferenceResolver/candidates",
+              "sub": "界面状态与实时事件",
+              "title": "列出可引用的会话",
+              "verb": "POST",
+              "path": "/api/sessionReferenceResolver/candidates",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。列出可引用的会话。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"sessionReferenceResolver/candidates\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"query\": \"示例\"\n    }\n  }\n}",
+              "params": "args.agentId，args.query",
+              "codes": "200"
+            },
+            {
+              "key": "userQuestions/attachWait",
+              "sub": "界面状态与实时事件",
+              "title": "保持当前答题等待",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。保持当前答题等待。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"userQuestions/attachWait\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"callId\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.callId",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "userQuestions/watchTimeout",
+              "sub": "界面状态与实时事件",
+              "title": "订阅答题超时状态",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。订阅答题超时状态。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"userQuestions/watchTimeout\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.id",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "userQuestions/holdTimeout",
+              "sub": "界面状态与实时事件",
+              "title": "取消当前问题的超时限制",
+              "verb": "POST",
+              "path": "/api/userQuestions/holdTimeout",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。取消当前问题的超时限制。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"userQuestions/holdTimeout\",\n  \"payload\": {\n    \"args\": {\n      \"agentId\": \"{{sessionId}}\",\n      \"id\": \"\"\n    }\n  }\n}",
+              "params": "args.agentId，args.id",
+              "codes": "200"
+            },
+            {
+              "key": "$events",
+              "sub": "界面状态与实时事件",
+              "title": "接收客户端事件",
+              "verb": "WS",
+              "path": "/api/remote.mux",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。接收客户端事件。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。",
+              "example": "{\n  \"type\": \"open\",\n  \"streamId\": \"s1\",\n  \"endpoint\": \"$events\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "101（握手）"
+            },
+            {
+              "key": "$events/result",
+              "sub": "界面状态与实时事件",
+              "title": "回传事件处理结果",
+              "verb": "POST",
+              "path": "/api/$events/result",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。回传事件处理结果。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"$events/result\",\n  \"payload\": {\n    \"args\": {\n      \"clientId\": \"{{clientId}}\",\n      \"eventId\": \"{{eventId}}\",\n      \"outcome\": {\n        \"kind\": \"next\"\n      }\n    }\n  }\n}",
+              "params": "args.clientId、eventId、outcome",
+              "codes": "200"
+            },
+            {
+              "key": "nativeConnect",
+              "sub": "界面状态与实时事件",
+              "title": "建立 DSH 原生连接",
+              "verb": "GET",
+              "path": "/connect",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。这是 DSH 自身的连接握手。恢复用户沙盒请用 POST /_ac/api/wake。",
+              "example": "",
+              "params": "查询 token，查询 interactions（可选）",
+              "codes": "302"
+            },
+            {
+              "key": "getPresentHost",
+              "sub": "宿主桌面",
+              "title": "查询宿主桌面可用性",
+              "verb": "GET",
+              "path": "/api/present.host",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在云沙盒中可用性取决于宿主桌面。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "desktopFiles/canOpen",
+              "sub": "宿主桌面",
+              "title": "检查桌面能否打开文件",
+              "verb": "POST",
+              "path": "/api/desktopFiles/canOpen",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。检查桌面能否打开文件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"desktopFiles/canOpen\",\n  \"payload\": {\n    \"args\": {}\n  }\n}",
+              "params": "args 为空对象",
+              "codes": "200"
+            },
+            {
+              "key": "desktopFiles/applications",
+              "sub": "宿主桌面",
+              "title": "查询支持文件的应用",
+              "verb": "POST",
+              "path": "/api/desktopFiles/applications",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。查询支持文件的应用。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"desktopFiles/applications\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"path\": \"example.txt\"\n      }\n    }\n  }\n}",
+              "params": "args.request（path）",
+              "codes": "200"
+            },
+            {
+              "key": "desktopFiles/open",
+              "sub": "宿主桌面",
+              "title": "在桌面打开文件",
+              "verb": "POST",
+              "path": "/api/desktopFiles/open",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。在桌面打开文件。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"desktopFiles/open\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"path\": \"example.txt\"\n      }\n    }\n  }\n}",
+              "params": "args.request（path）",
+              "codes": "200"
+            },
+            {
+              "key": "getpresentOpen",
+              "sub": "宿主桌面",
+              "title": "查询可打开交付文件的应用",
+              "verb": "GET",
+              "path": "/api/present.open",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。所有参数都在查询串内，需要可用的宿主桌面。",
+              "example": "",
+              "params": "查询 sessionId，查询 seq，查询 index，查询 action（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "postpresentOpen",
+              "sub": "宿主桌面",
+              "title": "打开或定位交付文件",
+              "verb": "POST",
+              "path": "/api/present.open",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。所有参数都在查询串内，需要可用的宿主桌面。",
+              "example": "",
+              "params": "查询 sessionId，查询 seq，查询 index，查询 action（可选），查询 application（可选）",
+              "codes": "204"
+            },
+            {
+              "key": "getchangesOpen",
+              "sub": "宿主桌面",
+              "title": "查询可打开变更文件的应用",
+              "verb": "GET",
+              "path": "/api/changes.open",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。所有参数都在查询串内，需要可用的宿主桌面。",
+              "example": "",
+              "params": "查询 sessionId，查询 seq，查询 index，查询 action（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "postchangesOpen",
+              "sub": "宿主桌面",
+              "title": "打开或定位变更文件",
+              "verb": "POST",
+              "path": "/api/changes.open",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。所有参数都在查询串内，需要可用的宿主桌面。",
+              "example": "",
+              "params": "查询 sessionId，查询 seq，查询 index，查询 action（可选），查询 application（可选）",
+              "codes": "204"
+            },
+            {
+              "key": "nativeApps",
+              "sub": "宿主桌面",
+              "title": "查询本机应用列表",
+              "verb": "GET",
+              "path": "/open-in-app/apps",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。依赖原生桌面扩展。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "nativeIcon",
+              "sub": "宿主桌面",
+              "title": "读取应用图标",
+              "verb": "GET",
+              "path": "/open-in-app/icon/{appId}",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。依赖原生桌面扩展。",
+              "example": "",
+              "params": "路径 appId",
+              "codes": "200"
+            },
+            {
+              "key": "nativeOpen",
+              "sub": "宿主桌面",
+              "title": "用本机应用打开指定目录",
+              "verb": "POST",
+              "path": "/open-in-app/open",
+              "auth": "网站登录",
+              "note": "需先唤醒沙盒。依赖原生桌面扩展。path 必须为绝对目录路径。",
+              "example": "{\n  \"app\": \"{{appId}}\",\n  \"path\": \"{{livePath}}\"\n}",
+              "params": "JSON 必填 app、path",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s3-6"
+        },
+        {
+          "name": "健康检查与网页资源",
+          "desc": "仅检查服务是否可访问时，调用健康检查即可。页面和脚本供浏览器加载。",
+          "sub": [
+            "服务检查",
+            "网页入口",
+            "静态资源"
+          ],
+          "items": [
+            {
+              "key": "health",
+              "sub": "服务检查",
+              "title": "检查网关运行和存储模式",
+              "verb": "GET",
+              "path": "/_ac/health",
+              "auth": "无需登录",
+              "note": "任何人都能查询网关运行模式和存储类型，不涉及登录或启动沙盒。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "portalRedirect",
+              "sub": "网页入口",
+              "title": "跳转到门户首页",
+              "verb": "GET",
+              "path": "/_ac",
+              "auth": "网站登录",
+              "note": "未登录时前往登录页。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "303"
+            },
+            {
+              "key": "portalPage",
+              "sub": "网页入口",
+              "title": "显示门户首页",
+              "verb": "GET",
+              "path": "/_ac/",
+              "auth": "网站登录",
+              "note": "HTML 页面。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200 / 303"
+            },
+            {
+              "key": "dshRoot",
+              "sub": "网页入口",
+              "title": "打开对话网页",
+              "verb": "GET",
+              "path": "/",
+              "auth": "网站登录",
+              "note": "沙盒休眠时返回门户。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200 / 303"
+            },
+            {
+              "key": "dshIndex",
+              "sub": "网页入口",
+              "title": "打开对话网页入口文件",
+              "verb": "GET",
+              "path": "/index.html",
+              "auth": "网站登录",
+              "note": "沙盒休眠时返回门户。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200 / 303"
+            },
+            {
+              "key": "portalCss",
+              "sub": "静态资源",
+              "title": "加载门户样式",
+              "verb": "GET",
+              "path": "/_ac/portal.css",
+              "auth": "无需登录",
+              "note": "公开静态资源。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "portalJs",
+              "sub": "静态资源",
+              "title": "加载门户脚本",
+              "verb": "GET",
+              "path": "/_ac/portal.js",
+              "auth": "无需登录",
+              "note": "公开静态资源。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "activityJs",
+              "sub": "静态资源",
+              "title": "加载活动上报脚本",
+              "verb": "GET",
+              "path": "/_ac/activity.mjs",
+              "auth": "无需登录",
+              "note": "公开静态资源。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "httpCompat",
+              "sub": "静态资源",
+              "title": "加载浏览器兼容脚本",
+              "verb": "GET",
+              "path": "/_ac/http-compat.js",
+              "auth": "无需登录",
+              "note": "公开静态资源。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "webAssets",
+              "sub": "静态资源",
+              "title": "获取已缓存的前端资源清单",
+              "verb": "GET",
+              "path": "/_ac/api/web-assets",
+              "auth": "网站登录",
+              "note": "仅在模板匹配且缓存非空时提供，不能添加查询参数。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s3-7"
+        }
+      ],
+      "anchor": "area3"
+    }
+  ],
+  "flows": [
+    {
+      "name": "首次对话 · OAuth",
+      "keys": [
+        "loginPage",
+        "oauthCallback",
+        "wake",
+        "session/create",
+        "session/prompt",
+        "session/wait"
+      ]
+    },
+    {
+      "name": "首次对话 · 密码",
+      "keys": [
+        "login",
+        "wake",
+        "session/create",
+        "session/prompt",
+        "session/wait"
+      ]
+    },
+    {
+      "name": "继续对话",
+      "keys": [
+        "wake",
+        "session/list",
+        "session/prompt",
+        "session/wait"
+      ]
+    },
+    {
+      "name": "切换模型",
+      "keys": [
+        "models/catalog",
+        "session/selectModel"
+      ]
+    },
+    {
+      "name": "下载已同步文件",
+      "keys": [
+        "archiveFiles",
+        "archiveDownload"
+      ]
+    },
+    {
+      "name": "执行一次任务",
+      "keys": [
+        "createRun",
+        "getRun"
+      ]
+    },
+    {
+      "name": "处理文件",
+      "keys": [
+        "uploadArtifact",
+        "createRun",
+        "getRun",
+        "downloadArtifact"
+      ]
+    },
+    {
+      "name": "创建并查询计划",
+      "keys": [
+        "createSchedule",
+        "getSchedule",
+        "listScheduleRuns"
+      ]
+    }
+  ]
+}</script>
+<script>
+const $=id=>document.getElementById(id),{areas,flows}=JSON.parse($('data').textContent)
+const index=new Map(),query=$('query'),list=$('content')
+let ai=0,si=0
+areas.forEach((a,i)=>a.sections.forEach((s,j)=>s.items.forEach(r=>index.set(r.key,{i,j,r}))))
+function el(parent,tag,text,cls){
+ const x=document.createElement(tag)
+ if(text!==undefined)x.textContent=text
+ if(cls)x.className=cls
+ parent.append(x)
+ return x
+}
+function btn(parent,text,act,selected){
+ const b=el(parent,'button',text)
+ b.type='button';b.onclick=act
+ if(selected!==undefined)b.setAttribute('aria-pressed',String(selected))
+ return b
+}
+function copyBtn(parent,text,label){
+ const b=btn(parent,label,async()=>{
+  try{await navigator.clipboard.writeText(text);b.textContent='已复制'}
+  catch{
+   const t=el(document.body,'textarea');t.value=text;t.style.position='fixed';t.style.opacity=0;t.select()
+   try{b.textContent=document.execCommand('copy')?'已复制':'请手动复制'}catch{b.textContent='请手动复制'}
+   t.remove();b.focus({preventScroll:true})
+  }
+  setTimeout(()=>b.textContent=label,1600)
+ })
+ b.className='copy'
+}
+function showSection(i,j,key){
+ const changed=i!==ai
+ ai=i;si=j;query.value=''
+ if(changed)setFlows()
+ render()
+ if(!key){window.scrollTo(0,0);return}
+ const row=$('item-'+key)
+ if(row){row.open=true;row.querySelector('summary').focus({preventScroll:true});row.scrollIntoView({block:'start'})}
+}
+function drawSteps(){
+ $('steps').replaceChildren()
+ const flow=flows[Number($('flow').value)]
+ if(!flow)return
+ const short={loginPage:'发起登录',oauthCallback:'完成回调',login:'密码登录',wake:'唤醒沙盒','session/create':'新建对话','session/list':'选已有对话','session/prompt':'发送消息','session/wait':'等待回复','models/catalog':'查可用模型','session/selectModel':'切换模型',archiveFiles:'查已同步文件',archiveDownload:'下载文件',createRun:'提交任务',getRun:'查询结果',uploadArtifact:'上传文件',downloadArtifact:'下载结果',createSchedule:'创建计划',getSchedule:'查询计划',listScheduleRuns:'查看执行记录'}
+ flow.keys.filter(k=>index.has(k)).forEach((k,n)=>{
+  const {i,j,r}=index.get(k)
+  if(n)el($('steps'),'span','→')
+  const b=btn($('steps'),'',()=>showSection(i,j,k))
+  el(b,'i',n+1);b.append(short[k]||r.title);b.title=r.verb+' '+r.path
+ })
+}
+function setFlows(){
+ $('flow').replaceChildren()
+ flows.forEach((f,n)=>{if(index.get(f.keys[0])?.i===ai)el($('flow'),'option',f.name).value=n})
+ drawSteps()
+}
+$('flow').onchange=drawSteps
+setFlows()
+function row(parent,r){
+ const ws=r.verb==='WS',d=el(parent,'details');d.id='item-'+r.key
+ const su=el(d,'summary')
+ el(su,'span',r.verb,'verb '+r.verb);el(su,'strong',r.title);el(su,'code',ws?r.key:r.path)
+ const body=el(d,'div',undefined,'detail'),t=el(body,'div',undefined,'tools')
+ el(t,'code',r.verb+' '+r.path);copyBtn(t,r.path,'复制路径')
+ if(r.note)el(body,'p',r.note)
+ const dl=el(body,'dl')
+ for(const [key,value] of [['认证',r.auth],['逻辑流',ws?r.key:''],['参数',r.params],['状态码',r.codes]]){
+  if(value){el(dl,'dt',key);el(dl,'dd',value)}
+ }
+ if(r.example){
+  const top=el(body,'div',undefined,'tools sample')
+  el(top,'span',ws?'订阅示例':'请求体示例');copyBtn(top,r.example,'复制示例');el(body,'pre',r.example)
+  if(r.example.includes('{{'))el(body,'p','双花括号内是变量，调用时替换为实际值。'+(r.example.includes('{{$guid}}')?'每个 {{$guid}} 使用新生成的 UUID。':''))
+ }
+}
+function render(){
+ const terms=query.value.trim().toLowerCase().split(/\s+/).filter(Boolean)
+ const searching=terms.length>0,a=areas[ai],s=a.sections[si]
+ $('areas').replaceChildren();$('sections').replaceChildren();list.replaceChildren()
+ areas.forEach((ar,i)=>btn($('areas'),ar.name,()=>showSection(i,0),!searching&&i===ai))
+ a.sections.forEach((sc,j)=>el(btn($('sections'),sc.name,()=>showSection(ai,j),!searching&&si===j),'small',sc.items.length))
+ $('areaDesc').textContent=searching?'搜索覆盖三个入口。选择任一功能可退出搜索。':a.desc
+ $('quick').hidden=searching||!$('flow').options.length
+ $('title').textContent=searching?'全部搜索结果':s.name
+ $('hint').textContent=searching?'搜索范围包括网站功能、外部系统接入和开发与维护。按 Esc 返回目录。':s.desc
+ let count=0
+ for(const ar of areas)for(const sc of ar.sections){
+  if(!searching&&sc!==s)continue
+  let group,last
+  for(const r of sc.items){
+   const words=[ar.name,sc.name,r.sub,r.title,r.verb,r.path,r.key,r.auth,r.params,...flows.filter(f=>f.keys.includes(r.key)).map(f=>f.name),r.key==='session/list'?'续聊 聊天':'',r.key==='session/prompt'?'续聊 聊天 提问 消息':'',r.key==='session/follow'?'流式输出':'',r.key==='session/selectModel'?'模型提供方 provider model':'',r.key==='wake'?'恢复 启动':'',r.key==='sleep'?'暂停 回收':'',r.key==='sync'?'备份 归档':''].join(' ').toLowerCase()
+   if(!terms.every(w=>words.includes(w)))continue
+   if(!group||last!==r.sub){
+    last=r.sub
+    const box=el(list,'section')
+    el(box,'h2',searching?[ar.name,sc.name,r.sub].join(' / '):r.sub)
+    group=el(box,'div',undefined,'group')
+   }
+   row(group,r);count++
+  }
+ }
+ $('count').textContent=count+' 项'
+ if(!count)el(list,'p','没有找到匹配接口。试试更短的关键词，或直接输入路径。','blank')
+}
+query.oninput=render
+document.addEventListener('keydown',e=>{
+ if(e.key==='/'&&document.activeElement!==query&&!e.metaKey&&!e.ctrlKey){e.preventDefault();query.focus()}
+ if(e.key==='Escape'&&query.value){query.value='';render();query.focus()}
+})
+render()
+</script>
+</body>
+</html>
