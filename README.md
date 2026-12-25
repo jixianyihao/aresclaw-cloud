@@ -1,5 +1,7 @@
 # AresClaw Cloud
 
+**K8s + CubeSandbox · Final v1.2**　[实现与实测记录](docs/final-v1.2-status.md) · [内网生产部署](deploy/intranet/production/README.md) · [上线验收](deploy/intranet/acceptance/README.md) · [SDK 沙盒接口](sdk/SANDBOX.md)
+
 [内网从 Git 构建并部署 K8s + CubeSandbox](deploy/intranet/FROM-GIT.md) · [DSH 插件接入](deploy/intranet/template/README.md) · [两库 SQL](deploy/intranet/sql/README.md)
 
 [Windows 快速开始、SDK 接入与验证记录](docs/implementation.md) · [架构方案](docs/final-architecture-plan.md) · [评审结论](docs/design-review.md) · [OpenAgentCore 选型](docs/sdk-evaluation.md)

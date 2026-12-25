@@ -73,7 +73,7 @@ async function fixture(t: TestContext, seeded = true) {
         state.vm = 'missing'
         return res.writeHead(204).end()
       }
-      return res.end(JSON.stringify({state: state.vm}))
+      return res.end(JSON.stringify({state: state.vm, sandboxID: cubeId, templateID: 'immutable-template-id'}))
     }
     if (req.headers['e2b-sandbox-id'] !== cubeId || req.headers['e2b-traffic-access-token'] !== traffic) {
       return res.writeHead(401).end('{}')
@@ -405,4 +405,16 @@ it('refuses cross-account and mismatched-revision handoff before making a connec
   await db.rows("UPDATE ac_paused_sandboxes SET account='other' WHERE account=?",user)
   await assert.rejects(store.load('other',{...manifest,user:'other'}))
   assert.equal(state.connects+state.creates,0)
+})
+
+it('pins the resolved template when a workspace was created from an alias', async t => {
+  const { cfg, user, keys, store } = await fixture(t, false)
+  const runtime = new CubeSandboxRuntime(cfg, 360000, path.resolve('guest'), undefined, keys, store)
+  const handle = await runtime.create(user, { ttlMs: 300000 })
+  try {
+    assert.equal(handle.meta?.cubeTemplate, 'immutable-template-id')
+    assert.equal(handle.ttlMs, 300000)
+  } finally {
+    await runtime.destroy(handle)
+  }
 })

@@ -11,6 +11,7 @@ const ACTIVITY_INJECT_TAG = '<script type="module" src="/_ac/activity.mjs"></scr
 export interface ReverseProxyCallbacks {
   onActivity?: (user: string) => void
   onWsCountChange?: (user: string, delta: number) => void
+  onDshFrame?: (chunk: Buffer) => void
   onUnauthorized?: () => void
 }
 
@@ -188,12 +189,16 @@ export function proxyWsToSandbox(
   }
   const target = new URL(handle.serviceUrl.replace(/\/+$/, '') + reqUrl)
   const transport = target.protocol === 'https:' ? https : http
+  const headers = buildUpstreamHeaders(req, handle, dshCookie, true)
+  const observe = target.pathname === '/api/remote.mux' ? callbacks.onDshFrame : undefined
+  if (observe) delete headers['sec-websocket-extensions']
   const upstream = transport.request(target, {
     method: 'GET',
-    headers: buildUpstreamHeaders(req, handle, dshCookie, true),
+    headers,
   })
 
   upstream.on('upgrade', (upRes, remote, rest) => {
+    if (socket.destroyed || socket.writableEnded) return remote.destroy()
     const lines = ['HTTP/1.1 101 Switching Protocols']
     for (let i = 0; i < upRes.rawHeaders.length; i += 2) {
       if (/^(e2b-traffic-access-token|x-access-token|set-cookie)$/i.test(upRes.rawHeaders[i]!)) continue
@@ -204,6 +209,10 @@ export function proxyWsToSandbox(
     if (head.length > 0) remote.write(head)
 
     callbacks.onWsCountChange?.(handle.user, 1)
+    if (observe && !upRes.headers['sec-websocket-extensions']) {
+      if (rest.length) observe(rest)
+      remote.on('data', observe)
+    }
     let closed = false
     const cleanup = () => {
       if (closed) return

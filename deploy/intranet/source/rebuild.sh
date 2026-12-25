@@ -16,17 +16,21 @@ tar -xzf assets/npm-linux-x64.tgz -C "$work/cache"
 export PATH="$work/node/bin:$PATH"
 export HOME="$work/home" npm_config_userconfig=/dev/null npm_config_cache="$work/cache" npm_config_offline=true
 export npm_config_registry=https://registry.npmjs.org npm_config_audit=false npm_config_fund=false
-unset NODE_ENV ARES_DATABASE_URL ARES_ACCOUNTS ARES_ACCOUNTS_FILE ARES_STATE_KEY ARES_MODE
+unset NODE_ENV ARES_DATABASE_URL ARES_ACCOUNTS ARES_ACCOUNTS_FILE ARES_STATE_KEY ARES_MODE ARES_TEST_PG
 cp "$src"/{package.json,package-lock.json,tsconfig.json} "$work/build/"
 cp "$src"/template/{package.json,package-lock.json} "$work/build/template/"
-cp -R "$src"/{src,guest,public,scripts,test} "$work/build/"
+cp -R "$src"/{src,guest,public,scripts,test,sdk} "$work/build/"
+mkdir -p "$work/build/deploy/intranet/sql"
+cp -R "$src"/deploy/intranet/acceptance "$work/build/deploy/intranet/"
+cp -R "$src"/deploy/intranet/sql/migrations "$work/build/deploy/intranet/sql/"
 cd "$work/build"
 node -v
 npm -v
 if [[ "$target" != template ]]; then
   npm ci --offline --include=dev
-  npm run typecheck
+  npm run typecheck -- --noUnusedLocals --noUnusedParameters
   npm run build
+  test -s dist/backup-proxy/index.js
   npm test
   mkdir -p "$work/prod"
   cp package.json package-lock.json "$work/prod/"

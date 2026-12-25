@@ -14,7 +14,12 @@ export interface UserManifest {
   revision: number
   updatedAt: number
   workspaceBlob: BlobRef
+  /** Full restic ID from the guest backup daemon. No gateway workspace archive is stored. */
+  guestSnapshot?: string
+  /** Profile only when sessionBlobs is present, otherwise a legacy combined DSH_HOME archive. */
   dshStateBlob: BlobRef
+  sessionBlobs?: BlobRef[]
+  sessionPersist?: boolean
   indexBlob: BlobRef
   nextWakeAt?: number | null
   sandboxId?: string

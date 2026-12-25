@@ -1,0 +1,52 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ac-restic-gc
+spec:
+  schedule: "0 3 * * *"
+  timeZone: Asia/Shanghai
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          terminationGracePeriodSeconds: 120
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: gc
+              image: registry.invalid/aresclaw/aresclaw-restic-gc:local
+              args: []  # Preview only. Set ["--apply"] after checking the plan and repository.
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: ["ALL"]}
+              env:
+                - name: GC_DATABASE_URL
+                  valueFrom: {secretKeyRef: {name: ac-restic-gc, key: database-url}}
+                - name: GC_S3_ACCESS_KEY
+                  valueFrom: {secretKeyRef: {name: ac-restic-gc, key: access-key}}
+                - name: GC_S3_SECRET_KEY
+                  valueFrom: {secretKeyRef: {name: ac-restic-gc, key: secret-key}}
+                - name: RESTIC_PASSWORD
+                  valueFrom: {secretKeyRef: {name: ac-restic-repository, key: password}}
+                - {name: S3_ENDPOINT, value: "https://s3.example.invalid"}
+                - {name: S3_REGION, value: us-east-1}
+                - {name: S3_BUCKET, value: aresclaw-restic}
+                - {name: S3_PREFIX, value: "restic/v1/"}
+                - {name: S3_FORCE_PATH_STYLE, value: "true"}
+              volumeMounts:
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: tmp
+              emptyDir: {}

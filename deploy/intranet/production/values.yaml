@@ -1,0 +1,48 @@
+# CubeSandbox 0.9.1-rc1。计算节点在集群外。连接参数由 deploy.py 从站点配置和 Secret 组装。
+placement:
+  controlPlane:
+    nodeSelector:
+      cube.tencent.com/cube-control: "true"
+      kubernetes.io/arch: amd64
+cubeNode: {enabled: false}
+cubeCubestor: {enabled: false}
+cubeJuiceFS: {enabled: false}
+volumeJuicefs: {enabled: false}
+rbac: {create: false}
+helmTest: {enabled: false}
+diagnostics: {enabled: false}
+database: {driver: postgres}
+postgres: {database: aresclaw_cube, user: cube}
+mysql: {enabled: false}
+redis: {enabled: false, host: "", db: 0}
+minio: {enabled: false}
+webui: {enabled: true, replicas: 2, service: {type: ClusterIP}}
+controlPlane:
+  namespaceScoped: true
+  artifactStore: {s3Backed: true, s3AddressingStyle: path}
+  master:
+    replicas: 2
+    persistence: {enabled: false}
+    service: {type: LoadBalancer, port: 8089}
+  templateCenter:
+    replicas: 2
+    colocateWithMaster: false
+  api:
+    replicas: 2
+    service: {type: ClusterIP, port: 3000}
+    env:
+      - name: CUBE_API_KEY
+        valueFrom:
+          secretKeyRef: {name: cube-api-key, key: key}
+cubeOps:
+  enabled: true
+  replicas: 2
+  defaultPausedReleaseRatio: "1"
+  service: {type: LoadBalancer, port: 3010}
+  s3: {pathStyle: true, createBucket: false}
+cubeProxy:
+  enabled: true
+  replicas: 2
+  service: {type: ClusterIP}
+  ingress: {enabled: false}
+  configureClusterDNS: false

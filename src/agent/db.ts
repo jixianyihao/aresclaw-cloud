@@ -1,16 +1,44 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { Pool } from 'pg'
+import { Pool, type PoolClient } from 'pg'
 import type { SecretBox } from '../auth/seal.js'
 
 type Param = string | number | null
 type Row = Record<string, unknown>
 
-/** Each operation uses a single conditional statement, never a transaction around a sandbox call. */
+/** Only group short SQL operations in a write. Never hold a transaction across a sandbox call. */
 export interface Database {
+  dialect: 'pg' | 'sqlite'
   rows<T extends Row>(sql: string, ...args: Param[]): Promise<T[]>
+  write<T>(key: string, fn: (rows: Database['rows']) => Promise<T>): Promise<T>
   close(): Promise<void>
+}
+
+export function postgresRows(client: Pool | PoolClient): Database['rows'] {
+  return async <T extends Row>(sql: string, ...args: Param[]) => {
+    let index = 0
+    const q = sql
+      .replaceAll('?', () => '$' + ++index)
+      .replaceAll('db_now_ms()', '(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint')
+    return (await client.query<T>(q, args)).rows
+  }
+}
+
+// DatabaseSync must not wait for another connection whose COMMIT is queued on this event loop.
+const sqliteWriters = new Map<string, Promise<void>>()
+async function serialized<T>(path: string, operation: () => Promise<T>): Promise<T> {
+  const previous = sqliteWriters.get(path)
+  let release!: () => void
+  const next = new Promise<void>((resolve) => { release = resolve })
+  sqliteWriters.set(path, next)
+  try {
+    await previous
+    return await operation()
+  } finally {
+    release()
+    if (sqliteWriters.get(path) === next) sqliteWriters.delete(path)
+  }
 }
 
 const schema = [
@@ -49,32 +77,62 @@ export async function openDatabase(dir: string, url?: string): Promise<Database>
     })
     pg.on('error', () => console.error('AGENT_DB_CONNECTION_LOST'))
     db = {
-      async rows<T extends Row>(sql: string, ...args: Param[]) {
-        let index = 0
-        const q = sql
-          .replaceAll('?', () => '$' + ++index)
-          .replaceAll('db_now_ms()', '(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint')
-        return (await pg.query<T>(q, args)).rows
+      dialect: 'pg',
+      rows: postgresRows(pg),
+      async write(key, fn) {
+        const client = await pg.connect()
+        try {
+          // The statements after a contended advisory lock must see the previous holder's commit.
+          await client.query('BEGIN ISOLATION LEVEL READ COMMITTED')
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key])
+          const result = await fn(postgresRows(client))
+          await client.query('COMMIT')
+          return result
+        } catch (error) {
+          await client.query('ROLLBACK')
+          throw error
+        } finally {
+          client.release()
+        }
       },
       close: () => pg.end(),
     }
   } else {
     const { DatabaseSync } = await import('node:sqlite')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const sqlite = new DatabaseSync(join(dir, 'agent.db'))
+    const path = join(realpathSync.native(dir), 'agent.db')
+    const sqlite = new DatabaseSync(path)
     sqlite.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
+    const rows = async <T extends Row>(sql: string, ...args: Param[]) => {
+      const q = sql.replaceAll('db_now_ms()', "CAST(unixepoch('subsec')*1000 AS INTEGER)")
+      return sqlite.prepare(q).all(...args) as T[]
+    }
     db = {
-      async rows<T extends Row>(sql: string, ...args: Param[]) {
-        const q = sql.replaceAll('db_now_ms()', "CAST(unixepoch('subsec')*1000 AS INTEGER)")
-        return sqlite.prepare(q).all(...args) as T[]
+      dialect: 'sqlite',
+      rows: <T extends Row>(sql: string, ...args: Param[]) => serialized(path, () => rows<T>(sql, ...args)),
+      write(_key, fn) {
+        return serialized(path, async () => {
+          sqlite.exec('BEGIN IMMEDIATE')
+          try {
+            const result = await fn(rows)
+            sqlite.exec('COMMIT')
+            return result
+          } catch (error) {
+            sqlite.exec('ROLLBACK')
+            throw error
+          }
+        })
       },
       async close() {
-        sqlite.close()
+        await serialized(path, async () => sqlite.close())
       },
     }
   }
   try {
-    for (const statement of schema) await db.rows(statement)
+    // CREATE TABLE IF NOT EXISTS alone can race on a fresh PostgreSQL database.
+    await db.write('aresclaw.schema', async rows => {
+      for (const statement of schema) await rows(statement)
+    })
     return db
   } catch (error) {
     await db.close()
@@ -89,6 +147,7 @@ export class OwnerBusy extends Error {
 }
 
 export interface Ownership {
+  readonly holder: string
   check(ttlMs?: number): Promise<void>
   reserveAlarm(nextMs: number): Promise<void>
   checkpoint(nextMs: number | null, revision: number): Promise<void>
@@ -98,7 +157,7 @@ export interface Ownership {
 /** A random generation is never reused, including when one gateway reopens the same account. */
 export class Environments {
   constructor(
-    readonly db: Database,
+    readonly db: Pick<Database, 'rows'>,
     readonly ttlMs: number,
   ) {}
 
@@ -115,6 +174,7 @@ export class Environments {
     )
     if (!acquired.length) throw new OwnerBusy()
     return {
+      holder,
       check: async (ttlMs = this.ttlMs) => {
         const ok = await this.db.rows(
           `UPDATE ac_environments SET expires_ms=${clock} + ? WHERE account=? AND holder=?

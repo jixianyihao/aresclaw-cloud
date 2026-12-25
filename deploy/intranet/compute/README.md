@@ -2,6 +2,8 @@
 
 在独立的 x86_64 Linux 主机上运行 Cubelet、CubeShim、CubeEgress 和 ops-agent。控制面由 K8s 承载。这里使用已随包提供的官方 v0.9.1-rc1 计算节点安装器，新环境无需 WSL。
 
+单节点开发按第 1 至 3 节执行。生产双池从第 4 节开始，改用每节点独立的 `prod.env`。
+
 ## 1. 核对环境
 
 在包根目录的 `site.env` 中填写下表六项，每行一个 `KEY=value`。每台计算节点的 `COMPUTE_IP` 分别填写，控制面三项端口与 K8s 实际分配值对齐。
@@ -60,3 +62,45 @@ curl --noproxy '*' -fsS http://127.0.0.1:9091/admin/v1/health
 ```
 
 在 CubeSandbox 运维界面的节点管理中核对 `COMPUTE_IP` 和在线状态。节点在线但创建超时，先查 Master 到 9999 的路由。创建成功但访问出现 502 或 504，先查 Proxy 到动态端口段的连通性。当前未开启跨机共享快照，首次验收请在同一节点验证暂停和唤醒。
+
+## 4. 生产双池
+
+复制 [prod.env.example](prod.env.example) 到部署目录根部 `prod.env`。每台计算节点分别填 `COMPUTE_IP`。对齐 K8s 配置中的 Pod、计算机、Service 网段和 S3 地址。Master 与 Ops 分别用各自的内网 LB 地址。使用受信任的证书链，提前在计算节点安装内网 CA。按第 1 节准备主机，数据盘建议 1 至 2 TB，所有节点与控制面同步到同一时间源。
+
+```bash
+cp compute/prod.env.example prod.env
+# 填好 prod.env 后执行。SDK 节点改为 pool=sdk-batch。
+pool=interactive
+sudo python3 compute/node.py preflight --site prod.env --pool "$pool" --host-only
+python3 compute/node.py firewall --site prod.env > compute-inbound.nft
+sudo nft -c -f compute-inbound.nft
+```
+
+`firewall` 只生成规则草案。`nft -c` 只校验。请由网络管理员结合现有规则审阅。各 `*_SOURCES` 按目标节点实际看到的源 IP 填写，多个 IPv4 或 CIDR 用逗号分隔。仅 Master 可访问 TCP 9999，仅 Ops 可访问 TCP 8890，仅 Proxy 可访问映射端口 20000–29999。规则在目标地址转换前限制本机入口，放行的来源仍须满足原有防火墙策略。若集群启用 SNAT 或不同角色共用出口，须先通过独立源网段或网关侧策略区分它们。Pod 地址变化后同步更新。上线前在各组件和一个非授权来源分别验证允许与拒绝，核对防火墙计数器，尤其检查是否存在绕开主机过滤的数据路径。
+
+生产预检通过 [chronyc waitsync](https://chrony-project.org/doc/4.6/chronyc.html) 只读检查一次，要求已同步且偏差小于 15 秒。XFS 使用率须低于 80%。完整预检还会验证 S3 的 TLS 连接，匿名访问返回 403 只能说明入口可达，读写权限由控制面另验。按第 2 节导入 CubeEgress 镜像并解压官方安装包后执行以下两条命令，然后按第 3 节安装。
+
+```bash
+sudo python3 compute/node.py preflight --site prod.env --pool "$pool"
+sudo python3 compute/node.py configure "$work/$release" --site prod.env --pool "$pool"
+```
+
+## 5. 上线前核对配额与池归属
+
+在 CubeOps 节点管理里按实际硬件和负载校准。下表为 Final v1.2 容量假设下的检查基线。v0.9.1-rc1 接受二进制内存后缀，需按 [CubeOps 配额手册](https://github.com/TencentCloud/CubeSandbox/blob/v0.9.1-rc1/CubeOps/quota-config-manual.md) 用 `Gi`。磁盘阈值在 CubeMaster 全局 `scheduler.disk_usage_max_percent` 核对为 80。
+
+| 池 | mcpu_limit | mem_limit | mvm_limit | creation_concurrent_num | paused_resource_release_ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| interactive | 192000 | 500Gi | 400，纯销毁时 200 | 15 | 1.0 |
+| sdk-batch | 240000 | 520Gi | 250 | 20 | 不暂停 |
+
+在管理机用本地端口转发读取实际心跳数据。第一个终端运行 `kubectl --context "$CONTEXT" -n "$NS" port-forward --address 127.0.0.1 svc/ac-cube-ops 13010:3010`，另一个终端执行以下命令。完成后关闭端口转发。脚本校验节点 ID、漂移状态和实际配额，不修改 CubeOps。
+
+```bash
+node_id=replace-with-cubeops-node-id
+curl --noproxy '*' -fsS "http://127.0.0.1:13010/internal/v1/nodes/$node_id/config/quota" > quota.json
+python3 compute/node.py quota quota.json --node "$node_id" --pool interactive
+# 纯销毁的交互节点追加 --kill-only。SDK 节点改用 --pool sdk-batch。
+```
+
+池归属由[模板注册时指定的节点](../template/README.md)决定。安装器的 `--pool` 选择生产检查，不给宿主机打调度标签。节点上线后要执行对应池模板的 `--redo`，并检查模板副本。

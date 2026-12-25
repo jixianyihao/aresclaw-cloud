@@ -30,6 +30,7 @@ export interface E2BConfig {
 }
 
 export interface CubeConfig {
+  domain?: string
   apiUrl: string
   apiKey: string
   proxyUrl: string
@@ -158,8 +159,10 @@ export function loadConfig(): AppConfig {
       }
       return url.origin
     }
+    const domain = process.env.CUBE_SANDBOX_DOMAIN || 'sandbox.ares.test'
+    if (!/^[a-z0-9.-]+$/i.test(domain)) throw Error('Invalid CubeSandbox domain')
     cube = {
-      apiKey,
+      apiKey, domain,
       apiUrl: origin(process.env.CUBE_API_URL || 'http://ac-cube-api:3000'),
       proxyUrl: origin(process.env.CUBE_PROXY_URL || 'http://ac-cube-proxy'),
       template: process.env.CUBE_TEMPLATE || 'ac-dsh-web',

@@ -2,6 +2,7 @@
 // Sends throttled user-activity heartbeats and renders a minimal floating workspace capsule.
 const MIN_INTERVAL_MS = 15_000
 let lastSent = 0
+let sleeping = false
 
 function reportActivity() {
   const now = Date.now()
@@ -85,12 +86,14 @@ function mountCapsule() {
   sleepBtn = makeBtn('休眠', async () => {
     if (actionBusy) return
     setBusy(true)
+    sleeping = true
     status.textContent = '休眠中...'
     try {
       const res = await fetch('/_ac/api/sleep', { method: 'POST', credentials: 'same-origin' })
       if (!res.ok) throw new Error(String(res.status))
       window.location.replace('/_ac/')
     } catch {
+      sleeping = false
       status.textContent = '休眠失败'
       setBusy(false)
     }
@@ -109,20 +112,41 @@ function mountCapsule() {
 if (document.body) mountCapsule()
 else window.addEventListener('DOMContentLoaded', mountCapsule, { once: true })
 
-// Show a gentle banner if the sandbox sleeps while this tab stays open.
-setInterval(async () => {
+// During a rollout, only rebind an existing, running sandbox. The gateway
+// rechecks ownership on POST. User prompts and tool actions are never retried.
+let interval = 20_000
+let attempts = 0
+async function checkConnection() {
   try {
-    const res = await fetch('/_ac/api/state', { credentials: 'same-origin' })
+    if (sleeping) return
+    const res = await fetch('/_ac/api/state?connection=1', { credentials: 'same-origin', signal: AbortSignal.timeout(10_000) })
     if (res.status === 401) {
       location.href = '/_ac/login'
       return
     }
+    if (res.status === 503) interval = 2_000
     if (!res.ok) return
     const data = await res.json()
+    if (sleeping) return
+    interval = data.fleet ? 5_000 : 20_000
+    if (data.reconnect) {
+      if (++attempts > 3) {
+        location.href = '/_ac/'
+        return
+      }
+      const restored = await fetch('/_ac/api/reconnect', { method: 'POST', credentials: 'same-origin' })
+      if (restored.ok && !sleeping) location.reload()
+      if (restored.status === 409) location.href = '/_ac/'
+      return
+    }
+    attempts = 0
     if (['sleeping', 'paused'].includes(data?.sandbox?.state)) {
       location.href = '/_ac/'
     }
   } catch {
     // Ignore transient network blips.
+  } finally {
+    setTimeout(checkConnection, interval)
   }
-}, 20_000)
+}
+setTimeout(checkConnection, 5_000)

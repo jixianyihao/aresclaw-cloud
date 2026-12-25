@@ -1,8 +1,10 @@
-import type { UserManifest } from '../storage/types.js'
+import type { SavedUserState } from '../storage/user-state.js'
+import type { StorageBackend, UserManifest } from '../storage/types.js'
 
 export type SandboxProvider = 'local' | 'aliyun-e2b' | 'cubesandbox'
 
 export interface SandboxCreateOptions {
+  ttlMs?: number
   /** Stable per-user working directory path so restored DSH workspace metadata matches. */
   workDir?: string
   /** Stable per-user DSH_HOME path. */
@@ -29,6 +31,7 @@ export interface SandboxHandle {
   dshHome: string
   createdAt: number
   renewedAt: number
+  ttlMs?: number
   startupMs?: Record<string, number>
   meta?: Record<string, unknown>
 }
@@ -41,9 +44,12 @@ export interface ArchiveFingerprint {
   dshEntries: number
   workspaceFingerprint?: string
   dshFingerprint?: string
+  oversizedFiles?: { path: string; size: number }[]
 }
 
 export interface GuestControl {
+  uploadUserState?(handle: SandboxHandle, storage: StorageBackend, version: string, sessionPersist: boolean,
+    previous?: UserManifest | null): Promise<SavedUserState | undefined>
   startDshAndWait(handle: SandboxHandle, timeoutMs?: number): Promise<{dshPid: number | null; launchPath: string | null}>
   stopDsh(handle: SandboxHandle): Promise<void>
   fingerprint(handle: SandboxHandle): Promise<ArchiveFingerprint>
@@ -52,6 +58,7 @@ export interface GuestControl {
 }
 
 export interface SandboxRuntime {
+  userSandbox?(handle: SandboxHandle): import('e2b').Sandbox
   readonly control: GuestControl
   readonly provider: SandboxProvider
   create(user: string, options: SandboxCreateOptions): Promise<SandboxHandle>
@@ -65,7 +72,7 @@ export interface SandboxRuntime {
   /** Use only after a confirmed pause and a successful archive checkpoint under the account lease. */
   savePaused?(handle: SandboxHandle, revision: number): Promise<boolean>
   recoverPaused?(user: string, manifest: UserManifest | null): Promise<SandboxHandle | null>
-  discardPaused?(user: string, manifest: UserManifest): Promise<void>
+  discardPaused?(user: string, manifest: UserManifest, requireRecord?: boolean): Promise<void>
   /** Provider-confirmed losses and running account bindings, using local handle IDs. */
   reconcile?(): Promise<{ lost: Set<string>; running: Map<string, string> }>
   /** Drop only this process's references. Preserve the VM and its durable credentials. */

@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { sendJson } from '../server/portal-api.js'
 import type { Clients } from './auth.js'
+import { SandboxActions, sandboxRoute, type SandboxAccess } from './actions.js'
+import { MAX_WORKSPACE_FILE } from '../runtime/user-actions.js'
 import {
   ApiError,
   parseInput,
@@ -39,21 +41,40 @@ async function json(req: IncomingMessage) {
 }
 
 export class AgentApi {
+  private readonly actions?: SandboxActions
+
   constructor(
     readonly clients: Clients,
     readonly tasks: Tasks,
     readonly files: Files,
-  ) {}
+    access?: SandboxAccess,
+  ) {
+    if (access) this.actions = new SandboxActions(access)
+  }
 
-  async serve(req: IncomingMessage, res: ServerResponse, url: URL) {
+  async serve(
+    req: IncomingMessage, res: ServerResponse, url: URL, routeOwner?: (account: string) => Promise<boolean>,
+  ) {
     try {
-      const owner = await this.clients.authenticate(req.headers.authorization)
       const { pathname } = url
+      const route = sandboxRoute(pathname)
+      const owner = await this.clients.authenticate(req.headers.authorization, route?.scope)
       const verb = req.method
+      if (route) {
+        const account = this.clients.account(owner)
+        if (!account) throw new ApiError(403, 'account-required')
+        if (!this.actions) throw new ApiError(404, 'sandbox-api-disabled')
+        // Both replicas authorize before reading the body or touching an account's sandbox.
+        if (await routeOwner?.(account)) return
+        return await this.actions.serve(route, owner, account, verb ?? '', url.searchParams, res,
+          () => json(req), () => body(req, MAX_WORKSPACE_FILE))
+      }
       const token = req.headers['idempotency-key'] ?? randomUUID()
       requireField(typeof token === 'string' && /^[\w.:-]{1,128}$/.test(token), 'invalid-idempotency-key')
       const ticket = 'request:' + token
       const { db } = this.tasks
+      if (pathname === '/v1/artifacts/presign' && verb === 'POST')
+        return sendJson(res, 200, await this.files.presign(owner, await json(req)))
       if (pathname === '/v1/artifacts' && verb === 'POST') {
         const name = url.searchParams.get('name')
         requireField(name)

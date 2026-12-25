@@ -1,0 +1,312 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, request, type RequestListener } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { PassThrough } from 'node:stream'
+import { test, type TestContext } from 'node:test'
+import { promisify } from 'node:util'
+import { S3Client } from '@aws-sdk/client-s3'
+import type { Database } from '../src/agent/db.js'
+import { nativeRepository } from '../src/backup-proxy/config.js'
+import { dumpWorkspaceFile, snapshotPath as filePath } from '../src/backup-proxy/dump.js'
+import { createResticProxy } from '../src/backup-proxy/proxy.js'
+import { issueResticRepository, resticSigningKey, type ResticScope } from '../src/backup-proxy/ticket.js'
+
+const env = { ARES_RESTIC_PROXY_URL: 'https://proxy.test:8443', ARES_RESTIC_SIGNING_KEY: '12'.repeat(32) }
+const root = 'restic/v1/users/alice/workspaces/alice/'
+const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+const config = 'encrypted configuration'
+const key = 'encrypted secret'
+const snapshot = 'encrypted snapshot'
+const keyPath = 'keys/' + hash(key)
+const snapshotPath = 'snapshots/' + hash(snapshot)
+const lockPath = 'locks/' + hash('lock')
+
+async function listen(t: TestContext, handler: RequestListener): Promise<string> {
+  const server = createServer(handler)
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  return 'http://127.0.0.1:' + address.port
+}
+
+// Real AWS SDK and streams against loopback S3. One key per page to exercise pagination.
+async function fixture(t: TestContext) {
+  const db = new DatabaseSync(':memory:')
+  db.exec(`CREATE TABLE workspaces(workspace_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
+            repo_initialized BOOLEAN, last_snapshot_id TEXT, updated_at TEXT);
+           INSERT INTO workspaces VALUES ('alice','alice','7',TRUE,FALSE,NULL,NULL)`)
+  t.after(() => db.close())
+  const database = {
+    async query(sql: string, values: string[]) {
+      const statement = db.prepare(sql.replace('lease_epoch::text', 'CAST(lease_epoch AS TEXT)'))
+      return { rows: statement.all(Object.fromEntries(values.map((v, i) => ['$' + (i + 1), v]))) }
+    },
+  }
+  const row = () => db.prepare('SELECT * FROM workspaces').get()!
+  const objects = new Map<string, Buffer>()
+  const faults = { afterPut: () => {}, head: 0, put: 0 }
+  const endpoint = await listen(t, async (req, res) => {
+    const url = new URL(req.url!, 'http://store')
+    const name = url.pathname.slice('/bucket/'.length)
+    if (url.searchParams.get('list-type') === '2') {
+      const keys = [...objects.keys()].filter(k => k.startsWith(url.searchParams.get('prefix')!))
+      const start = Number(url.searchParams.get('continuation-token'))
+      const item = keys[start]
+      const more = keys.length > start + 1
+      const xml = item ? `<Contents><Key>${item}</Key><Size>${objects.get(item)!.length}</Size>
+        <LastModified>2025-01-01T00:00:00.000Z</LastModified></Contents>` : ''
+      const next = more ? `<NextContinuationToken>${start + 1}</NextContinuationToken>` : ''
+      res.end(`<ListBucketResult><IsTruncated>${more}</IsTruncated>${xml}${next}</ListBucketResult>`)
+      return
+    }
+    if (req.method === 'PUT') {
+      const chunks: Buffer[] = []
+      try {
+        for await (const chunk of req) chunks.push(chunk)
+      } catch { return }
+      if (req.headers['if-none-match'] !== '*') return res.writeHead(403).end()
+      if (objects.has(name)) return res.writeHead(412).end()
+      if (faults.put) return res.writeHead(faults.put).end()
+      objects.set(name, Buffer.concat(chunks))
+      faults.afterPut()
+      return res.end()
+    }
+    if (req.method === 'DELETE') {
+      objects.delete(name)
+      return res.writeHead(204).end()
+    }
+    if (req.method === 'HEAD' && faults.head) return res.writeHead(faults.head).end()
+    const value = objects.get(name)
+    if (!value) return res.writeHead(404).end()
+    res.setHeader('Last-Modified', 'Wed, 01 Jan 2025 00:00:00 GMT')
+    if (req.headers.range) {
+      const [from, to] = req.headers.range.slice(6).split('-')
+      const end = to ? Number(to) : value.length - 1
+      res.setHeader('Content-Range', `bytes ${from}-${end}/${value.length}`)
+      res.statusCode = 206
+      return res.end(value.subarray(Number(from), end + 1))
+    }
+    res.setHeader('Content-Length', value.length)
+    res.end(value)
+  })
+  const s3 = new S3Client({
+    endpoint, region: 'us-east-1', forcePathStyle: true, maxAttempts: 1,
+    requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED',
+    credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+  })
+  t.after(() => s3.destroy())
+  const origin = await listen(t, createResticProxy({
+    database, s3, prefix: 'restic/v1/', bucket: 'bucket', signingKey: resticSigningKey(env),
+  }))
+  async function authorization(scope: ResticScope, epoch = '7') {
+    const url = new URL((await issueResticRepository('alice', epoch, scope, env)).slice(5))
+    return 'Basic ' + Buffer.from(url.username + ':' + url.password).toString('base64')
+  }
+  async function call(
+    scope: ResticScope, method: string, path: string, data = '', headers: Record<string, string> = {},
+  ) {
+    const authorizationHeader = await authorization(scope)
+    return new Promise<{ status: number; content: string; headers: Record<string, unknown> }>((resolve, reject) => {
+      const req = request(origin, {
+        // Send the target verbatim so traversal cases aren't normalized by fetch.
+        path: path.startsWith('/') ? path : '/alice/' + path, method,
+        headers: { authorization: authorizationHeader, 'content-length': Buffer.byteLength(data), ...headers },
+      }, res => {
+        const chunks: Buffer[] = []
+        res.on('data', chunk => chunks.push(chunk))
+        res.on('error', reject)
+        res.on('end', () => resolve({
+          status: res.statusCode!, content: Buffer.concat(chunks).toString(), headers: res.headers,
+        }))
+      })
+      req.on('error', reject)
+      req.end(data)
+    })
+  }
+  function initialized() {
+    db.exec('UPDATE workspaces SET repo_initialized = TRUE')
+    objects.set(root + 'config', Buffer.from(config))
+    objects.set(root + keyPath, Buffer.from(key))
+  }
+  return { call, db, objects, faults, row, initialized, authorization, origin, endpoint }
+}
+
+test('short-lived HTTPS repository tickets reject invalid account, epoch, key, URL and TTL', async () => {
+  const url = await issueResticRepository('alice', 9223372036854775807n, 'backup', env)
+  assert.match(url, /^rest:https:\/\/epoch-9223372036854775807:[\w.-]+@proxy\.test:8443\/alice\/$/)
+  await assert.rejects(issueResticRepository('../alice', 1, 'backup', env))
+  for (const epoch of ['9223372036854775808', -1, '007', 9007199254740992]) {
+    await assert.rejects(issueResticRepository('alice', epoch, 'backup', env))
+  }
+  for (const bad of [
+    { ARES_RESTIC_SIGNING_KEY: 'short' }, { ARES_RESTIC_TOKEN_TTL_SECONDS: '86400' },
+    { ARES_RESTIC_PROXY_URL: 'http://insecure' }, { ARES_RESTIC_PROXY_URL: 'https://proxy/../' },
+  ]) await assert.rejects(issueResticRepository('alice', 1, 'backup', { ...env, ...bad }))
+})
+
+test('every request binds epoch, owner, workspace, scope and enabled flag', async t => {
+  const { call, authorization, db, initialized, origin } = await fixture(t)
+  assert.equal((await fetch(origin + '/healthz')).status, 200)
+  assert.equal((await call('backup', 'GET', 'config')).status, 409)
+  initialized()
+  for (const path of ['/mallory/config', '../alice/config', 'data/%2e%2e/config', 'index//', 'config?create=true',
+    'locks/../../alice/config', 'locks/%2Fconfig', 'data/' + 'a'.repeat(63)]) {
+    assert.equal((await call('restore', 'GET', path)).status, 403, path)
+  }
+  for (const auth of ['', 'Basic ZGF0YQ==', (await authorization('backup')).slice(0, -5) + 'XXXXX']) {
+    assert.equal((await call('backup', 'GET', 'config', '', { authorization: auth })).status, 401)
+  }
+  const stale = { authorization: await authorization('restore', '6') }
+  assert.equal((await call('restore', 'HEAD', 'config', '', stale)).status, 409)
+  assert.equal((await call('restore', 'DELETE', lockPath, '', stale)).status, 409)
+  db.exec("UPDATE workspaces SET owner_sub = 'mallory'")
+  assert.equal((await call('backup', 'GET', 'config')).status, 403)
+  db.exec("UPDATE workspaces SET owner_sub = 'alice', backup_enabled = FALSE")
+  assert.equal((await call('backup', 'GET', 'config')).status, 403)
+})
+
+for (const first of ['keys', 'config']) {
+  test(`init with ${first} first publishes only a complete repository`, async t => {
+    const { call, row, faults } = await fixture(t)
+    assert.equal((await call('init', 'HEAD', 'config')).status, 404)
+    faults.head = 503
+    assert.equal((await call('init', 'POST', '?create=true')).status, 502)
+    faults.head = 0
+    assert.equal((await call('init', 'POST', '?create=true')).status, 200)
+    const items: [string, string][] = [[keyPath, key], ['config', config]]
+    if (first === 'config') items.reverse()
+    for (const [path, value] of items) {
+      assert.equal(row().repo_initialized, 0)
+      assert.equal((await call('init', 'POST', path, value)).status, 200)
+    }
+    assert.equal(row().repo_initialized, 1)
+    assert.equal((await call('init', 'POST', '?create=true')).status, 409)
+    assert.equal((await call('init', 'POST', 'config', config)).status, 409)
+    assert.equal((await call('restore', 'POST', '?create=true')).status, 403)
+  })
+}
+
+test('v1/v2 pagination, streaming, ranges, data sharding, conditional PUT and lock-only deletion', async t => {
+  const { call, objects, row, initialized } = await fixture(t)
+  initialized()
+  const data = '0123456789'.repeat(110_000)
+  const id = hash(data)
+  const path = 'data/' + id
+  assert.equal((await call('backup', 'POST', path, data)).status, 200)
+  assert.equal(objects.get(root + 'data/' + id.slice(0, 2) + '/' + id)?.length, data.length)
+  assert.equal((await call('backup', 'POST', path, data)).status, 409)
+  const head = await call('restore', 'HEAD', path)
+  assert.equal(head.headers['content-length'], String(data.length))
+  const partial = await call('restore', 'GET', path, '', { range: 'bytes=3-6' })
+  assert.equal(partial.status, 206)
+  assert.equal(partial.content, '3456')
+  assert.equal(partial.headers['content-range'], 'bytes 3-6/' + data.length)
+  assert.equal((await call('restore', 'GET', path, '', { range: 'bytes=1099995-' })).content, '56789')
+  assert.equal((await call('restore', 'GET', path, '', { range: 'bytes=1-3,7-12' })).status, 416)
+  objects.set(root + 'data/other/' + id, Buffer.from('invalid layout'))
+  const id2 = hash('extra')
+  assert.equal((await call('backup', 'POST', 'data/' + id2, 'extra')).status, 200)
+  assert.deepEqual(JSON.parse((await call('backup', 'GET', 'data/')).content), [id, id2])
+  const accept = 'application/vnd.x.restic.rest.v2'
+  const list = await call('restore', 'GET', 'data/', '', { accept })
+  assert.equal(list.headers['content-type'], accept)
+  assert.deepEqual(JSON.parse(list.content), [{ name: id, size: data.length }, { name: id2, size: 5 }])
+  assert.equal((await call('backup', 'POST', snapshotPath, snapshot)).status, 200)
+  assert.equal(row().last_snapshot_id, hash(snapshot))
+  for (const target of ['config', path, snapshotPath, keyPath, 'index/' + id, 'locks/']) {
+    assert.equal((await call('backup', 'DELETE', target)).status, 403)
+    assert.equal((await call('restore', 'POST', target, data.slice(0, 1))).status, 403)
+  }
+  assert.equal((await call('restore', 'POST', lockPath, 'lock')).status, 200)
+  assert.equal((await call('restore', 'DELETE', lockPath)).status, 200)
+  assert.equal(objects.has(root + lockPath), false)
+})
+
+test('digest mismatch, upload failure and epoch race cannot publish a snapshot', async t => {
+  const { call, db, initialized, faults, row, objects } = await fixture(t)
+  initialized()
+  assert.equal((await call('backup', 'POST', snapshotPath, 'wrong')).status, 400)
+  assert.equal(objects.has(root + snapshotPath), false)
+  faults.put = 500
+  assert.equal((await call('backup', 'POST', snapshotPath, snapshot)).status, 502)
+  assert.equal(row().last_snapshot_id, null)
+  faults.put = 0
+  faults.afterPut = () => db.exec("UPDATE workspaces SET lease_epoch = '8'")
+  assert.equal((await call('backup', 'POST', snapshotPath, snapshot)).status, 409)
+  assert.equal(row().last_snapshot_id, null)
+})
+
+test('single-file export binds workspace, owner, canonical home path and full snapshot ID', async t => {
+  const { db, initialized } = await fixture(t)
+  initialized()
+  const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
+    db.prepare(sql).all(...args) as T[]
+  const dump = (account: string) =>
+    dumpWorkspaceFile(rows, account, '/home/user/workspace/report.md', new PassThrough(), { DUMP_WORKSPACE: 'alice' })
+  assert.equal(filePath('/home/user/.dsh/profiles/p.txt'), '/home/user/.dsh-cloud/profiles/p.txt')
+  assert.equal(filePath('/home/user/workspace/文件.txt'), '/workspace/project/文件.txt')
+  for (const invalid of ['/home/user/', '/home/user/.ssh/id', '/home/user/.dsh/../file',
+    '/home/user/workspace//path', '/home/user/workspace/a/', '/workspace/project/a', '/home/user/workspace/./a']) {
+    assert.throws(() => filePath(invalid))
+  }
+  await assert.rejects(dump('bob'), /Unauthorized workspace/)
+  db.exec("UPDATE workspaces SET last_snapshot_id = 'latest'")
+  await assert.rejects(dump('alice'), /snapshot unavailable/)
+  db.prepare("UPDATE workspaces SET owner_sub = 'bob', last_snapshot_id = ?").run(hash(snapshot))
+  await assert.rejects(dump('alice'), /snapshot unavailable/)
+})
+
+// Run against an installed CLI offline with ARES_TEST_RESTIC_BIN=/path/to/restic.
+const binary = process.env.ARES_TEST_RESTIC_BIN
+if (binary) test('real restic client can initialize, back up, check and restore the recorded snapshot', async t => {
+  const { row, origin, objects, endpoint, db } = await fixture(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'ac-restic-client-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const run = async (scope: ResticScope, ...args: string[]) => {
+    const repo = await issueResticRepository('alice', 7, scope, env)
+    const target = new URL(repo.slice(5))
+    target.protocol = 'http:' // loopback fixture only
+    target.host = new URL(origin).host
+    await promisify(execFile)(binary, ['--no-cache', ...args], {
+      cwd, timeout: 20_000, windowsHide: true,
+      env: { RESTIC_REPOSITORY: 'rest:' + target.href, RESTIC_PASSWORD: 'isolated-test-only' },
+    })
+  }
+  await run('init', 'init')
+  assert.equal(row().repo_initialized, 1)
+  mkdirSync(join(cwd, 'workspace/project'), { recursive: true })
+  writeFileSync(join(cwd, 'workspace/project/source.txt'), 'persist me')
+  await run('backup', 'backup', '--host', 'alice', 'workspace')
+  const id = String(row().last_snapshot_id)
+  assert.match(id, /^[a-f0-9]{64}$/)
+  await run('restore', 'check', '--read-data')
+  await run('restore', 'restore', id, '--target', 'recovered')
+  assert.equal(readFileSync(join(cwd, 'recovered/workspace/project/source.txt'), 'utf8'), 'persist me')
+  assert.equal([...objects.keys()].some(path => path.includes('/locks/')), false)
+
+  // GC opens the same objects via the native S3 backend, without passing through the REST proxy.
+  const settings = {
+    GC_S3_ACCESS_KEY: 'test-access', GC_S3_SECRET_KEY: 'test-secret', S3_BUCKET: 'bucket',
+    S3_ENDPOINT: endpoint, RESTIC_PASSWORD: 'isolated-test-only',
+  }
+  const direct = nativeRepository('GC', 'alice', settings)
+  const result = await promisify(execFile)(binary, [
+    ...direct.args, '--no-lock',
+    'forget', '--keep-last', '20', '--keep-hourly', '24', '--keep-daily', '7', '--dry-run', '--json',
+  ], { cwd, timeout: 20_000, windowsHide: true, env: direct.env })
+  assert.equal(JSON.parse(result.stdout)[0].keep[0].id, id)
+  const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
+    db.prepare(sql).all(...args) as T[]
+  const out = new PassThrough()
+  await dumpWorkspaceFile(rows, 'alice', '/home/user/workspace/source.txt', out, {
+    ...settings, DUMP_WORKSPACE: 'alice', PATH: dirname(binary),
+    DUMP_S3_ACCESS_KEY: 'test-reader', DUMP_S3_SECRET_KEY: 'test-read-secret',
+  })
+  assert.equal(out.read().toString(), 'persist me')
+})

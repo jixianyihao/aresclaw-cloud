@@ -52,11 +52,14 @@
     </section>
 
     <div id="alertBar" class="alert hidden" role="status"></div>
+    <div id="policyWarning" class="alert hidden" role="status"></div>
+    <div id="largeFileWarning" class="alert error-bar hidden" role="status"></div>
 
     <nav class="tabs" role="tablist" aria-label="门户视图">
       <button type="button" class="tab active" role="tab" data-tab="sessions">历史会话（离线只读）</button>
       <button type="button" class="tab" role="tab" data-tab="files">云空间文件（下载）</button>
       <button type="button" class="tab" role="tab" data-tab="events">运行与存档记录</button>
+      <button type="button" class="tab hidden" role="tab" data-tab="policy" id="policyTab">工作区设置</button>
     </nav>
 
     <section class="panel" id="tab-sessions">
@@ -98,6 +101,22 @@
       <ul class="event-list" id="eventList">
         <li class="empty">暂无事件记录。</li>
       </ul>
+    </section>
+
+    <section class="panel hidden" id="tab-policy">
+      <form id="policyForm" class="policy-form">
+        <label for="policyMode">工作区模式</label>
+        <select id="policyMode">
+          <option value="ephemeral">临时使用 · 每轮结束后销毁</option>
+          <option value="standalone">常驻运行 · 空闲时保持运行</option>
+          <option value="pause">自动暂停 · 空闲 15 分钟后暂停</option>
+          <option value="kill">自动销毁 · 空闲 30 分钟后销毁</option>
+        </select>
+        <label class="toggle"><input type="checkbox" id="policyBackup">备份工作区文件</label>
+        <label class="toggle"><input type="checkbox" id="policySessions">单独保存会话原文</label>
+        <div id="policyHint" class="muted" role="status"></div>
+        <button type="submit" id="policySave" class="btn btn-primary">应用设置</button>
+      </form>
     </section>
   </main>
 

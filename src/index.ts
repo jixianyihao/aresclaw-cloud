@@ -1,4 +1,7 @@
 import { Restic } from './storage/restic.js'
+import { Workspaces } from './agent/workspaces.js'
+import { GatewayFleet } from './server/fleet.js'
+import { GuestBackup } from './runtime/guest-backup.js'
 import { AgentWorker } from './agent/worker.js'
 import { AgentApi } from './agent/http.js'
 import { Clients } from './agent/auth.js'
@@ -123,7 +126,7 @@ async function main(): Promise<void> {
     }
     runtime = config.cube
       ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys,
-          config.cube.pluginMode && box ? new ResumeStore(database, box) : undefined,
+          box ? new ResumeStore(database, box) : undefined,
           new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
             process.env.ARES_ACCOUNT_TEMPLATES), config.maxWorkspaceArchiveBytes)
       : new LocalRuntime({
@@ -143,11 +146,23 @@ async function main(): Promise<void> {
     if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid ' + key)
     return value
   }
+  const fleet = GatewayFleet.fromEnvironment(database, config)
+  const workspaces = process.env.ARES_WORKSPACE_POLICIES === '1'
+    ? new Workspaces(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) }) : undefined
+  if (workspaces && (!box || !config.cube)) throw Error('Workspace policies require CubeSandbox and ARES_STATE_KEY')
+  if (fleet && (!workspaces || !config.publicOrigin?.startsWith('https://')))
+    throw Error('Gateway HA requires workspace policies and an HTTPS public origin')
+  const batch = process.env.CUBE_BATCH_TEMPLATE
+  if (workspaces && (!batch || batch === config.cube?.template))
+    throw Error('Workspace policies require a dedicated CUBE_BATCH_TEMPLATE')
+  await workspaces?.ensure()
   const enabled = (user: string) => accounts.has(user)
   const clients = Clients.fromEnvironment(enabled)
   const environments = new Environments(database, Math.max(config.sandboxTtlMs + 60000, 300000))
   const pool = new AccountSandboxPool({
-    restic: process.env.ARES_RESTIC_BIN ? new Restic(process.env.ARES_RESTIC_BIN) : undefined,
+    workspaces,
+    guestBackup: workspaces && process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
+    restic: !workspaces && process.env.ARES_RESTIC_BIN ? new Restic(process.env.ARES_RESTIC_BIN) : undefined,
     native: {
       environments,
       enabled,
@@ -160,7 +175,7 @@ async function main(): Promise<void> {
     activeGrant: (u) => sessions.activeGrant(u),
     idleTimeoutMs: config.idleTimeoutMs,
     syncIntervalMs: config.syncIntervalMs,
-    renewIntervalMs: config.renewIntervalMs,
+    renewIntervalMs: workspaces ? Math.min(60_000, config.renewIntervalMs) : config.renewIntervalMs,
     onSandboxDestroyed: (handle) => {
       modelProxy?.revokeSandbox(handle.id)
     },
@@ -171,8 +186,10 @@ async function main(): Promise<void> {
   const tasks = new Tasks(database)
   const files = new Files(storage)
   const batchTemplate = process.env.E2B_BATCH_TEMPLATE
-  const batchRuntime =
-    batchTemplate && config.e2b
+  const batchRuntime = batch && config.cube
+    ? new CubeSandboxRuntime({ ...config.cube, template: batch }, 300_000, config.guestDir, modelProxy,
+        sandboxKeys, undefined, undefined, config.maxWorkspaceArchiveBytes)
+    : batchTemplate && config.e2b
       ? new AliyunE2BRuntime({
           config: { ...config.e2b, template: batchTemplate },
           ttlMs: config.sandboxTtlMs,
@@ -185,15 +202,17 @@ async function main(): Promise<void> {
     pool,
     runtime,
     batchRuntime,
+    workspaces,
     account: (owner) => clients.account(owner),
     revoke: (id) => modelProxy?.revokeSandbox(id),
     concurrency: positive('ARES_RUN_CONCURRENCY', 4),
     renewMs: config.renewIntervalMs,
     maxRunMs: positive('ARES_MAX_RUN_MS', 3600000),
   })
-  const agent = new AgentApi(clients, tasks, files)
+  const cube = runtime instanceof CubeSandboxRuntime ? runtime : undefined
+  const agent = new AgentApi(clients, tasks, files, cube ? { pool, workspaces, sandbox: handle => cube.userSandbox(handle) } : undefined)
   worker.start()
-  const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent, oauth })
+  const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent, oauth, fleet })
   await new Promise<void>((resolve) => {
     server.listen(config.port, config.host, () => resolve())
   })
@@ -206,6 +225,7 @@ async function main(): Promise<void> {
 
   const shutdown = async () => {
     console.log('Shutting down gracefully (flushing active sandboxes)...')
+    await fleet?.drain()
     server.close()
     await worker.close()
     await pool.shutdownAll()

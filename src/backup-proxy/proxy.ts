@@ -1,0 +1,242 @@
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import {
+  DeleteObjectCommand, GetObjectCommand, HeadObjectCommand,
+  ListObjectsV2Command, PutObjectCommand, type S3Client,
+} from '@aws-sdk/client-s3'
+import { verifyResticTicket, type ResticTicket } from './ticket.js'
+import { workspacePrefix } from './config.js'
+
+type WorkspaceDatabase = {
+  query(sql: string, values: string[]): Promise<{ rows: Record<string, unknown>[] }>
+}
+
+export type ProxyOptions = {
+  database: WorkspaceDatabase
+  signingKey: Buffer
+  s3: S3Client
+  bucket: string
+  prefix: string
+}
+
+class RestError extends Error {
+  constructor(readonly status: number) { super('restic HTTP ' + status) }
+}
+
+function upstreamStatus(error: unknown): number | undefined {
+  return (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode
+}
+
+async function checkLease(db: WorkspaceDatabase, { account, epoch, scope }: ResticTicket): Promise<boolean> {
+  const { rows: [workspace] } = await db.query(
+    `SELECT lease_epoch::text AS epoch, repo_initialized
+       FROM workspaces WHERE workspace_id = $1 AND owner_sub = $1 AND backup_enabled = TRUE`, [account],
+  )
+  if (!workspace) throw new RestError(403)
+  if (workspace.epoch !== epoch) throw new RestError(409)
+  if (scope !== 'init' && !workspace.repo_initialized) throw new RestError(409)
+  return Boolean(workspace.repo_initialized)
+}
+
+async function publish(db: WorkspaceDatabase, { account, epoch }: ResticTicket, snapshot?: string) {
+  const { rows } = await db.query(
+    `UPDATE workspaces
+        SET ${snapshot ? 'last_snapshot_id = $3' : 'repo_initialized = TRUE'}, updated_at = CURRENT_TIMESTAMP
+      WHERE workspace_id = $1 AND owner_sub = $1 AND backup_enabled = TRUE AND lease_epoch = $2
+        AND repo_initialized = ${snapshot ? 'TRUE' : 'FALSE'}
+      RETURNING workspace_id`,
+    snapshot ? [account, epoch, snapshot] : [account, epoch],
+  )
+  if (!rows.length) throw new RestError(409)
+}
+
+// REST uses data/<id>. Direct S3 clients (including offline GC) use data/<first two digits>/<id>.
+function filename(kind: string, id: string): string {
+  if (kind === 'config') return kind
+  return kind === 'data' ? 'data/' + id.slice(0, 2) + '/' + id : kind + '/' + id
+}
+
+async function *listing(
+  { s3, bucket }: ProxyOptions, root: string, kind: string, signal: AbortSignal,
+) {
+  const prefix = root + kind + '/'
+  let token: string | undefined
+  do {
+    const page = await s3.send(new ListObjectsV2Command({
+      Bucket: bucket, Prefix: prefix, ContinuationToken: token,
+    }), { abortSignal: signal })
+    for (const { Key, Size } of page.Contents ?? []) {
+      const name = Key?.slice(-64)
+      if (name && /^[0-9a-f]{64}$/.test(name) && Key === root + filename(kind, name) && Size !== undefined) {
+        yield { name, size: Size }
+      }
+    }
+    token = page.NextContinuationToken
+    if (page.IsTruncated && !token) throw new RestError(502)
+  } while (token)
+}
+
+async function list(
+  options: ProxyOptions, root: string, kind: string, signal: AbortSignal, req: IncomingMessage, res: ServerResponse,
+) {
+  const media = 'application/vnd.x.restic.rest.v'
+  const v2 = req.headers.accept?.split(',').some(value => value.trim() === media + '2')
+  res.setHeader('content-type', media + (v2 ? '2' : '1'))
+  // Fetch the first page before committing 200. Terminate a partial response on later page failures.
+  let first = true
+  for await (const entry of listing(options, root, kind, signal)) {
+    const part = (first ? '[' : ',') + JSON.stringify(v2 ? entry : entry.name)
+    first = false
+    if (!res.write(part)) await once(res, 'drain', { signal })
+  }
+  res.end(first ? '[]' : ']')
+}
+
+async function hasConfig({ s3, bucket }: ProxyOptions, root: string, signal: AbortSignal) {
+  try {
+    await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: root + 'config' }), { abortSignal: signal })
+    return true
+  } catch (error) {
+    if (upstreamStatus(error) === 404) return false
+    throw error
+  }
+}
+
+async function read(
+  options: ProxyOptions, key: string, signal: AbortSignal, req: IncomingMessage, res: ServerResponse,
+) {
+  const object = { Bucket: options.bucket, Key: key }
+  const range = req.headers.range
+  if (range && !/^bytes=\d+-\d*$/.test(range)) throw new RestError(416)
+  if (req.method === 'HEAD') {
+    const head = await options.s3.send(new HeadObjectCommand(object), { abortSignal: signal })
+    if (head.ContentLength === undefined) throw new RestError(502)
+    res.setHeader('content-length', head.ContentLength)
+    res.end()
+    return
+  }
+  const result = await options.s3.send(new GetObjectCommand({ ...object, Range: range }), { abortSignal: signal })
+  const body = result.Body as Readable | undefined
+  if (!body || result.ContentLength === undefined || (range && !result.ContentRange)) {
+    body?.destroy()
+    throw new RestError(502)
+  }
+  if (result.ContentRange) {
+    res.statusCode = 206
+    res.setHeader('content-range', result.ContentRange)
+  }
+  res.setHeader('accept-ranges', 'bytes')
+  res.setHeader('content-type', 'application/octet-stream')
+  res.setHeader('content-length', result.ContentLength)
+  await pipeline(body, res, { signal })
+}
+
+async function upload(
+  options: ProxyOptions, ticket: ResticTicket, key: string, id: string, req: IncomingMessage, abort: AbortController,
+) {
+  const length = Number(req.headers['content-length'])
+  if (!Number.isSafeInteger(length) || length <= 0) throw new RestError(411)
+  // Withhold the last chunk until the digest and lease match. Earlier chunks go straight to S3.
+  async function *verifiedStream() {
+    const hash = createHash('sha256')
+    let size = 0
+    for await (const chunk of req) {
+      hash.update(chunk)
+      size += chunk.length
+      if (size === length) {
+        if (id && hash.digest('hex') !== id) throw new RestError(400)
+        const initialized = await checkLease(options.database, ticket)
+        if (ticket.scope === 'init' && initialized) throw new RestError(409)
+      }
+      yield chunk
+    }
+    if (size !== length) throw new RestError(400)
+  }
+  const body = Readable.from(verifiedStream(), { objectMode: false })
+  body.once('error', error => abort.abort(error))
+  try {
+    await options.s3.send(new PutObjectCommand({
+      Bucket: options.bucket, Key: key, Body: body, ContentLength: length, IfNoneMatch: '*',
+    }), { abortSignal: abort.signal })
+  } catch (error) {
+    throw abort.signal.reason ?? error
+  } finally {
+    body.destroy()
+  }
+}
+
+async function handle(
+  options: ProxyOptions, req: IncomingMessage, res: ServerResponse, abort: AbortController,
+) {
+  const signal = abort.signal
+  if (req.url === '/healthz' && req.method === 'GET') return res.end('ok')
+  const ticket = await verifyResticTicket(req.headers.authorization, options.signingKey)
+  if (!ticket) throw new RestError(401)
+  const { account, scope } = ticket
+  // Match the raw request target. URL normalization would silently fold traversal or encoded paths.
+  if (!req.url?.startsWith('/' + account + '/')) throw new RestError(403)
+  const path = req.url.slice(account.length + 2)
+  const initialized = await checkLease(options.database, ticket)
+  const root = workspacePrefix(options.prefix, account)
+  if (path === '?create=true' && req.method === 'POST') {
+    if (scope !== 'init') throw new RestError(403)
+    if (initialized || await hasConfig(options, root, signal)) throw new RestError(409)
+    return res.end()
+  }
+
+  const match = /^(config)$|^(data|keys|index|snapshots|locks)\/([0-9a-f]{64})?$/.exec(path)
+  if (!match) throw new RestError(403)
+  const kind = match[1] ?? match[2]!
+  const id = match[3] ?? ''
+  if (!id && kind !== 'config') {
+    if (req.method !== 'GET') throw new RestError(403)
+    return list(options, root, kind, signal, req, res)
+  }
+
+  const key = root + filename(kind, id)
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    await read(options, key, signal, req, res)
+    if (req.method === 'GET' && scope === 'restore' && kind === 'snapshots') {
+      console.info('RESTIC_RESTORE_SNAPSHOT', createHash('sha256').update(id).digest('hex').slice(0, 12))
+    }
+    return
+  }
+  if (req.method === 'DELETE' && kind === 'locks') {
+    await options.s3.send(new DeleteObjectCommand({ Bucket: options.bucket, Key: key }), { abortSignal: signal })
+    return res.end()
+  }
+  if (req.method !== 'POST') throw new RestError(403)
+  const initFile = kind === 'config' || kind === 'keys'
+  if (kind !== 'locks' && scope !== (initFile ? 'init' : 'backup')) throw new RestError(403)
+  if (scope === 'init' && initialized) throw new RestError(409)
+  await upload(options, ticket, key, id, req, abort)
+  if (kind === 'snapshots') await publish(options.database, ticket, id)
+  // restic versions differ in whether config or keys are uploaded first.
+  if (initFile && await hasConfig(options, root, signal)) {
+    for await (const _ of listing(options, root, 'keys', signal)) {
+      await publish(options.database, ticket)
+      break
+    }
+  }
+  res.end()
+}
+
+export function createResticProxy(options: ProxyOptions): RequestListener {
+  return (req, res) => {
+    const abort = new AbortController()
+    res.on('close', () => abort.abort())
+    res.setHeader('cache-control', 'no-store')
+    void handle(options, req, res, abort).catch(error => {
+      if (res.headersSent || res.destroyed) return res.destroy()
+      const upstream = upstreamStatus(error)
+      res.statusCode = error instanceof RestError ? error.status
+        : upstream === 409 || upstream === 412 ? 409
+        : upstream === 404 || upstream === 416 ? upstream : 502
+      if (res.statusCode === 401) res.setHeader('www-authenticate', 'Basic realm="restic"')
+      res.end()
+    })
+  }
+}

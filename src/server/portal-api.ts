@@ -4,7 +4,9 @@ import type { SessionStore } from '../auth/sessions.js'
 import type { WebGrant } from '../auth/web-oauth.js'
 import { extractFileFromTarZst, normalizeArchivePath } from '../storage/archive.js'
 import type { StorageBackend, UserIndex, UserManifest } from '../storage/types.js'
+import { isEmptyWorkspace } from '../storage/user-state.js'
 import { userManifestKey, type AccountSandboxPool } from '../runtime/pool.js'
+import { handleWorkspacePolicy } from './workspace-policy.js'
 
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
   if (res.destroyed || res.writableEnded) return
@@ -27,7 +29,7 @@ export interface PortalApiDeps {
 
 async function loadUserIndex(storage: StorageBackend, user: string): Promise<{ manifest: UserManifest | null; index: UserIndex | null }> {
   const manifest = await storage.getJson<UserManifest>(userManifestKey(user))
-  if (!manifest) return { manifest: null, index: null }
+  if (!manifest || manifest.user !== user) return { manifest: null, index: null }
   const index = await storage.getJson<UserIndex>(manifest.indexBlob.key)
   return { manifest, index }
 }
@@ -53,6 +55,13 @@ export async function handlePortalApi(
   const { pathname, searchParams } = url
   const method = req.method || 'GET'
 
+  if (pathname === '/_ac/api/workspace/policy') {
+    const { status, body } = await handleWorkspacePolicy(req, user, deps.pool)
+    if (status === 405) res.setHeader('Allow', 'GET, POST')
+    sendJson(res, status, body)
+    return true
+  }
+
   if (pathname === '/_ac/api/activity' && method === 'POST') {
     deps.sessions.touch(user)
     res.writeHead(204, { 'cache-control': 'no-store' })
@@ -67,7 +76,7 @@ export async function handlePortalApi(
     sendJson(res, 200, {
       user,
       activeSessions: sessionState.activeCount,
-      sandbox: deps.pool.getStatus(user),
+      sandbox: await deps.pool.portalStatus(user, manifest),
       manifest: manifest
         ? {
             revision: manifest.revision,
@@ -76,7 +85,7 @@ export async function handlePortalApi(
             fileCount: index?.files.length ?? 0,
             sessionCount: index?.sessions.length ?? 0,
             workspaceBytes: manifest.workspaceBlob.bytes,
-            dshStateBytes: manifest.dshStateBlob.bytes,
+            dshStateBytes: (manifest.sessionBlobs ?? []).reduce((total, blob) => total + blob.bytes, manifest.dshStateBlob.bytes),
           }
         : null,
       events: deps.pool.getEvents(user),
@@ -137,11 +146,15 @@ export async function handlePortalApi(
       return true
     }
     const manifest = await deps.storage.getJson<UserManifest>(userManifestKey(user))
-    if (!manifest) {
+    if (!manifest || manifest.user !== user) {
       sendJson(res, 404, { error: 'no-archive' })
       return true
     }
-    const wsArchive = await deps.pool.readWorkspace(manifest,user)
+    if (isEmptyWorkspace(manifest.workspaceBlob)) {
+      sendJson(res, 404, { error: 'workspace-archive-unavailable' })
+      return true
+    }
+    const wsArchive = await deps.pool.readWorkspace(manifest, user)
     if (!wsArchive) {
       sendJson(res, 404, { error: 'archive-missing' })
       return true
@@ -176,6 +189,10 @@ export async function handlePortalApi(
   if (pathname === '/_ac/api/sync' && method === 'POST') {
     deps.sessions.touch(user)
     const manifest = await deps.pool.sync(user, 'manual')
+    if (manifest && manifest.user !== user) {
+      sendJson(res, 404, { error: 'no-archive' })
+      return true
+    }
     const index = manifest ? await deps.storage.getJson<UserIndex>(manifest.indexBlob.key) : null
     sendJson(res, 200, {
       revision: manifest?.revision ?? 0,

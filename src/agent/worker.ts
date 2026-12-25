@@ -7,6 +7,7 @@ import { OwnerBusy } from './db.js'
 import { ApiError, Tasks, type Input, type Run } from './tasks.js'
 import { rpc, type Active } from './native.js'
 import type { Files } from './files.js'
+import type { Workspaces } from './workspaces.js'
 
 type SessionState = { cursor: number; running: boolean; pendingInput: string[]; queue: unknown[] | null }
 type Event = {
@@ -65,7 +66,7 @@ export async function turnResult(active: Active, sessionId: string, id: string, 
 }
 
 type WorkerOptions = {
-  pool: AccountSandboxPool
+  pool: Pick<AccountSandboxPool, 'use' | 'sync' | 'turnCompleted'>
   runtime: SandboxRuntime
   tasks: Tasks
   files: Files
@@ -75,6 +76,8 @@ type WorkerOptions = {
   renewMs: number
   maxRunMs: number
   batchRuntime?: SandboxRuntime
+  workspaces?: Pick<Workspaces, 'reserve'>
+  batchTtlMs?: number
 }
 
 export class AgentWorker {
@@ -82,7 +85,6 @@ export class AgentWorker {
   private scanning?: Promise<void>
   private readonly inFlight = new Set<Promise<void>>()
   private closing = false
-  private readonly worker = randomUUID()
   constructor(readonly opts: WorkerOptions) {}
 
   start(interval = 1000) {
@@ -133,10 +135,12 @@ export class AgentWorker {
   private async claim(row: Run) {
     const { tasks, account, pool } = this.opts
     const { db } = tasks
+    // A timed-out attempt can be reclaimed in the same gateway process.
+    const worker = randomUUID()
     const owned = await db.rows(
       `UPDATE ac_runs SET worker=?,state='starting',updated_ms=db_now_ms()
        WHERE id=? AND state='queued' RETURNING id`,
-      this.worker,
+      worker,
       row.id,
     )
     if (!owned.length) return
@@ -146,10 +150,10 @@ export class AgentWorker {
     let complete = false
     const heartbeat = setInterval(() => {
       void db
-        .rows('UPDATE ac_runs SET updated_ms=db_now_ms() WHERE id=? AND worker=?', row.id, this.worker)
+        .rows('UPDATE ac_runs SET updated_ms=db_now_ms() WHERE id=? AND worker=?', row.id, worker)
         .catch(() => console.error('RUN_HEARTBEAT_LOST', row.id))
     }, 15000)
-    const execute = async (active: Active, runtime: SandboxRuntime) => {
+    const execute = async (active: Active, runtime: SandboxRuntime, checkBatch?: () => void) => {
       const sessionId =
         input.sessionId ??
         (
@@ -165,9 +169,10 @@ export class AgentWorker {
          WHERE id=? AND state='starting' AND worker=? RETURNING id`,
         sessionId,
         row.id,
-        this.worker,
+        worker,
       )
       if (!claimed.length) throw new ApiError(409, 'cancelled')
+      checkBatch?.()
       dispatched = true
       const sent = await rpc<{ accepted: boolean }>(active, 'session/prompt', {
         sessionId,
@@ -178,6 +183,7 @@ export class AgentWorker {
       if (!sent.accepted) throw new ApiError(422, 'dsh-not-accepted')
       const deadline = Date.now() + this.opts.maxRunMs
       while (Date.now() < deadline && !this.closing) {
+        checkBatch?.()
         const current = await tasks.get(row.owner, row.id)
         if (current.state === 'cancelling' && input.mode === 'batch') {
           await rpc(active, 'session/cancel', { sessionId })
@@ -191,9 +197,13 @@ export class AgentWorker {
           maxMessages: 1,
         })
         if (status.reason === 'idle' && !status.state.running && !status.state.queue?.length) {
+          // A cancellation may arrive while the DSH wait RPC is in flight.
+          if (input.mode === 'batch' && (await tasks.get(row.owner, row.id)).state === 'cancelling')
+            throw new ApiError(409, 'cancelled')
+          checkBatch?.()
           const result = await turnResult(active, sessionId, row.id, state.cursor, status.state.cursor)
           const artifacts = await this.opts.files.collect(row.owner, input.outputs, runtime, active.handle)
-          if (input.mode === 'personal' && user) await pool.sync(user)
+          if (input.mode === 'personal' && user && !this.opts.workspaces) await pool.sync(user)
           complete = true
           return { ...result, artifacts }
         }
@@ -202,7 +212,7 @@ export class AgentWorker {
           await db.rows(
             `UPDATE ac_runs SET state='waiting' WHERE id=? AND worker=? AND state='running'`,
             row.id,
-            this.worker,
+            worker,
           )
           await wait(1000)
         }
@@ -215,13 +225,17 @@ export class AgentWorker {
       const result =
         input.mode === 'personal' && user
           ? await pool.use(user, (active) => execute(active, this.opts.runtime), !row.schedule_id)
-          : await this.batch(row, input, execute)
+          : await this.batch(row, worker, input, execute)
+      // Only the pool may decide whether to save or destroy a personal workspace.
+      // Release this run's pin first so simultaneous turns still protect the VM.
+      if (input.mode === 'personal' && user && this.opts.workspaces) await pool.turnCompleted(user)
       await db.rows(
-        `UPDATE ac_runs SET state='succeeded',output=?,error=NULL,worker=NULL,updated_ms=db_now_ms()
+        `UPDATE ac_runs SET state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'succeeded' END,
+        output=CASE WHEN state='cancelling' THEN NULL ELSE ? END,error=NULL,worker=NULL,updated_ms=db_now_ms()
         WHERE id=? AND worker=?`,
         JSON.stringify(result),
         row.id,
-        this.worker,
+        worker,
       )
     } catch (err) {
       if (!dispatched && err instanceof OwnerBusy) {
@@ -229,7 +243,7 @@ export class AgentWorker {
           `UPDATE ac_runs SET worker=NULL,updated_ms=db_now_ms()+1500,
           state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'queued' END WHERE id=? AND worker=?`,
           row.id,
-          this.worker,
+          worker,
         )
         return
       }
@@ -244,11 +258,13 @@ export class AgentWorker {
               ? 'result-unconfirmed'
               : 'preparation-failed'
       await db.rows(
-        `UPDATE ac_runs SET state=?,error=?,worker=NULL,updated_ms=db_now_ms() WHERE id=? AND worker=?`,
+        `UPDATE ac_runs SET state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE ? END,
+        error=CASE WHEN state='cancelling' THEN 'cancelled' ELSE ? END,
+        worker=NULL,updated_ms=db_now_ms() WHERE id=? AND worker=?`,
         state,
         error,
         row.id,
-        this.worker,
+        worker,
       )
     } finally {
       clearInterval(heartbeat)
@@ -257,27 +273,85 @@ export class AgentWorker {
 
   private async batch<T>(
     row: Run,
+    workerId: string,
     input: Input,
-    execute: (active: Active, runtime: SandboxRuntime) => Promise<T>,
+    execute: (active: Active, runtime: SandboxRuntime, checkBatch: () => void) => Promise<T>,
   ) {
-    const runtime = this.opts.batchRuntime ?? this.opts.runtime
+    const { batchRuntime, workspaces, batchTtlMs = 300_000 } = this.opts
+    if (workspaces && this.opts.runtime.provider === 'cubesandbox' &&
+        (!batchRuntime || batchRuntime === this.opts.runtime || batchRuntime.provider !== 'cubesandbox')) {
+      throw new ApiError(503, 'batch-template-unavailable')
+    }
+    const runtime = batchRuntime ?? this.opts.runtime
     const data = await this.opts.files.prepare(row.owner, input.inputs)
-    const handle = await runtime.create('batch-' + randomUUID().replaceAll('-', '').slice(0, 24), {
-      deferStart: true,
+    // Authentication supplies "clientId:optionalWebsiteAccount". Charge the
+    // SDK client even when it also has access to a personal workspace.
+    const reservation = await workspaces?.reserve({
+      principalType: 'sdk_client', principalId: row.owner.split(':', 1)[0]!,
+      requestId: row.id, workerId, poolLabel: 'sdk-batch', ttlMs: batchTtlMs,
+    }).catch(error => {
+      // A crashed starting attempt's reservation may outlive its worker heartbeat.
+      // Reuse the pre-dispatch retry path until its VM and reservation expire.
+      if (error instanceof Error && error.message === 'sandbox-reservation-conflict') throw new OwnerBusy()
+      if (error instanceof Error && error.message === 'sandbox-quota-exceeded')
+        throw new ApiError(429, error.message)
+      throw error
     })
-    const renewal = setInterval(() => {
-      void runtime.extend(handle).catch(() => console.error('BATCH_RENEW_UNCONFIRMED', row.id))
-    }, this.opts.renewMs)
+    // A Cube batch binding must never be a valid website account or a takeover target.
+    const prefix = runtime.provider === 'cubesandbox' ? '_sdk-' : 'batch-'
+    const handle = await runtime.create(prefix + randomUUID().replaceAll('-', '').slice(0, 24), {
+      deferStart: true,
+      ...(reservation && { ttlMs: batchTtlMs }),
+    }).catch(async error => {
+      await reservation?.release('create-failed')
+      throw error
+    })
+    let timer: NodeJS.Timeout | undefined
+    let renewing: Promise<void> | undefined
+    let lost = false
+    const checkBatch = () => {
+      if (lost) throw new Error('batch-lease-lost')
+    }
+    const renew = async () => {
+      await reservation?.renew()
+      if (!await runtime.extend(handle)) lost = true
+    }
+    let reason = 'failed'
     try {
+      await reservation?.bind(handle.id)
+      // Outbound tool/model traffic does not reset Cube's timeout. Keep one
+      // renewal in flight at most, independent of DSH requests and polling.
+      timer = setInterval(() => {
+        if (lost || renewing) return
+        renewing = renew().catch(error => {
+          if (error instanceof Error && error.message === 'sandbox-reservation-lost') lost = true
+          console.error('BATCH_RENEW_UNCONFIRMED', row.id)
+        }).finally(() => { renewing = undefined })
+      }, Math.min(this.opts.renewMs, 60_000, batchTtlMs / 2))
       if (data) await runtime.control.importArchive(handle, 'workspace', data, true)
       const started = await runtime.control.startDshAndWait(handle)
       if (!started.launchPath) throw new Error('missing-DSH-endpoint')
       const dshCookie = await authenticateDsh(handle, started.launchPath)
-      return await execute({ handle, dshCookie }, runtime)
+      checkBatch()
+      const result = await execute({ handle, dshCookie }, runtime, checkBatch)
+      checkBatch()
+      reason = 'completed'
+      return result
+    } catch (error) {
+      if (error instanceof ApiError && error.message === 'cancelled') reason = 'cancelled'
+      throw error
     } finally {
-      clearInterval(renewal)
+      clearInterval(timer)
+      await renewing
       try {
-        await runtime.destroy(handle)
+        await runtime.destroy(handle).catch(error => {
+          // No pool owns this ephemeral handle to retry cleanup. Drop local relay
+          // resources and let the provider TTL and inventory sweep finish the job.
+          runtime.detach?.(handle)
+          throw error
+        })
+        // If deletion is uncertain, retain the charge until its TTL expires.
+        await reservation?.release(reason)
       } finally {
         this.opts.revoke?.(handle.id)
       }

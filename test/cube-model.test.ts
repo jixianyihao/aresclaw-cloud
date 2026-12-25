@@ -2,6 +2,7 @@ import { it } from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 import type { Sandbox } from 'e2b'
+import { ModelProxy } from '../src/proxy/model-proxy.js'
 import { TaskBusy } from '../src/agent/native.js'
 import { startCubeModel } from '../src/runtime/cube-model.js'
 
@@ -104,4 +105,33 @@ it('allows a transient envd connection failure to be retried and respects close 
   await assert.rejects(model.reconnect(), /unavailable/)
   assert.equal(streams.at(-1)?.disconnects, 1)
   await assert.rejects(model.reconnect(), /closed/)
+})
+
+it('recovers a relay after a process handoff without replaying historical Messages requests', async t => {
+  const { model, original } = await fixture()
+  const upstream = t.mock.method(globalThis, 'fetch', async () => new Response('continued'))
+  model.release()
+  assert.equal(original.closes, 0)
+  assert.equal(original.disconnects, 1)
+  const commands = {
+    async connect(pid: number, opts: Listener) {
+      assert.equal(pid, original.pid)
+      opts.onStdout(start + '{"id":1,"end":true}\n')
+      const current = stream(opts)
+      current.sendStdin = async line => {
+        const { sync } = JSON.parse(line)
+        if (sync) opts.onStdout(JSON.stringify({ sync, lastId: 1, port: 17890 }) + '\n')
+      }
+      return current
+    },
+  }
+  const resumed = await startCubeModel({ commands } as unknown as Sandbox, 'guest', 'http://127.0.0.1:1', model.binding)
+  t.after(resumed.release)
+  assert.deepEqual(resumed.binding, model.binding)
+  assert.equal(upstream.mock.callCount(), 0)
+  const proxy = () => new ModelProxy({ providers: {} })
+  const key = proxy().issueToken('u', 'vm1', 'secret')
+  assert.equal(proxy().issueToken('u', 'vm1', 'secret'), key)
+  assert.notEqual(proxy().issueToken('u', 'vm2', 'secret'), key)
+  assert.notEqual(proxy().issueToken('v', 'vm1', 'secret'), key)
 })

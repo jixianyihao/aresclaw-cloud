@@ -15,6 +15,9 @@ import type { StorageBackend } from '../storage/types.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
 import { proxyHttpToSandbox, proxyWsToSandbox } from '../proxy/reverse-proxy.js'
 import { handlePortalApi, sendJson } from './portal-api.js'
+import type { GatewayFleet, LocalRoute } from './fleet.js'
+import { watchTurns } from './fleet-events.js'
+import { handlePresign } from './presign.js'
 
 export interface AppServerDeps {
   config: AppConfig
@@ -23,10 +26,17 @@ export interface AppServerDeps {
   sessions: SessionStore
   storage: StorageBackend
   agent?: AgentApi
+  fleet?: GatewayFleet
   pool: AccountSandboxPool
 }
 
 const PORTAL_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+function portalPolicy(endpoint?: string) {
+  const url = endpoint && URL.parse(endpoint)
+  if (!url || url.protocol !== 'https:' || !/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])$/i.test(url.hostname)) return PORTAL_CSP
+  return PORTAL_CSP + "; connect-src 'self' " + url.origin
+}
 
 function setSecurityHeaders(res: ServerResponse): void {
   res.setHeader('Cache-Control', 'no-store')
@@ -68,7 +78,10 @@ function renderLoginHtml(publicDir: string, errorMessage?: string): Buffer {
 }
 
 export function createAresClawServer(deps: AppServerDeps): http.Server | https.Server {
-  const { config, accounts, sessions, storage, pool, oauth } = deps
+  const { config, accounts, sessions, storage, pool, oauth, fleet } = deps
+  if (oauth) sessions.useWebOAuth(oauth)
+  const portalCsp = portalPolicy(process.env.ARES_S3_PRESIGN_ENDPOINT || config.s3?.endpoint)
+  const observeTurns = Boolean(fleet || (config.cube && process.env.ARES_WORKSPACE_POLICIES === '1'))
   const webTemplate = config.cube?.template ?? config.e2b?.template
   const serveWebAsset = loadWebAssets(config.webAssets, webTemplate)
   let autoSession: UserSession | undefined
@@ -81,10 +94,19 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     return autoSession
   }
 
-  const resolveSession = (req: IncomingMessage): UserSession | undefined => {
-    const session = sessions.getFromRequest(req)
+  const resolveSession = async (req: IncomingMessage): Promise<UserSession | undefined> => {
+    const session = fleet ? await sessions.getSharedSession(req) : sessions.getFromRequest(req)
     if (oauth) return session?.oauth ? session : undefined
     return session ?? getOrRefreshAutoSession()
+  }
+
+  // Reattach only the VM recorded as running. A closed tab must never start a new
+  // ephemeral job, undo a manual sleep or replay a prompt.
+  const reconnect = async (session: UserSession, route: LocalRoute) => {
+    const { user, oauth: grant } = session
+    if (typeof route === 'object' && !await pool.recoverExisting(user, route.detached)) return null
+    if (route === 'unowned' || pool.getStatus(user).state !== 'running') return null
+    return pool.getActive(user, grant) ?? pool.rebindExisting(user, grant)
   }
 
   const resolveExpectedOrigin = (req: IncomingMessage): string => {
@@ -106,9 +128,27 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     const { pathname } = url
     const method = req.method || 'GET'
 
+    if (fleet && pathname !== '/_ac/health') {
+      if (!fleet.ready) {
+        res.setHeader('Retry-After', '1')
+        return sendJson(res, 503, { error: 'gateway-draining' })
+      }
+      fleet.trackResponse(res)
+    }
+    if (pathname === '/_ac/ready' && method === 'GET') return sendJson(res, 200, { ok: true })
+
     // Machine credentials must never enter the Web reverse proxy or fall back to an auto-login.
     if (/^\/v1\/(agent|artifacts)(\/|$)/.test(pathname)) {
       if (!deps.agent) return sendJson(res,404,{error:'agent-api-disabled'})
+      if (fleet && /^\/v1\/agent\/sandbox(\/|$)/.test(pathname)) {
+        if (!fleet.accept(req)) return sendJson(res, 403, { error: 'invalid-hop' })
+        return deps.agent.serve(req, res, url, async account => {
+          // AgentApi supplies this account only after it verifies the bearer and required scope.
+          const route = await fleet.route(req, { res }, account)
+          if (typeof route === 'object' && !await pool.recoverExisting(account, route.detached)) throw new OwnerBusy()
+          return route === 'forwarded'
+        })
+      }
       return deps.agent.serve(req,res,url)
     }
 
@@ -155,7 +195,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
 
     // Login page & submit.
     if (pathname === '/_ac/login' && method === 'GET') {
-      if (resolveSession(req)) {
+      if (await resolveSession(req)) {
         res.writeHead(303, { location: '/_ac/', 'content-length': '0' }).end()
         return
       }
@@ -217,7 +257,8 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       return
     }
 
-    const session = resolveSession(req)
+    if (fleet && !fleet.accept(req, sessions)) return sendJson(res, 403, { error: 'invalid-hop' })
+    const session = await resolveSession(req)
     if (!session) {
       if (method === 'GET' && (pathname === '/' || pathname === '/_ac' || pathname === '/_ac/')) {
         res.writeHead(303, { location: '/_ac/login', 'content-length': '0' }).end()
@@ -227,9 +268,14 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       return
     }
 
-    if (session.oauth?.expired() && pathname !== '/_ac/logout') {
+    // Release assets are identical on every replica. Avoid an extra gateway hop for each bundle.
+    if (fleet && !session.oauth?.expired() && serveWebAsset(req, res)) return
+    const route = fleet ? await fleet.route(req, { res }, session.user, sessions) : 'local'
+    if (route === 'forwarded') return
+
+    if (session.oauth && pathname !== '/_ac/logout') {
       try {
-        await session.oauth.accessToken()
+        await sessions.refreshOAuth(session, req, res)
       } catch {
         await sessions.revoke(session.token)
         res.setHeader('set-cookie', sessions.buildClearCookie())
@@ -265,11 +311,23 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       return
     }
     if (pathname === '/_ac/' && method === 'GET') {
-      serveStaticFile(res, path.join(config.publicDir, 'portal.html'), 'text/html; charset=utf-8', PORTAL_CSP)
+      serveStaticFile(res, path.join(config.publicDir, 'portal.html'), 'text/html; charset=utf-8', portalCsp)
       return
     }
 
     if (pathname.startsWith('/_ac/api/')) {
+      if (fleet && pathname === '/_ac/api/state' && method === 'GET' && url.searchParams.has('connection')) {
+        const state = pool.getStatus(session.user).state
+        if (route === 'local' && state === 'sleeping') throw new OwnerBusy()
+        const reconnect = typeof route === 'object' ||
+          (route === 'local' && state === 'running' && !pool.getActive(session.user, session.oauth))
+        return sendJson(res, 200, { fleet: true, reconnect, sandbox: { state } })
+      }
+      if (fleet && pathname === '/_ac/api/reconnect' && method === 'POST') {
+        const active = await reconnect(session, route)
+        return sendJson(res, active ? 200 : 409, { connected: Boolean(active) })
+      }
+      if (await handlePresign(req, res, url, session.user, storage)) return
       const handled = await handlePortalApi(req, res, url, session.user, {
         pool, storage, sessions, oauth: session.oauth, webAssets: Boolean(webTemplate && config.webAssets),
       })
@@ -283,7 +341,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     }
 
     // All remaining routes belong to the user's running native `dsh web` sandbox.
-    const active = pool.getActive(session.user, session.oauth)
+    const active = route === 'local' ? pool.getActive(session.user, session.oauth) : null
     if (!active) {
       if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
         res.writeHead(303, { location: '/_ac/', 'content-length': '0' }).end()
@@ -301,6 +359,13 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
 
   const listener = (req: IncomingMessage, res: ServerResponse): void => {
     void handleRequest(req, res).catch((err) => {
+      if (!res.headersSent && err instanceof Error) {
+        if (err.message === 'sandbox-quota-exceeded' || err.message === 'workspace-restore-limit') {
+          res.setHeader('Retry-After', '5')
+          return sendJson(res, 429, { error: err.message })
+        }
+        if (err.message === 'workspace-pause-unavailable') return sendJson(res, 409, { error: err.message })
+      }
       if (!res.headersSent && err instanceof TaskBusy) return sendJson(res,409,{ error:err.message })
       if (!res.headersSent && err instanceof OwnerBusy) {
         res.setHeader('Retry-After','2')
@@ -324,35 +389,56 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
         )
       : http.createServer(listener)
 
-  server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    socket.on('error', () => socket.destroy())
+  const upgrade = async (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const expectedOrigin = resolveExpectedOrigin(req)
     const rawUrl = req.url || '/'
     if (
       !rawUrl.startsWith('/') ||
       rawUrl.startsWith('//') ||
+      rawUrl.includes('\\') ||
       rawUrl.startsWith('/_ac/') ||
+      req.method !== 'GET' ||
       /^\/v1\/(agent|artifacts)(\/|$)/.test(rawUrl) ||
       req.headers.upgrade?.toLowerCase() !== 'websocket' ||
-      (req.headers.origin && req.headers.origin !== expectedOrigin)
+      !isSameOriginAllowed(req, expectedOrigin) ||
+      (fleet && (!fleet.ready || !fleet.accept(req, sessions)))
     ) {
       socket.destroy()
       return
     }
-    const session = resolveSession(req)
-    if (!session || session.oauth?.expired()) {
+    const session = await resolveSession(req)
+    if (!session || socket.destroyed) {
       socket.destroy()
       return
     }
-    const active = pool.getActive(session.user, session.oauth)
-    if (!active) {
+    fleet?.trackSocket(socket)
+    const route = fleet ? await fleet.route(req, { socket, head }, session.user, sessions) : 'local'
+    if (route === 'forwarded') return
+    if (session.oauth?.expired()) return socket.destroy()
+    const active = fleet ? await reconnect(session, route) : pool.getActive(session.user, session.oauth)
+    if (!active || socket.destroyed || (fleet && !fleet.ready)) {
       socket.destroy()
       return
     }
+    if (fleet && typeof route === 'object') await fleet.watchRecovered(socket, session.user)
     proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
-      onWsCountChange: (u, delta) => { pool.adjustWsCount(u, delta) },
+      onDshFrame: observeTurns ? watchTurns(
+        () => sessions.touch(session.user),
+        () => {
+          if (pool.getActive(session.user, session.oauth)?.handle !== active.handle) return
+          void pool.turnCompleted(session.user).catch(() => console.error('TURN_SYNC_FAILED', session.user))
+        },
+      ) : undefined,
+      onWsCountChange: (u, delta) => {
+        pool.adjustWsCount(u, delta)
+        if (delta > 0) sessions.touch(u)
+      },
       onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie),
     })
+  }
+  server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on('error', () => socket.destroy())
+    void upgrade(req, socket, head).catch(() => socket.destroy())
   })
 
   return server

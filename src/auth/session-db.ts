@@ -12,7 +12,7 @@ export function digestToken(token: string): string {
   return createHash('sha256').update(token).digest('hex')
 }
 
-/** Startup recovery for one gateway. No OAuth grants, cookies, or raw browser tokens cross the DB boundary. */
+/** Password sessions only. No OAuth grants, cookies, or raw browser tokens cross the DB boundary. */
 export class PasswordSessionDb {
   private readonly key: Buffer
   private readonly bindings = new WeakMap<UserSession, string>()
@@ -37,6 +37,25 @@ export class PasswordSessionDb {
     return binding === undefined || binding === this.sign(hash, session)
   }
 
+  private restore(row: SessionRow, now: number, ttlMs: number): UserSession | undefined {
+    const createdAt = Number(row.created_ms)
+    const expiresAt = Number(row.expires_ms)
+    const session: UserSession = {
+      token: '', user: row.account, epoch: row.epoch, createdAt, expiresAt, lastActiveAt: createdAt,
+    }
+    if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(expiresAt) ||
+        expiresAt <= now || expiresAt > createdAt + ttlMs || this.sign(row.token_hash, session) !== row.binding) return
+    this.bindings.set(session, row.binding)
+    return session
+  }
+
+  async find(hash: string, now: number, ttlMs: number) {
+    const [row] = await this.db.rows<SessionRow>(
+      'SELECT token_hash, account, epoch, created_ms, expires_ms, binding FROM ac_web_sessions WHERE token_hash=?', hash,
+    )
+    return row && this.restore(row, now, ttlMs)
+  }
+
   async load(now: number, ttlMs: number, disabled: boolean) {
     const loaded = new Map<string, UserSession>()
     await this.db.rows(
@@ -54,25 +73,15 @@ export class PasswordSessionDb {
       'SELECT token_hash, account, epoch, created_ms, expires_ms, binding FROM ac_web_sessions',
     )
     for (const row of rows) {
-      const createdAt = Number(row.created_ms)
-      const expiresAt = Number(row.expires_ms)
-      const session: UserSession = {
-        token: '', user: row.account, epoch: row.epoch, createdAt, expiresAt, lastActiveAt: createdAt,
-      }
-      if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(expiresAt) ||
-          expiresAt <= now || expiresAt > createdAt + ttlMs ||
-          this.sign(row.token_hash, session) !== row.binding) {
-        await this.remove(row.token_hash)
-        continue
-      }
-      this.bindings.set(session, row.binding)
-      loaded.set(row.token_hash, session)
+      const session = this.restore(row, now, ttlMs)
+      if (session) loaded.set(row.token_hash, session)
+      else await this.remove(row.token_hash)
     }
     return loaded
   }
 
   async save(session: UserSession, replaceHash?: string) {
-    if (session.oauth) throw Error('OAuth grants are process-local')
+    if (session.oauth) throw Error('Cannot persist OAuth grants')
     const hash = digestToken(session.token)
     const binding = this.sign(hash, session)
     if (!binding) throw Error('Unknown session account')

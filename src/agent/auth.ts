@@ -3,7 +3,9 @@ import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
 import { validUsername } from '../auth/accounts.js'
 import { ApiError } from './tasks.js'
 
-type Client = { id: string; user?: string; tokenSha256?: string; subject?: string }
+const sandboxScopes = ['aresclaw.sandbox.lifecycle', 'aresclaw.sandbox.exec', 'aresclaw.sandbox.files'] as const
+export type SandboxScope = (typeof sandboxScopes)[number]
+type Client = { id: string; user?: string; tokenSha256?: string; subject?: string; scopes?: SandboxScope[] }
 type Issuer = { issuer: string; audience: string; keys: JWTVerifyGetKey }
 
 /** No caller-supplied account header. An entry without a user can only start isolated jobs. */
@@ -22,6 +24,8 @@ export class Clients {
         !entry ||
         !validUsername(entry.id) ||
         (entry.user !== undefined && (!validUsername(entry.user) || !allowed(entry.user))) ||
+        (entry.scopes !== undefined && (!Array.isArray(entry.scopes) ||
+          entry.scopes.some((scope: SandboxScope) => !entry.user || !sandboxScopes.includes(scope)))) ||
         (!entry.tokenSha256 && !entry.subject) ||
         (entry.tokenSha256 !== undefined && !/^[0-9a-f]{64}$/.test(entry.tokenSha256)) ||
         (entry.subject !== undefined && (!issuer || typeof entry.subject !== 'string' || !entry.subject))
@@ -58,7 +62,12 @@ export class Clients {
     return c.user ?? null
   }
 
-  async authenticate(header?: string): Promise<string> {
+  async authenticate(header?: string, required?: SandboxScope): Promise<string> {
+    const authorize = (owner: string, client: Client, grants?: string[]) => {
+      if (required && (!client.user || !client.scopes?.includes(required) || (grants && !grants.includes(required))))
+        throw new ApiError(403, 'insufficient-scope')
+      return owner
+    }
     const token = header?.match(/^Bearer ([^\s]{24,8192})$/i)?.[1]
     if (!token) throw new ApiError(401, 'bearer-required')
     const digest = createHash('sha256').update(token).digest()
@@ -68,7 +77,7 @@ export class Clients {
         timingSafeEqual(Buffer.from(c.tokenSha256, 'hex'), digest) &&
         this.account(owner) !== undefined
       )
-        return owner
+        return authorize(owner, c)
     }
     if (this.issuer && token.split('.').length === 3) {
       const { issuer, audience, keys } = this.issuer
@@ -81,7 +90,8 @@ export class Clients {
       const scope = verified?.payload.scope
       if (verified && typeof scope === 'string' && scope.split(' ').includes('aresclaw.run')) {
         for (const [owner, c] of this.clients) {
-          if (c.subject === verified.payload.sub && this.account(owner) !== undefined) return owner
+          if (c.subject === verified.payload.sub && this.account(owner) !== undefined)
+            return authorize(owner, c, scope.split(' '))
         }
       }
     }

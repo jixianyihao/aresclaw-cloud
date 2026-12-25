@@ -2,8 +2,10 @@ import { createHash, randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import type { AccountStore } from './accounts.js'
+import { SecretBox } from './seal.js'
+import { readUniqueCookie, type UserSession } from './sessions.js'
 
-// The grant lives only as long as the gateway session. Never serialize its credentials.
+// RPC handlers and the pool only get this capability. Its credentials are never enumerable.
 export interface WebGrant {
   readonly user: string
   accessToken(): Promise<string>
@@ -15,6 +17,20 @@ interface Authorization {
   nonce: string
   verifier: string
   expires: number
+}
+
+// Allowlist the fields carried in the sealed browser session. No ID token or DSH cookie.
+interface Credentials {
+  sub: string
+  nonce: string
+  access: string
+  refresh?: string
+  expires: number
+  revision: number
+}
+
+type Claims = Pick<UserSession, 'token' | 'user' | 'epoch' | 'createdAt' | 'expiresAt'> & {
+  credentials: Credentials
 }
 
 interface Provider {
@@ -47,7 +63,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export class WebOAuth {
-  private readonly pending = new Map<string, Authorization>()
+  private readonly box: SecretBox
+  private readonly context: string
+  private readonly credentials = new WeakMap<WebGrant, Credentials>()
+  private readonly revisions = new WeakMap<IncomingMessage, number>()
+  readonly secure: boolean
   private provider?: Promise<Provider>
   private readonly cookie: string
   private readonly redirect: string
@@ -63,7 +83,7 @@ export class WebOAuth {
     return new WebOAuth(origin, accounts, env)
   }
 
-  private constructor(origin: string | undefined, accounts: AccountStore, env: NodeJS.ProcessEnv) {
+  private constructor(origin: string | undefined, private readonly accounts: AccountStore, env: NodeJS.ProcessEnv) {
     const issuer = env.ARES_WEB_OAUTH_ISSUER
     const id = env.ARES_WEB_OAUTH_CLIENT_ID
     const secret = env.ARES_WEB_OAUTH_CLIENT_SECRET
@@ -73,12 +93,20 @@ export class WebOAuth {
     const publicUrl = endpoint(origin)
     if (publicUrl.href !== publicUrl.origin + '/' || endpoint(issuer).search) throw new Error('Invalid OAuth origin or issuer')
     this.redirect = publicUrl.origin + callbackPath
-    this.cookie = publicUrl.protocol === 'https:' ? '__Host-ac-oauth' : 'ac-oauth'
+    this.secure = publicUrl.protocol === 'https:'
+    this.cookie = this.secure ? '__Host-ac-oauth' : 'ac-oauth'
     this.issuer = issuer
     this.clientId = id
     this.basic = Buffer.from(encode(id) + ':' + encode(secret)).toString('base64')
     this.scope = env.ARES_WEB_OAUTH_SCOPE || 'openid'
     if (!this.scope.split(' ').includes('openid')) throw new Error('Web login requires the openid scope')
+    if ((env.ARES_GATEWAY_HEADLESS || env.ARES_GATEWAY_POD_IP) && (!this.secure || !env.ARES_STATE_KEY)) {
+      throw Error('Shared Web OAuth requires HTTPS and ARES_STATE_KEY')
+    }
+    // Loopback development logins must never share a key with production gateways.
+    const key = this.secure && env.ARES_STATE_KEY ? env.ARES_STATE_KEY : randomBytes(32).toString('hex')
+    this.box = new SecretBox(key, 'web-oauth')
+    this.context = JSON.stringify([this.redirect, this.issuer, this.clientId, this.scope])
     // A single issuer is pinned above. A subject from any other issuer must never match.
     const mappings = JSON.parse(env.ARES_WEB_OAUTH_USERS)
     if (!Array.isArray(mappings) || !mappings.length) throw new Error('Missing OAuth user mappings')
@@ -115,12 +143,8 @@ export class WebOAuth {
 
   async begin(res: ServerResponse) {
     const url = new URL((await this.endpoints()).authorize)
-    const now = Date.now()
-    for (const [key, flow] of this.pending) if (flow.expires <= now) this.pending.delete(key)
-    if (this.pending.size >= 2048) throw new Error('Too many pending logins')
-    const key = random()
-    const flow = { state: random(), nonce: random(), verifier: random(), expires: now + lifetime * 1000 }
-    this.pending.set(key, flow)
+    const flow = { state: random(), nonce: random(), verifier: random(), expires: Date.now() + lifetime * 1000 }
+    const key = this.box.seal(JSON.stringify(flow), 'flow:' + this.context)
     const params = {
       response_type: 'code', client_id: this.clientId, redirect_uri: this.redirect, scope: this.scope,
       state: flow.state, nonce: flow.nonce, code_challenge_method: 'S256',
@@ -136,7 +160,10 @@ export class WebOAuth {
       body: new URLSearchParams(params),
     })
     if (tokens.token_type?.toLowerCase() !== 'bearer' || typeof tokens.access_token !== 'string' ||
-        !tokens.access_token || (tokens.expires_in !== undefined && !(Number.isFinite(tokens.expires_in) && tokens.expires_in > 0))) {
+        !tokens.access_token || (tokens.refresh_token !== undefined &&
+          (typeof tokens.refresh_token !== 'string' || !tokens.refresh_token)) ||
+        (tokens.expires_in !== undefined && (typeof tokens.expires_in !== 'number' ||
+          tokens.expires_in <= 0 || !Number.isFinite(tokens.expires_in * 1000)))) {
       throw new Error('Invalid OAuth token response')
     }
     return tokens
@@ -156,44 +183,89 @@ export class WebOAuth {
   }
 
   async finish(req: IncomingMessage, url: URL) {
-    const prefix = this.cookie + '='
-    const key = req.headers.cookie?.split(';').map(c => c.trim()).find(c => c.startsWith(prefix))?.slice(prefix.length)
-    const flow = key && this.pending.get(key)
+    const key = readUniqueCookie(req, this.cookie)
+    if (!key || key.length > 4096) throw Error('Missing OAuth flow')
+    const flow: Authorization = JSON.parse(this.box.open(key, 'flow:' + this.context))
     const query = url.searchParams
-    if (!key || !flow || flow.expires <= Date.now() || query.has('error') ||
+    if (flow.expires <= Date.now() || query.has('error') ||
         query.getAll('state').length !== 1 || query.get('state') !== flow.state ||
         query.getAll('code').length !== 1 || !query.get('code') ||
-        query.getAll('iss').some(iss => iss !== this.issuer)) throw new Error('Invalid OAuth callback')
-    this.pending.delete(key)
+        query.getAll('iss').length > 1 || (query.has('iss') && query.get('iss') !== this.issuer)) {
+      throw new Error('Invalid OAuth callback')
+    }
     const tokens = await this.exchange({
       grant_type: 'authorization_code', code: query.get('code')!, redirect_uri: this.redirect, code_verifier: flow.verifier,
     })
     if (!tokens.id_token) throw new Error('Missing ID token')
     const sub = await this.subject(tokens.id_token, flow.nonce)
     const user = this.users.get(sub)
-    if (!user) throw new Error('Unmapped OAuth user')
-    return { grant: this.grant(user, sub, flow.nonce, tokens), clearCookie: this.flowCookie('', 0) }
+    if (!user || !this.accounts.has(user)) throw new Error('Unmapped OAuth user')
+    const grant = this.grant(user, {
+      sub, nonce: flow.nonce, access: tokens.access_token, refresh: tokens.refresh_token,
+      expires: Date.now() + (tokens.expires_in ?? 3600) * 1000, revision: 0,
+    })
+    return { grant, clearCookie: this.flowCookie('', 0) }
   }
 
-  private grant(user: string, sub: string, nonce: string, initial: Tokens): WebGrant {
-    let tokens = initial
-    let expires = Date.now() + (tokens.expires_in ?? 3600) * 1000
-    let pending: Promise<string> | undefined
-    const expired = () => Date.now() >= expires
-    const refresh = async () => {
-      if (!tokens.refresh_token) throw new Error('OAuth login expired')
-      const next = await this.exchange({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token })
-      if (next.id_token && await this.subject(next.id_token, nonce, true) !== sub) throw new Error('OAuth subject changed')
-      tokens = { ...next, refresh_token: next.refresh_token ?? tokens.refresh_token }
-      expires = Date.now() + (next.expires_in ?? 3600) * 1000
-      return tokens.access_token
+  sealSession({ token, user, epoch, createdAt, expiresAt, oauth }: UserSession) {
+    const credentials = oauth && this.credentials.get(oauth)
+    if (!credentials || oauth?.user !== user) throw Error('Invalid OAuth session')
+    const claims: Claims = { token, user, epoch, createdAt, expiresAt, credentials }
+    return this.box.seal(JSON.stringify(claims), 'session:' + this.context)
+  }
+
+  openSession(
+    cookie: string, now: number, ttl: number, req?: IncomingMessage, lookup?: (token: string) => UserSession | undefined,
+  ): UserSession | undefined {
+    if (cookie.length > 4096) return
+    let claims: Claims
+    try {
+      claims = JSON.parse(this.box.open(cookie, 'session:' + this.context))
+    } catch {
+      return
     }
-    return {
+    const { token, user, epoch, createdAt, expiresAt, credentials } = claims
+    if (expiresAt <= now || expiresAt > createdAt + ttl ||
+        this.users.get(credentials.sub) !== user || !this.accounts.has(user)) return
+    if (req) this.revisions.set(req, credentials.revision)
+    const cached = lookup?.(token)
+    if (cached) {
+      // Keep the grant identity used as the DSH WeakMap key, including after token rotation.
+      const current = cached.oauth && this.credentials.get(cached.oauth)
+      if (!current || cached.user !== user || current.sub !== credentials.sub) return
+      if (current.revision < credentials.revision) Object.assign(current, credentials)
+      return cached
+    }
+    return { token, user, epoch, createdAt, expiresAt, lastActiveAt: now, oauth: this.grant(user, credentials) }
+  }
+
+  needsRenewal(req: IncomingMessage, grant: WebGrant) {
+    return this.revisions.get(req) !== this.credentials.get(grant)?.revision
+  }
+
+  private grant(user: string, credentials: Credentials): WebGrant {
+    let pending: Promise<string> | undefined
+    const expired = () => Date.now() >= credentials.expires
+    const refresh = async () => {
+      if (!credentials.refresh) throw new Error('OAuth login expired')
+      const next = await this.exchange({ grant_type: 'refresh_token', refresh_token: credentials.refresh })
+      if (next.id_token && await this.subject(next.id_token, credentials.nonce, true) !== credentials.sub) {
+        throw new Error('OAuth subject changed')
+      }
+      credentials.access = next.access_token
+      credentials.refresh = next.refresh_token ?? credentials.refresh
+      credentials.expires = Date.now() + (next.expires_in ?? 3600) * 1000
+      credentials.revision++
+      return credentials.access
+    }
+    const grant: WebGrant = {
       user, expired,
       accessToken: async () => {
-        if (!expired()) return tokens.access_token
+        if (!expired()) return credentials.access
         return pending ??= refresh().finally(() => { pending = undefined })
       },
     }
+    this.credentials.set(grant, credentials)
+    return grant
   }
 }

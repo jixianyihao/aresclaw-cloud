@@ -11,15 +11,19 @@ import { createZstdCompress, createZstdDecompress } from 'node:zlib'
 
 // The same filter controls periodic sync and the exact list passed to tar.
 // A dependency inside profiles can itself be named "tmp" or "cache".
+const workspaceLimit = 100 * 1024 * 1024
 function shouldExclude(relPath, isWorkspace) {
+  if (!isWorkspace && (relPath === 'profiles' || relPath.startsWith('profiles/'))) return false
   const name = path.basename(relPath)
   if (name.endsWith('.sock') || name.endsWith('.pid')) return true
-  if (isWorkspace) return ['node_modules', '.venv', '__pycache__', '.cache'].includes(name)
-  if (relPath === 'profiles' || relPath.startsWith('profiles/')) return false
+  if (isWorkspace) return ['node_modules', '.venv', '__pycache__', 'target', 'dist', '.cache', '.npm', '.pnpm-store'].includes(name)
+    || relPath === '.local/share/uv'
+  // Projection records are a rebuildable copy of conversation content.
+  if (relPath === 'storages/session_projcache' || relPath === '.credentials.yaml') return true
   return name === 'cache' || name === 'tmp' || name.startsWith('.tmp') || name.endsWith('.lock')
 }
 
-async function walkFingerprint(rootDir, isWorkspace, hasher, label) {
+async function walkFingerprint(rootDir, isWorkspace, hasher, label, oversizedFiles) {
   const target = createHash('sha256')
   let entries = 0
   function add(line, metadata) {
@@ -58,6 +62,10 @@ async function walkFingerprint(rootDir, isWorkspace, hasher, label) {
         add(`${label}:D:${childRel}`, ['D',childRel,st.mode])
         await walk(childRel)
       } else if (st.isFile()) {
+        if (isWorkspace && st.size > workspaceLimit) {
+          if (oversizedFiles.length < 20) oversizedFiles.push({ path: childRel, size: st.size })
+          continue
+        }
         add(`${label}:F:${childRel}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`,
           ['F',childRel,st.size,st.mtimeMs,st.ctimeMs,st.mode,st.ino])
       } else if (st.isSymbolicLink()) {
@@ -70,24 +78,31 @@ async function walkFingerprint(rootDir, isWorkspace, hasher, label) {
   return { entries, digest: target.digest('hex') }
 }
 
-async function* tarEntries(rootDir, isWorkspace, rel = '') {
+async function* tarEntries(rootDir, isWorkspace, rel = '', sessionPersist = true) {
   const items = await fsp.readdir(path.join(rootDir, rel), { withFileTypes: true })
   for (const item of items) {
     const child = path.posix.join(rel, item.name)
     if (shouldExclude(child, isWorkspace)) continue
+    if (!sessionPersist && (child === 'sessions' || child === 'attachments')) continue
     if (item.isSymbolicLink()) {
       const target = await fsp.readlink(path.join(rootDir, child))
       const resolved = path.posix.normalize(path.posix.join(rel, target.replaceAll('\\','/')))
       if (!target || path.win32.parse(target).root || resolved === '..' || resolved.startsWith('../')) continue
     } else if (!item.isDirectory() && !item.isFile()) {
       continue
+    } else if (isWorkspace && item.isFile() && (await fsp.lstat(path.join(rootDir, child))).size > workspaceLimit) {
+      continue
     }
     yield `./${child}\0`
-    if (item.isDirectory()) yield* tarEntries(rootDir, isWorkspace, child)
+    if (item.isDirectory()) yield* tarEntries(rootDir, isWorkspace, child, sessionPersist)
   }
 }
 
 export async function exportTarZstd(res, targetDir, isWorkspace) {
+  return writeTarZstd(res, targetDir, tarEntries(targetDir, isWorkspace))
+}
+
+async function writeTarZstd(res, targetDir, names) {
   const args = ['-C', targetDir, '--no-recursion', '-cf', '-', '--null', '-T', '-']
   const env = { ...process.env, COPYFILE_DISABLE: '1' }
   const tarProc = spawn('tar', args, { env, stdio: ['pipe', 'pipe', 'pipe'] })
@@ -105,10 +120,44 @@ export async function exportTarZstd(res, targetDir, isWorkspace) {
 
   const zstd = createZstdCompress()
   await Promise.all([
-    pipeline(Readable.from(tarEntries(targetDir, isWorkspace)), tarProc.stdin),
+    pipeline(Readable.from(names), tarProc.stdin),
     pipeline(tarProc.stdout, zstd, res),
     tarDone,
   ])
+}
+
+// Called by envd in a private temporary directory. Send only metadata to the
+// signer. Session directories keep their paths relative to DSH_HOME.
+export async function exportStateParts(dir, dshHome, sessionPersist, maxArchiveBytes) {
+  const groups = new Map([[undefined, []]])
+  for await (const name of tarEntries(dshHome, false, '', sessionPersist)) {
+    const rel = name.slice(2, -1)
+    let id
+    if (rel === 'attachments' || rel.startsWith('attachments/')) {
+      id = '_attachments'
+    } else if (!rel.startsWith('profiles/') && /(?:^|\/)sessions(?:\/|$)/.test(rel)) {
+      if (!sessionPersist) continue
+      id = rel.match(/(?:^|\/)sessions\/[^/]+\/([^/]+)\//)?.[1]
+      if (!id) continue
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id) || id === '_attachments') throw new Error('Invalid session directory')
+    }
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push(name)
+  }
+  const parts = []
+  let total = 0
+  for (const [sessionId, names] of groups) {
+    const name = sessionId ? `s-${sessionId}.tar.zst` : 'profile.tar.zst'
+    const file = path.join(dir, name)
+    await writeTarZstd(fs.createWriteStream(file, { flags: 'wx', mode: 0o600 }), dshHome, names)
+    const bytes = (await fsp.stat(file)).size
+    total += bytes
+    if (total > maxArchiveBytes) throw new Error('DSH state exceeds maximum allowed size')
+    const hash = createHash('sha256')
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
+    parts.push({ name, sessionId, bytes, sha256: hash.digest('hex') })
+  }
+  return parts
 }
 
 function readTarString(buf, offset, length) {
@@ -276,10 +325,12 @@ export async function importTarZstd(req, destDir, clean, maxArchiveBytes) {
 
 export async function fingerprint(workDir, dshHome) {
   const hash = createHash('sha256')
-  const workspace = await walkFingerprint(workDir, true, hash, 'W')
+  const oversizedFiles = []
+  const workspace = await walkFingerprint(workDir, true, hash, 'W', oversizedFiles)
   const dsh = await walkFingerprint(dshHome, false, hash, 'D')
   return {
     fingerprint: hash.digest('hex'), workEntries: workspace.entries, dshEntries: dsh.entries,
     workspaceFingerprint: workspace.digest, dshFingerprint: dsh.digest,
+    ...(oversizedFiles.length ? { oversizedFiles } : {}),
   }
 }

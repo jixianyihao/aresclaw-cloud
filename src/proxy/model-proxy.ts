@@ -1,6 +1,6 @@
 import http from 'node:http'
 import https from 'node:https'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 
 interface TokenBinding {
@@ -59,8 +59,12 @@ export class ModelProxy {
     return [...this.providers.keys()]
   }
 
-  issueToken(user: string, sandboxId: string): string {
-    const token = `ac_mp_${randomBytes(24).toString('hex')}`
+  issueToken(user: string, sandboxId: string, relaySecret?: string): string {
+    // Rebuild only the VM-scoped proxy credential after a gateway handoff.
+    const key = relaySecret
+      ? createHmac('sha256', relaySecret).update(JSON.stringify(['ac-model-v1', user, sandboxId])).digest('hex').slice(0, 48)
+      : randomBytes(24).toString('hex')
+    const token = 'ac_mp_' + key
     this.tokens.set(token, { user, sandboxId, tokenBuf: Buffer.from(token, 'utf8') })
     return token
   }

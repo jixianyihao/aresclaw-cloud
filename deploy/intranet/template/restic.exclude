@@ -1,0 +1,5 @@
+/workspace/project/**/node_modules
+/workspace/project/**/.venv
+/workspace/project/**/__pycache__
+/workspace/project/**/target
+/workspace/project/**/dist

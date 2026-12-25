@@ -1,5 +1,7 @@
 # AresClaw 内网开发环境 V2 安装与交接
 
+本文适用于单节点开发环境。采用外置 PostgreSQL、Redis Sentinel、S3 与独立双池的 Final v1.2 环境，请从[生产部署](production/README.md)进入，按[现场验收](acceptance/README.md)验证。
+
 从 Git 拉取源码时先按 [内网构建说明](FROM-GIT.md) 准备好本地构建目录。已有完整离线包则直接从下方开始。
 
 按现有 K8s 集群加独立 Linux x86_64 计算机准备。目标为一套全新的开发环境。所有命令按顺序从解压后的包根目录执行。无需从 GitHub 取代码，也无需在内网访问公网 npm 或镜像仓库。

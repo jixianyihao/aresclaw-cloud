@@ -39,6 +39,15 @@ const server = http.createServer(async (req, res) => {
 })
 
 function receive(frame) {
+  if (frame.sync) {
+    // No model POST is safe to replay across an owner change. Fail interrupted callers explicitly.
+    for (const res of requests.values()) {
+      if (res.headersSent) res.destroy()
+      else res.writeHead(502).end()
+    }
+    requests.clear()
+    return send({ sync: frame.sync, lastId: nextId, port: server.address().port })
+  }
   const res = requests.get(frame.id)
   if (!res) return // The caller may have cancelled while a response was in flight.
   if (frame.status) {

@@ -1,0 +1,321 @@
+#!/usr/bin/python3 -I
+"""Root-only CubeSandbox helper. One request line on envd stdin, no public listener."""
+import base64
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+RUN = Path("/run/ac-backupd")
+CACHE = Path("/tmp/restic-cache")
+WORK = Path("/workspace/project")
+DSH = Path("/home/user/.dsh-cloud")
+EXCLUDES = Path("/etc/aresclaw/restic.exclude")
+HELPER = "/usr/local/bin/ac-backupd"
+ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "GOMAXPROCS": "2"}
+IGNORE = {"node_modules", ".venv", "__pycache__", "target", "dist"}
+SNAPSHOT = re.compile("[0-9a-f]{64}")
+INTERVAL = 45
+FLUSH_SECONDS = 3.8
+
+
+def check(condition):
+    if not condition:
+        raise ValueError("invalid backup operation")
+
+
+def private_directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    check(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700)
+
+
+def user_directory(path):
+    info = path.lstat()
+    check(path.resolve() == path and stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 1000)
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError()
+    return seconds
+
+
+@contextmanager
+def lock(name, deadline):
+    import fcntl
+    with (RUN / name).open("a") as fd:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(remaining(deadline), 0.05))
+        yield fd
+
+
+def state():
+    try:
+        return json.loads((RUN / "state").read_bytes())
+    except FileNotFoundError:
+        return {}
+
+
+def save(config):
+    # Called under control.lock. The directory is root-only and umask is 077.
+    tmp = RUN / "next"
+    tmp.write_text(json.dumps(config))
+    tmp.replace(RUN / "state")
+
+
+def validate(request):
+    epoch = request["epoch"]
+    check(re.fullmatch(r"[0-9]{1,19}", epoch) and int(epoch) <= 9223372036854775807)
+    if request["action"] == "stop":
+        return
+    check(request["password"] and type(request["sessionPersist"]) is bool)
+    url = request["repository"]
+    check(url.startswith("rest:https://"))
+    repo = urlsplit(url[5:])
+    check(repo.hostname and repo.username == "epoch-" + epoch and repo.password)
+    check(re.fullmatch(r"/[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}/", repo.path) and not repo.query and not repo.fragment)
+    # The proxy validates the signature. Locally use exp only to evict expired secrets.
+    claims = json.loads(base64.urlsafe_b64decode(repo.password.split(".")[1] + "=="))
+    request["expires"] = int(claims["exp"])
+    check(request["expires"] > time.time())
+
+
+def restic(config, args, deadline):
+    private_directory(CACHE)
+    env = dict(ENV, RESTIC_REPOSITORY=config["repository"], RESTIC_PASSWORD=config["password"])
+    # Never relay output or errors containing a repo URL, a file name or a token.
+    return subprocess.run(
+        ["restic", "--cache-dir", str(CACHE), "--json", *args], cwd="/", env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        check=True, timeout=remaining(deadline),
+    ).stdout
+
+
+def excluded(config):
+    paths = [".credentials.yaml", "storages/session_projcache"]
+    if not config["sessionPersist"]:
+        paths.extend(["sessions", "attachments"])
+    return paths
+
+
+def restore(config, deadline):
+    snapshot = config["snapshotId"]
+    check(SNAPSHOT.fullmatch(snapshot))
+    for root in (WORK, DSH):
+        user_directory(root)
+        check(not any(root.iterdir()))
+    # Restore before DSH or any user code starts. Do not merge into a live tree
+    # or let a stored symlink direct writes into the existing guest filesystem.
+    with tempfile.TemporaryDirectory(dir="/", prefix=".ac-restore-") as tmp:
+        restic(config, ["restore", snapshot, "--target", tmp, "--include", str(WORK),
+                        "--include", str(DSH)], deadline)
+        staged = [Path(tmp) / root.relative_to("/") for root in (WORK, DSH)]
+        for directory in staged:
+            user_directory(directory)
+            directory.chmod(0o700)
+        for i, path in enumerate(excluded(config)):
+            item = staged[1] / path
+            check(item.parent.resolve().is_relative_to(staged[1]))
+            if item.is_symlink() or item.exists():
+                item.rename(Path(tmp) / ("discard-" + str(i)))
+        for directory, target in zip(staged, (WORK, DSH)):
+            directory.replace(target)  # only succeeds if the destination is empty
+
+
+def large_files(deadline):
+    # fwalk never follows user symlinks. Ignore dependency trees before stat.
+    for folder, dirs, files, fd in os.fwalk(WORK, follow_symlinks=False):
+        remaining(deadline)
+        dirs[:] = [name for name in dirs if name not in IGNORE]
+        for name in files:
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_size > 100 * 1024 * 1024:
+                yield os.path.join(folder, name)
+
+
+def backup(config, deadline, forced):
+    for root in (WORK, DSH):
+        user_directory(root)
+    args = ["backup", "--host", "workspace", "--one-file-system", "--no-scan", "--exclude-file", str(EXCLUDES)]
+    if not forced:
+        args.append("--skip-if-unchanged")
+    for path in excluded(config):
+        args.extend(["--exclude", str(DSH / path)])
+    large = list(large_files(deadline))
+    # A global size filter would silently drop large personal plugin binaries.
+    # Use literal workspace exclusions whenever profiles are present.
+    if (DSH / "profiles").exists():
+        for path in large:
+            args.extend(["--exclude", re.sub(r"([\\*?\[])", r"\\\1", path)])
+    else:
+        args.extend(["--exclude-larger-than", "100M"])
+    output = restic(config, [*args, str(WORK), str(DSH)], deadline)
+    summary = json.loads(output.splitlines()[-1])
+    snapshot = summary.get("snapshot_id")
+    check(summary["message_type"] == "summary" and
+          ((not forced and not snapshot) or SNAPSHOT.fullmatch(snapshot)))
+    (RUN / "last").touch()
+    return {"snapshotId": snapshot, "skippedLargeFiles": len(large)}
+
+
+def background(deadline, flush=False):
+    with lock("job.lock", deadline):
+        config = state()
+        if not config.get("repository") or config["expires"] <= time.time():
+            return {}
+        last = RUN / "last"
+        if last.exists() and time.time() - last.stat().st_mtime < (5 if flush else INTERVAL):
+            return {}
+        return backup(config, deadline, False)
+
+
+def timeout(*_):
+    raise TimeoutError()
+
+
+def flush_deadline():
+    # preStop may be followed by SIGTERM. Both share the original budget.
+    now = time.monotonic()
+    with lock("control.lock", now + FLUSH_SECONDS):
+        path = RUN / "flush"
+        started = float(path.read_text()) if path.exists() else 0
+        if not started or now - started >= 5:
+            path.write_text(str(now))
+            started = now
+        return started + FLUSH_SECONDS
+
+
+def daemon():
+    # daemon.lock is inherited from start_daemon. A second lock covers only
+    # restic I/O so renewal can proceed during a multi-minute operation.
+    stopping = None
+
+    def terminate(*_):
+        nonlocal stopping
+        if stopping is not None:
+            return
+        stopping = time.monotonic() + FLUSH_SECONDS
+        # Interrupt an outstanding restic operation within the shutdown budget.
+        signal.setitimer(signal.ITIMER_REAL, FLUSH_SECONDS)
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGALRM, timeout)
+    next_run = time.monotonic() + INTERVAL
+    while not stopping:
+        with lock("control.lock", time.monotonic() + 5):
+            config = state()
+            if not config.get("repository"):
+                return
+            if config["expires"] <= time.time():
+                save({"epoch": config["epoch"], "expired": True})
+                return
+        if time.monotonic() >= next_run:
+            try:
+                background(time.monotonic() + 270)
+            except Exception:
+                # Retry at the normal cadence. Explicit gateway snapshots
+                # always propagate failures and prevent premature recycling.
+                pass
+            next_run = time.monotonic() + INTERVAL
+        time.sleep(0.5)
+    background(min(stopping, flush_deadline()), True)
+
+
+def start_daemon():
+    import fcntl
+    with (RUN / "daemon.lock").open("a") as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        subprocess.Popen(
+            ["/usr/bin/python3", "-I", HELPER, "daemon"], start_new_session=True,
+            pass_fds=(owner.fileno(),), cwd="/", env=ENV, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
+def control(request):
+    validate(request)
+    action, epoch = request["action"], request["epoch"]
+    deadline = time.monotonic() + 280
+    with lock("control.lock", deadline):
+        current = state()
+        check(int(epoch) >= int(current.get("epoch", "-1")))
+        if action == "stop":
+            save({"epoch": epoch, "stopped": True})
+        elif action in ("start", "refresh"):
+            if action == "refresh" and not (current.get("repository") or current.get("expired")):
+                # A racing heartbeat cannot re-enable a stopped daemon or back
+                # up an empty guest during init/restore.
+                return {}
+            start_daemon()
+            save(request)
+            return {}
+        else:
+            check(action in ("init", "restore", "snapshot"))
+            check(action == "snapshot" or not current.get("repository"))
+            if epoch != current.get("epoch"):
+                save({"epoch": epoch})
+    if action == "stop":
+        # No credentials are needed for disable, even if signing is unavailable.
+        with lock("daemon.lock", deadline), lock("job.lock", deadline):
+            return {}
+    with lock("job.lock", deadline):
+        current = state()
+        check(current.get("epoch") == epoch)
+        if action == "snapshot":
+            check(not current.get("stopped"))
+            return backup(request, deadline, True)
+        if action == "restore":
+            restore(request, deadline)
+        else:
+            restic(request, ["init"], deadline)
+        return {}
+
+
+def main():
+    check(os.geteuid() == 0)
+    os.umask(0o077)
+    private_directory(RUN)
+    if sys.argv[1:] == ["daemon"]:
+        daemon()
+        return
+    if sys.argv[1:] == ["flush"]:
+        deadline = flush_deadline()
+        signal.signal(signal.SIGALRM, timeout)
+        signal.setitimer(signal.ITIMER_REAL, remaining(deadline))
+        result = background(deadline, True)
+    else:
+        check(len(sys.argv) == 1)
+        signal.alarm(15)
+        line = sys.stdin.buffer.readline(16385)
+        signal.alarm(0)
+        check(len(line) <= 16384 and line.endswith(b"\n"))
+        result = control(json.loads(line))
+    print(json.dumps(dict(ok=True, **result)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        print('{"ok":false}')
+        sys.exit(1)

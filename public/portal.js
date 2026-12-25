@@ -57,6 +57,7 @@ let selectedSessionId = null
 let busyAction = false
 let navigating = false
 let prepareAssets = false
+let workspacePolicy
 
 function esc(value) {
   return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
@@ -101,6 +102,76 @@ async function api(path, options = {}) {
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status })
   return data
 }
+
+const policyPath = '/_ac/api/workspace/policy'
+const actionErrors = {
+  'workspace-busy': '沙盒暂时无法切换设置，请在唤醒后或任务结束后重试。',
+  'workspace-backup-unavailable': '工作区备份服务尚未配置，无法启用备份。',
+  'workspace-pause-unavailable': '无法恢复原沙盒。为保留未备份文件，请稍后重试。',
+  'sandbox-quota-exceeded': '沙盒配额已用完，请释放其他实例后重试。',
+  'workspace-restore-limit': '同时恢复的工作区过多，请稍后重试。',
+}
+
+function updatePolicyHint() {
+  const pause = el('policyMode').value === 'pause'
+  const backup = el('policyBackup').checked
+  const hint = backup
+    ? (pause ? '暂停满 24 小时后销毁，下次从备份恢复。' : '') + '超过 100 MiB 的文件会跳过备份。'
+    : (pause ? '暂停后只能在原节点唤醒。若资源不足，请稍后重试。' : '销毁后，未备份的工作区文件将丢失。')
+  el('policyHint').textContent = hint
+}
+
+function renderPolicy(policy) {
+  workspacePolicy = policy
+  el('policyTab').classList.remove('hidden')
+  el('policyMode').value = policy.mode
+  el('policyBackup').checked = policy.backupEnabled
+  el('policySessions').checked = policy.sessionPersist
+  const warning = el('policyWarning')
+  warning.classList.toggle('hidden', policy.backupEnabled || policy.idlePolicy !== 'kill')
+  warning.textContent = (policy.ephemeral ? '每轮对话结束' : '空闲 30 分钟') +
+    '后沙盒会自动销毁，工作区文件不会保留。可在「工作区设置」中开启备份。'
+  el('syncBtn').textContent = policy.backupEnabled ? '立即保存' : policy.sessionPersist ? '保存配置和会话' : '保存配置'
+  el('sleepBtn').textContent = policy.mode === 'pause' ? '暂停沙盒' : '销毁沙盒'
+  updatePolicyHint()
+}
+
+async function loadPolicy() {
+  try {
+    renderPolicy(await api(policyPath))
+  } catch (err) {
+    if (err.status !== 404) throw err
+    workspacePolicy = null
+  }
+}
+
+el('policyMode').addEventListener('change', () => {
+  const mode = el('policyMode').value
+  el('policyBackup').checked = mode === workspacePolicy.mode ? workspacePolicy.backupEnabled : mode !== 'ephemeral'
+  updatePolicyHint()
+})
+el('policyBackup').addEventListener('change', updatePolicyHint)
+el('policyForm').addEventListener('submit', (event) => {
+  event.preventDefault()
+  if (!workspacePolicy || busyAction) return
+  const mode = el('policyMode').value
+  const backupEnabled = el('policyBackup').checked
+  const sessionPersist = el('policySessions').checked
+  const confirmDataLoss = !backupEnabled && (mode === 'ephemeral' || mode === 'kill')
+  if (confirmDataLoss && !window.confirm('该模式会自动销毁沙盒。未备份的工作区文件将丢失，确认应用？')) return
+  const body = JSON.stringify({ mode, backupEnabled, sessionPersist, confirmDataLoss, expectedVersion: workspacePolicy.version })
+  void runAction('正在应用工作区设置…', async () => {
+    try {
+      renderPolicy(await api(policyPath, { method: 'POST', body }))
+      showAlert('工作区设置已应用。')
+    } catch (err) {
+      if (err.message === 'workspace-policy-conflict') {
+        renderPolicy(await api(policyPath))
+        showAlert('设置已被其他页面修改。已加载最新设置，请核对后重试。', 'error-bar')
+      } else throw err
+    }
+  })
+})
 
 function renderFiles() {
   const showDot = el('showDotfiles').checked
@@ -211,6 +282,10 @@ async function refresh() {
   if (sb.syncError) {
     showAlert(`最近一次存档失败，已阻止销毁沙盒以防丢数据：${sb.syncError}`, 'error-bar')
   }
+  const large = el('largeFileWarning')
+  large.classList.toggle('hidden', !(sb.skippedLargeFiles > 0))
+  large.textContent = sb.skippedLargeFiles > 0
+    ? `最近一次备份跳过了 ${sb.skippedLargeFiles} 个超过 100 MiB 的文件，请在销毁沙盒前另行保存。` : ''
 
   const sessionList = el('sessionList')
   const sessions = state.sessions || []
@@ -260,14 +335,16 @@ async function runAction(label, fn) {
   el('wakeBtn').disabled = true
   el('syncBtn').disabled = true
   el('sleepBtn').disabled = true
+  el('policySave').disabled = true
   showAlert(label)
   try {
     await fn()
   } catch (err) {
-    showAlert(`操作失败：${err.message}`, 'error-bar')
+    showAlert(actionErrors[err.message] || `操作失败：${err.message}`, 'error-bar')
   } finally {
     busyAction = false
     el('wakeBtn').disabled = false
+    el('policySave').disabled = false
     if (!navigating) await refresh().catch(() => {})
   }
 }
@@ -289,15 +366,31 @@ el('wakeBtn').addEventListener('click', () => {
 })
 
 el('syncBtn').addEventListener('click', () => {
-  void runAction('正在将工作区与会话同步至持久化存储...', async () => {
+  void runAction('正在保存…', async () => {
     const res = await api('/_ac/api/sync', { method: 'POST' })
+    if (workspacePolicy && !workspacePolicy.backupEnabled) {
+      return showAlert(workspacePolicy.sessionPersist ? '已保存配置和会话，工作区文件未备份。' : '已保存配置，工作区文件未备份。')
+    }
     showAlert(`保存完成：版本 v${res.revision}（${res.fileCount} 个文件，${res.sessionCount} 个会话）`)
   })
 })
 
 el('sleepBtn').addEventListener('click', () => {
-  void runAction('正在保存工作区并休眠…', async () => {
+  void runAction('正在处理沙盒…', async () => {
+    // A second tab may have changed "pause" to "destroy" since this page opened.
+    if (workspacePolicy !== null) {
+      const latest = await api(policyPath)
+      if (latest.version !== workspacePolicy?.version) {
+        renderPolicy(latest)
+        return showAlert('工作区设置已更新，请核对后重新操作。', 'error-bar')
+      }
+      if (!latest.backupEnabled && latest.mode !== 'pause' &&
+        !window.confirm('未备份的工作区文件将丢失，确认销毁沙盒？')) return clearAlert()
+    }
     const res = await api('/_ac/api/sleep', { method: 'POST' })
+    if (workspacePolicy) {
+      return showAlert(res.state === 'paused' ? '原沙盒已暂停，可在原节点唤醒。' : '沙盒已销毁。')
+    }
     showAlert(res.state === 'paused'
       ? `原沙盒已暂停，工作区已保存至 v${res.revision}。唤醒后可继续对话。`
       : `已安全休眠，存档版本 v${res.revision}，当前零算力消耗。`)
@@ -311,12 +404,13 @@ for (const tab of document.querySelectorAll('.tab')) {
     clearAlert()
     const target = tab.dataset.tab
     for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t === tab)
-    for (const panel of ['sessions', 'files', 'events']) {
+    for (const panel of ['sessions', 'files', 'events', 'policy']) {
       el(`tab-${panel}`).classList.toggle('hidden', panel !== target)
     }
   })
 }
 
+void loadPolicy().catch(() => showAlert('工作区设置加载失败，请刷新页面重试。', 'error-bar'))
 void refresh().catch((err) => showAlert(`加载失败：${err.message}`, 'error-bar'))
 setInterval(() => {
   if (!busyAction) void refresh().catch(() => {})

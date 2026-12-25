@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Sandbox } from 'e2b'
+import { tryUploadUserState } from '../storage/presign-envd.js'
+import type { StorageBackend, UserManifest } from '../storage/types.js'
 import type { ArchiveTarget, GuestControl, SandboxHandle } from './types.js'
 
 export const DSH_PORT = 3081
@@ -38,13 +40,16 @@ export class EnvdControl implements GuestControl {
   }
 
   /** Never launch a second DSH over a VM whose first DSH may still be running. */
-  async rejoin(handle: SandboxHandle, sandbox: Sandbox, dshPid: number, launchPath: string): Promise<void> {
+  async rejoin(handle: SandboxHandle, sandbox: Sandbox, dshPid: number, launchPath: string,
+    envs: Record<string, string> = {}, modelPid?: number): Promise<void> {
     const processes = await sandbox.commands.list({ requestTimeoutMs: 10_000 })
     if (!processes.some(p => p.pid === dshPid && [p.cmd, ...p.args].some(arg => arg.includes(DSH)))) {
       throw Error('Cannot verify suspended DSH process')
     }
+    if (modelPid && !processes.some(p => p.pid === modelPid &&
+        p.args.some(arg => arg.includes('data:text/javascript;base64,')))) throw Error('Cannot verify model listener')
     this.instances.set(handle, {
-      sandbox, envs: {}, pid: dshPid,
+      sandbox, envs, pid: dshPid,
       running: Promise.resolve({ ready: true, dshPid, launchPath }),
     })
   }
@@ -95,7 +100,8 @@ export class EnvdControl implements GuestControl {
       'fi',
       `exec ${cleanEnv} PATH=/opt/node/bin:/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin CI=1 NO_COLOR=1 DSH_TELEMETRY_DISABLED=1 DSH_PERMISSION_MODE=danger-full-access` +
         ' COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0' +
-        ' DSH_HOME=/home/user/.dsh-cloud NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/e2b-ca.crt' +
+        ' DSH_HOME=/home/user/.dsh-cloud NODE_EXTRA_CA_CERTS=' +
+        (handle.provider === 'cubesandbox' ? '/etc/ssl/certs/ca-certificates.crt' : '/usr/local/share/ca-certificates/e2b-ca.crt') +
         ` NODE_COMPILE_CACHE=/opt/dsh-compile ${keys} ${NODE} ${DSH} --profile web` +
         ` --patch ${patch} --no-open --host "$ip" --port ${DSH_PORT} --trusted-host ${host}`,
     ].join('\n')
@@ -166,7 +172,7 @@ ARES_STOP`, { ...guest, timeoutMs: 15_000 })
   private async execute(handle: SandboxHandle, action: string): Promise<string> {
     const { sandbox } = this.instance(handle)
     const cmd = `umask 077
-exec ${cleanEnv} ${NODE} --input-type=module - <<'ARES_ARCHIVE'
+exec ${cleanEnv} ${NODE} --use-system-ca --input-type=module - <<'ARES_ARCHIVE'
 ${this.archiveModule}
 ${action}
 ARES_ARCHIVE`
@@ -188,6 +194,7 @@ ARES_ARCHIVE`
     return {
       fingerprint: String(value.fingerprint), workEntries: Number(value.workEntries), dshEntries: Number(value.dshEntries),
       workspaceFingerprint: valid(value.workspaceFingerprint) ? value.workspaceFingerprint : undefined,
+      oversizedFiles: Array.isArray(value.oversizedFiles) ? value.oversizedFiles.slice(0, 20) : undefined,
       dshFingerprint: valid(value.dshFingerprint) ? value.dshFingerprint : undefined,
     }
   }
@@ -197,6 +204,14 @@ ARES_ARCHIVE`
     if (size > this.maxArchiveBytes) {
       throw new Error(`${target} archive ${size} bytes exceeds ARES_MAX_ARCHIVE_BYTES=${this.maxArchiveBytes}`)
     }
+  }
+
+  uploadUserState(handle: SandboxHandle, storage: StorageBackend, version: string, sessionPersist: boolean,
+    previous?: UserManifest | null) {
+    return tryUploadUserState(
+      this.instance(handle).sandbox, action => this.execute(handle, action), handle.dshHome,
+      this.maxArchiveBytes, storage, handle.user, version, sessionPersist, previous,
+    )
   }
 
   async exportArchive(handle: SandboxHandle, target: ArchiveTarget): Promise<Buffer> {

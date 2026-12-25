@@ -1,9 +1,14 @@
 import { randomBytes } from 'node:crypto'
-import type { IncomingMessage } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Database } from '../agent/db.js'
 import type { AccountStore } from './accounts.js'
 import { digestToken, PasswordSessionDb } from './session-db.js'
-import type { WebGrant } from './web-oauth.js'
+import type { WebGrant, WebOAuth } from './web-oauth.js'
+
+export function readUniqueCookie(req: IncomingMessage, name: string): string | undefined {
+  const matches = req.headers.cookie?.split(';').map(c => c.trim()).filter(c => c.startsWith(name + '='))
+  return matches?.length === 1 ? matches[0]!.slice(name.length + 1) : undefined
+}
 
 export interface UserSession {
   token: string
@@ -23,8 +28,10 @@ interface FailureWindow {
 export class SessionStore {
   private sessions = new Map<string, UserSession>()
   private passwords?: PasswordSessionDb
+  private oauth?: WebOAuth
+  private readonly revoked = new Map<string, number>()
   private readonly failures = new Map<string, FailureWindow>()
-  private readonly ttlMs: number
+  private ttlMs: number
   private readonly clock: () => number
   readonly cookieName: string
   readonly cookieSecure: boolean
@@ -36,9 +43,17 @@ export class SessionStore {
     this.clock = options.clock ?? Date.now
   }
 
+  useWebOAuth(oauth: WebOAuth) {
+    if (oauth.secure !== this.cookieSecure || this.passwords || (this.oauth && this.oauth !== oauth)) {
+      throw Error('Incompatible Web OAuth session configuration')
+    }
+    this.oauth = oauth
+    this.ttlMs = Math.min(this.ttlMs, 8 * 3600_000)
+  }
+
   /** Call once at startup before listening. Password changes and deleted accounts invalidate old cookies. */
   async restorePasswords(db: Database, accounts: AccountStore, bindingKey: string, disabled = false) {
-    if (this.sessions.size || this.passwords) throw Error('Session store already in use')
+    if (this.sessions.size || this.passwords || (this.oauth && !disabled)) throw Error('Session store already in use')
     const persistence = new PasswordSessionDb(db, accounts, bindingKey, this.cookieName)
     this.sessions = await persistence.load(this.clock(), this.ttlMs, disabled)
     if (!disabled) this.passwords = persistence
@@ -80,7 +95,14 @@ export class SessionStore {
 
   create(user: string, existingToken?: string): UserSession {
     const session = this.issue(user)
-    if (existingToken) this.sessions.delete(digestToken(existingToken))
+    if (existingToken) {
+      if (this.oauth) {
+        const old = this.oauth.openSession(existingToken, this.clock(), this.ttlMs)
+        if (old) this.forgetOAuth(old)
+      } else {
+        this.sessions.delete(digestToken(existingToken))
+      }
+    }
     this.sessions.set(digestToken(session.token), session)
     return session
   }
@@ -121,24 +143,63 @@ export class SessionStore {
   }
 
   getFromRequest(req: IncomingMessage): UserSession | undefined {
-    return this.getByToken(this.readCookie(req))
+    const value = this.readCookie(req)
+    if (!value || !this.oauth) return this.getByToken(value)
+    const session = this.oauth.openSession(value, this.clock(), this.ttlMs, req, token => this.getByToken(token))
+    if (!session) return
+    const hash = digestToken(session.token)
+    if (this.revoked.has(hash)) return
+    this.sessions.set(hash, session)
+    return session
+  }
+
+  /** In a fleet, the login may have been issued, rotated or revoked on another replica. */
+  async getSharedSession(req: IncomingMessage): Promise<UserSession | undefined> {
+    if (!this.passwords) return this.getFromRequest(req)
+    const token = this.readCookie(req)
+    if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return
+    const hash = digestToken(token)
+    const session = await this.passwords.find(hash, this.clock(), this.ttlMs)
+    if (!session || session.expiresAt <= this.clock()) {
+      this.sessions.delete(hash)
+      return
+    }
+    session.token = token
+    session.lastActiveAt = this.sessions.get(hash)?.lastActiveAt ?? this.clock()
+    this.sessions.set(hash, session)
+    return session
   }
 
   readCookie(req: IncomingMessage): string | undefined {
-    const header = req.headers.cookie
-    if (!header) return undefined
-    const prefix = `${this.cookieName}=`
-    for (const part of header.split(';')) {
-      const trimmed = part.trim()
-      if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length)
+    return readUniqueCookie(req, this.cookieName)
+  }
+
+  async refreshOAuth(session: UserSession, req: IncomingMessage, res: ServerResponse) {
+    const grant = session.oauth
+    if (!grant) return
+    if (grant.expired()) await grant.accessToken()
+    if (this.oauth?.needsRenewal(req, grant)) {
+      // Include a rotated refresh token without extending the original login deadline.
+      res.setHeader('set-cookie', this.buildSetCookie(session.token))
     }
-    return undefined
   }
 
   buildSetCookie(token: string): string {
-    const maxAge = Math.max(0, Math.floor(this.ttlMs / 1000))
-    const attrs = `${this.cookieName}=${token}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax`
-    return this.cookieSecure ? `${attrs}; Secure` : attrs
+    let value = token
+    let maxAge = Math.floor(this.ttlMs / 1000)
+    if (this.oauth) {
+      const session = this.getByToken(token)
+      if (!session) throw Error('Invalid Web OAuth session')
+      maxAge = Math.ceil((session.expiresAt - this.clock()) / 1000)
+      value = this.oauth.sealSession(session)
+    }
+    const attrs = `${this.cookieName}=${value}; Max-Age=${Math.max(0, maxAge)}; Path=/; HttpOnly; SameSite=Lax`
+    const cookie = this.cookieSecure ? `${attrs}; Secure` : attrs
+    if (this.oauth && cookie.length > 4096) {
+      this.sessions.delete(digestToken(token))
+      throw Error('Web OAuth session exceeds browser cookie limit')
+    }
+    return cookie
   }
 
   buildClearCookie(): string {
@@ -151,8 +212,16 @@ export class SessionStore {
     const hash = digestToken(token)
     const existing = this.sessions.get(hash)
     if (this.passwords) await this.passwords.remove(hash)
-    this.sessions.delete(hash)
+    if (existing?.oauth) this.forgetOAuth(existing)
+    else this.sessions.delete(hash)
     return existing
+  }
+
+  // The browser clears the cookie on logout. Also reject stale in-flight copies on this owner.
+  private forgetOAuth(session: UserSession) {
+    const hash = digestToken(session.token)
+    this.revoked.set(hash, session.expiresAt)
+    this.sessions.delete(hash)
   }
 
   touch(user: string): number {
@@ -201,6 +270,7 @@ export class SessionStore {
 
   prune(): void {
     const now = this.clock()
+    for (const [hash, expires] of this.revoked) if (expires <= now) this.revoked.delete(hash)
     for (const [hash, s] of this.sessions) {
       if (s.expiresAt <= now || this.passwords?.valid(hash, s) === false) this.sessions.delete(hash)
     }

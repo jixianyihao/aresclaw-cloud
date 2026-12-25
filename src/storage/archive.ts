@@ -61,9 +61,14 @@ export function normalizeArchivePath(rawPath: string): string {
   return normalized === '.' ? '' : normalized
 }
 
-export function parseTarEntries(tarBuf: Buffer, includeData = true): TarEntry[] {
+export function parseTarEntries(
+  tarBuf: Buffer,
+  includeData = true,
+  visit?: (entry: TarEntry, rawRecord: Buffer) => void,
+): TarEntry[] {
   const entries: TarEntry[] = []
   let offset = 0
+  let recordStart = 0
   let longName: string | undefined
   let longLink: string | undefined
   let pax: Record<string, string> = {}
@@ -101,6 +106,7 @@ export function parseTarEntries(tarBuf: Buffer, includeData = true): TarEntry[] 
       continue
     }
     if (typeFlag === 'g') {
+      recordStart = offset
       continue
     }
 
@@ -111,6 +117,10 @@ export function parseTarEntries(tarBuf: Buffer, includeData = true): TarEntry[] 
     longLink = undefined
     pax = {}
 
+    // Keep long-name and local PAX headers with the body they describe. Raw
+    // records preserve file modes, symlinks and plugin executables on migration.
+    const start = recordStart
+    recordStart = offset
     const rel = normalizeArchivePath(fullName)
     if (!rel) continue
 
@@ -135,14 +145,16 @@ export function parseTarEntries(tarBuf: Buffer, includeData = true): TarEntry[] 
       }
     }
 
-    entries.push({
+    const entry: TarEntry = {
       path: rel,
       type,
       size,
       mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
       linkTarget,
       ...(includeData && type === 'file' ? { data: body } : {}),
-    })
+    }
+    visit?.(entry, tarBuf.subarray(start, offset))
+    entries.push(entry)
   }
   return entries
 }
@@ -436,8 +448,10 @@ export function decompressZstdAllFrames(source: Buffer): Buffer {
 }
 
 export function parseDshStateTarZst(archive: Buffer): SessionSummary[] {
-  const tarBuf = decompressZstdAllFrames(archive)
-  const entries = parseTarEntries(tarBuf, true)
+  return parseDshSessions(parseTarEntries(decompressZstdAllFrames(archive), true))
+}
+
+export function parseDshSessions(entries: TarEntry[]): SessionSummary[] {
   const byId = new Map<string, SessionSummary>()
 
   for (const entry of entries) {

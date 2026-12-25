@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CommandHandle, Sandbox } from 'e2b'
@@ -13,7 +14,7 @@ interface Exchange {
 
 /** Carry Messages requests over the existing envd stream without granting the VM network egress. */
 export async function startCubeModel(
-  box: Sandbox, guestDir: string, providerUrl: string,
+  box: Sandbox, guestDir: string, providerUrl: string, saved?: { pid: number; port: number },
 ) {
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(providerUrl)) throw Error('Invalid local model proxy')
   const ready = Promise.withResolvers<number>()
@@ -22,6 +23,7 @@ export async function startCubeModel(
   let stopped = false
   let pending = ''
   let lastRequestId = 0
+  let sync = saved ? randomUUID() : undefined
   let writes = Promise.resolve()
 
   function stopCommand(command: CommandHandle<undefined>) {
@@ -34,7 +36,16 @@ export async function startCubeModel(
     ready.resolve(0)
     for (const job of active.values()) job.upstream?.abort()
     active.clear()
-    if (proc) stopCommand(proc)
+    if (proc && !sync) stopCommand(proc)
+    else if (proc) void proc.disconnect().catch(() => {})
+  }
+
+  // Leave the loopback listener alive when handing ownership to another gateway.
+  function release() {
+    const previous = proc
+    proc = undefined
+    close()
+    if (previous) void previous.disconnect().catch(() => {})
   }
 
   // One ordered stdin stream for all callers. Each response waits for its own write
@@ -77,6 +88,12 @@ export async function startCubeModel(
   function receive(line: string) {
     if (line.length > 32768) return close()
     const frame = JSON.parse(line)
+    if (sync) {
+      if (frame.sync !== sync) return
+      if (frame.port !== saved?.port || !Number.isSafeInteger(frame.lastId) || frame.lastId < 0) return close()
+      lastRequestId = frame.lastId
+      sync = undefined
+    }
     if (Number.isInteger(frame.port) && frame.port > 0 && frame.port <= 65535) {
       ready.resolve(frame.port)
       return
@@ -152,7 +169,7 @@ export async function startCubeModel(
     return stream.pid
   }
 
-  const pid = await attach()
+  const pid = await attach(saved?.pid)
   // Serialize duplicate pause/connect requests. Failed connects leave the original PID retryable.
   let transition = Promise.resolve()
   function serialize(fn: () => Promise<void>) {
@@ -181,9 +198,13 @@ export async function startCubeModel(
   }
   const timeout = setTimeout(close, 15000)
   try {
+    if (sync) await proc!.sendStdin(JSON.stringify({ sync }) + '\n')
     const port = await ready.promise
     if (!port || stopped) throw Error('Cube model relay unavailable')
-    return { baseUrl: `http://127.0.0.1:${port}`, close, detach, reconnect }
+    return { baseUrl: `http://127.0.0.1:${port}`, binding: { pid, port }, close, release, detach, reconnect }
+  } catch (err) {
+    release()
+    throw err
   } finally {
     clearTimeout(timeout)
   }

@@ -1,0 +1,131 @@
+"""Fail closed on unexpected upstream output, unsafe exposure, or live drift."""
+import json
+from pathlib import Path
+
+import yaml
+
+from manifests import CONTROL_LBS, GW, PEERS, REPLICATED, RESTIC, need
+
+
+def index(objects, kind):
+    return {obj["metadata"]["name"]: obj for obj in objects if obj["kind"] == kind}
+
+
+def validate(s, objects, dummy):
+    deployments = index(objects, "Deployment")
+    services = index(objects, "Service")
+    policies = index(objects, "NetworkPolicy")
+    secrets = index(objects, "Secret")
+    pdbs = index(objects, "PodDisruptionBudget")
+    visible = json.dumps([o for o in objects if o["kind"] != "Secret"])
+    need(not any(v in visible for v in dummy.values()), "凭据出现在非 Secret 资源")
+    need(not any(old in visible for old in ("desktop-worker3", "aresclaw-cube-poc", "cube_mvp",
+                                            "ac-pg-0", "ac-cube-minio:", "ac-poc-archives")),
+         "残留开发环境配置")
+    need(not index(objects, "StatefulSet") and not index(objects, "PersistentVolumeClaim"),
+         "生产部署不应依赖单机卷或内置数据服务")
+    need(set(deployments) == set(REPLICATED) | {"ac-cube-cubemastercli"}, "控制面组件不匹配")
+    images = {s["registry"] + "/" + row.split()[1] for row in (
+        Path(__file__).resolve().parents[1] / "images/tags.txt").read_text().splitlines() if row.strip()}
+    images.add(s["registry"] + "/aresclaw-gateway:" + s["gatewayTag"])
+    for obj in objects:
+        need(obj["metadata"].get("namespace", s["namespace"]) == s["namespace"], "跨命名空间资源")
+        if obj["kind"] in ("Deployment", "Job"):
+            pod = obj["spec"]["template"]["spec"]
+            for c in pod.get("initContainers", []) + pod["containers"]:
+                need(c["image"] in images, "未锁定的镜像 " + c["image"])
+    for name, replicas in REPLICATED.items():
+        spec = deployments[name]["spec"]
+        need(spec["replicas"] == replicas and spec["strategy"]["rollingUpdate"]["maxUnavailable"] == 0,
+             "副本或滚动策略有误 " + name)
+        need(pdbs[name]["spec"]["minAvailable"] == replicas - 1
+             and pdbs[name]["spec"]["selector"] == spec["selector"], "PDB 错误 " + name)
+        need(policies[name]["spec"]["podSelector"] == spec["selector"], "策略未匹配负载 " + name)
+        need(not spec["template"]["spec"]["automountServiceAccountToken"], "Pod 自动挂载 Token " + name)
+    for name, svc in services.items():
+        spec = svc["spec"]
+        target = GW if name == PEERS else name
+        pod = deployments[target]["spec"]["template"]
+        need(spec["selector"] and spec["selector"].items() <= pod["metadata"]["labels"].items(),
+             "Service 选择器有误 " + name)
+        ports = {p["name"] for c in pod["spec"]["containers"] for p in c.get("ports", [])}
+        for port in spec["ports"]:
+            dest = port["targetPort"]
+            need((isinstance(dest, int) or dest in ports) and "nodePort" not in port, "Service 端口有误 " + name)
+        if name in CONTROL_LBS or name == RESTIC:
+            cidrs = s["computeCidrs"] + (s["podCidrs"] if name != RESTIC else [])
+            need(spec["type"] == "LoadBalancer" and spec["loadBalancerClass"] == s["lbClass"]
+                 and spec["loadBalancerSourceRanges"] == cidrs and not spec["allocateLoadBalancerNodePorts"]
+                 and spec["externalTrafficPolicy"] == "Local", "LB 限源有误 " + name)
+        else:
+            need(spec.get("type", "ClusterIP") == "ClusterIP", "意外暴露 Service " + name)
+    need(set(services) == set(REPLICATED) | {PEERS} and services[PEERS]["spec"]["clusterIP"] == "None",
+         "缺少核心 Service 或网关无头服务")
+    ingress = index(objects, "Ingress")
+    need(set(ingress) == {GW} and ingress[GW]["spec"]["tls"][0]["hosts"] == [s["publicHost"]],
+         "仅允许网关 HTTPS 入口")
+
+    def env(name):
+        c = deployments[name]["spec"]["template"]["spec"]["containers"][0]
+        return {e["name"]: e.get("value", e.get("valueFrom")) for e in c.get("env", [])}
+
+    master_names = ("ac-cube-master", "ac-cube-templatecenter")
+    for name in master_names:
+        conf = yaml.safe_load(secrets[name + "-config"]["stringData"]["conf.yaml"])
+        db, redis = conf["instance_db_config"], conf["redis"]
+        need(db["driver"] == "postgres" and db["db_name"] == "aresclaw_cube"
+             and db["addr"] == f'{s["postgresHost"]}:{s["postgresPort"]}', "控制库不匹配 " + name)
+        need(redis["master_name"] == s["redisMaster"] and redis["sentinel_nodes"] == ",".join(s["sentinels"]),
+             "Sentinel 配置错误 " + name)
+        need(env(name)["CUBE_S3_ENDPOINT"] == s["s3Endpoint"]
+             and env(name)["CUBE_S3_BUCKET"] == s["buckets"]["artifacts"], "未启用共享 S3 " + name)
+    for name in ("ac-cube-ops", "ac-cube-proxy"):
+        need(env(name)["REDIS_MASTER_NAME"] == s["redisMaster"] and
+             env(name)["REDIS_SENTINEL_NODES"] == ",".join(s["sentinels"]), "Sentinel 未生效 " + name)
+    need(env("ac-cube-ops")["CUBE_OPS_S3_BUCKET"] == s["buckets"]["ops"], "Ops 未使用独立桶")
+    gateway, proxy = env(GW), env(RESTIC)
+    need(gateway["ARES_S3_PRESIGN_ENDPOINT"] == (s.get("s3PresignEndpoint") or s["s3Endpoint"])
+         and gateway["S3_ENDPOINT"] == proxy["S3_ENDPOINT"] == s["s3Endpoint"]
+         and "ARES_S3_PRESIGN_ENDPOINT" not in proxy, "浏览器预签名与内部 S3 地址配置错误")
+    need(gateway["CUBE_API_KEY"] == env("ac-cube-api")["CUBE_API_KEY"] ==
+         {"secretKeyRef": {"name": "cube-api-key", "key": "key"}}, "API key 不匹配")
+    need(gateway["ARES_DSH_PLUGIN_MODE"] == "1" and not any(
+         key.startswith(("MINIMAX_", "DEEPSEEK_", "ARES_AUTO_LOGIN")) for key in gateway), "网关插件配置有误")
+    need(gateway["ARES_RESTIC_SIGNING_KEY"] == proxy["ARES_RESTIC_SIGNING_KEY"] and
+         "RESTIC_PASSWORD" not in proxy and "CUBE_API_KEY" not in proxy, "备份代理收到多余权限")
+    need(gateway["ARES_GATEWAY_HEADLESS"] == PEERS and
+         gateway["ARES_GATEWAY_POD_IP"]["fieldRef"]["fieldPath"] == "status.podIP", "网关副本发现配置有误")
+
+
+def runtime(s, expected, current):
+    for kind in ("Deployment", "NetworkPolicy", "PodDisruptionBudget", "Service", "Ingress"):
+        live = index(current, kind)
+        for name, obj in index(expected, kind).items():
+            need(name in live, "缺少 " + kind + "/" + name)
+            actual = live[name]["spec"]
+            wanted = obj["spec"]
+            if kind == "Deployment":
+                need(live[name].get("status", {}).get("availableReplicas", 0) >= wanted["replicas"]
+                     and actual["replicas"] == wanted["replicas"], "可用副本数不足 " + name)
+                for c in wanted["template"]["spec"]["containers"]:
+                    need(any(v["name"] == c["name"] and v["image"] == c["image"]
+                             for v in actual["template"]["spec"]["containers"]), "镜像漂移 " + name)
+            elif kind == "Service":
+                need(actual["selector"] == wanted["selector"] and
+                     actual["type"] == wanted.get("type", "ClusterIP") and
+                     not any("nodePort" in port for port in actual["ports"]), "服务暴露漂移 " + name)
+                if actual["type"] == "LoadBalancer":
+                    need(actual["loadBalancerClass"] == s["lbClass"]
+                         and set(actual["loadBalancerSourceRanges"]) == set(wanted["loadBalancerSourceRanges"])
+                         and actual.get("allocateLoadBalancerNodePorts") is False
+                         and live[name].get("status", {}).get("loadBalancer", {}).get("ingress"),
+                         "LB 未分配或限源漂移 " + name)
+            elif kind == "Ingress":
+                need(actual["ingressClassName"] == s["ingressClass"] and
+                     obj["metadata"]["annotations"].items() <= live[name]["metadata"]["annotations"].items(),
+                     "Ingress 配置漂移")
+            else:
+                # Kubernetes may omit an empty ingress array during round-trip.
+                if kind == "NetworkPolicy":
+                    actual.setdefault("ingress", [])
+                need(wanted.items() <= actual.items(), "隔离或可用性策略漂移 " + name)
