@@ -108,6 +108,34 @@ test('web signs only same-origin POSTs and the caller/session owns the resulting
   assert.equal(await (await fetch(download.url, { headers: download.headers })).text(), data.toString())
 })
 
+test('web presign isolates multi-project artifacts per workspace and allows project subdomain origins', async t => {
+  const storage = await store(t)
+  const origin = await listen(t, createServer(async (req, res) => {
+    const url = new URL(req.url!, origin)
+    const ws = url.searchParams.get('ws') || 'alice'
+    const handled = await handlePresign(req, res, url, 'alice', storage, {
+      workspaceId: ws,
+      expectedOrigin: 'https://portal.example.test',
+      workspaceDomain: 'ws.example.test',
+    })
+    if (!handled) res.writeHead(404).end()
+  }))
+  const post = (ws: string, body: unknown, source = `https://${ws}.ws.example.test`) =>
+    fetch(`${origin}/_ac/api/artifacts/presign?ws=${ws}`, {
+      method: 'POST', headers: { origin: source, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+  const upload = { ...input, sessionId: 's1' }
+  assert.equal((await post('ws-proj1', upload, 'https://evil.invalid')).status, 403)
+  const res = await post('ws-proj1', upload)
+  assert.equal(res.status, 200)
+  const grant = await res.json()
+  assert.equal(new URL(grant.url).pathname, '/test-bucket/tenant%20prefix/users/alice/workspaces/ws-proj1/artifacts/s1/' + grant.id)
+  assert.equal((await fetch(grant.url, { method: grant.method, headers: grant.headers, body: data })).status, 200)
+  // Project B cannot download Project A's artifact even with the same sessionId & artifact id.
+  assert.equal((await post('ws-proj2', { id: grant.id, sessionId: 's1' })).status, 404)
+  assert.equal((await post('ws-proj1', { id: grant.id, sessionId: 's1' })).status, 200)
+})
+
 test('direct SDK input is readable by the original client and generated outputs are downloadable', async t => {
   const files = new Files(await store(t))
   const owner = 'client:alice'
@@ -129,6 +157,13 @@ test('only a scoped profile or session archive can receive a grant', async () =>
   await assert.rejects(presignArchive(storage, 'bob', ref, 'PUT'), /scope/)
   await assert.rejects(presignArchive(storage, 'alice', { ...ref, key: 'users/alice/manifest.json' }, 'PUT'), /scope/)
   await assert.rejects(presignArchive(storage, 'alice', ref, 'PUT', 1), /scope/)
+  // Multi-project workspace archive keys require matching workspaceId scope.
+  const wsRef = { key: 'users/alice/workspaces/ws-proj1/sessions/s1/rev-1.tar.zst', bytes: data.length, sha256: digest(data) }
+  const wsGrant = await presignArchive(storage, 'alice', wsRef, 'PUT', 1024 * 1024, 'ws-proj1')
+  assert.ok(wsGrant?.url.includes('/users/alice/workspaces/ws-proj1/sessions/s1/rev-1.tar.zst'))
+  await assert.rejects(presignArchive(storage, 'alice', wsRef, 'PUT'), /scope/)
+  await assert.rejects(presignArchive(storage, 'alice', wsRef, 'PUT', 1024 * 1024, 'ws-other'), /scope/)
+  await assert.rejects(presignArchive(storage, 'bob', wsRef, 'PUT', 1024 * 1024, 'ws-proj1'), /scope/)
   const fs = new LocalFsStorage('.')
   assert.equal(await presignArchive(fs, 'alice', ref, 'PUT'), undefined)
   await assert.rejects(new Files(fs).presign('client:', input), /presign-unavailable/)

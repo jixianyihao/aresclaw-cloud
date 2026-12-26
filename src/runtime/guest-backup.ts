@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import http from 'node:http'
 import https from 'node:https'
@@ -116,11 +116,19 @@ export class GuestBackup {
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {}
 
-  private async invoke(action: Action, handle: SandboxHandle, epoch: Epoch, sessionPersist = true, snapshotId?: string) {
+  private async invoke(
+    action: Action,
+    handle: SandboxHandle,
+    epoch: Epoch,
+    sessionPersist = true,
+    snapshotId?: string,
+    profilePersist = handle.profilePersist ?? true,
+  ) {
+    const workspaceId = handle.workspaceId ?? handle.user
     const key = await this.keys.getActive(handle.id)
     if (!key?.envd_token || key.revoked_ms !== null || !handle.cubeSandboxId || !handle.serviceToken ||
         handle.provider !== 'cubesandbox' || key.provider !== handle.provider || key.sandbox_id !== handle.id ||
-        key.account !== handle.user || key.cube_sandbox_id !== handle.cubeSandboxId ||
+        (key.account !== handle.user && key.account !== workspaceId) || key.cube_sandbox_id !== handle.cubeSandboxId ||
         handle.serviceUrl !== new URL(this.env.CUBE_PROXY_URL || 'http://ac-cube-proxy').origin ||
         !/^\d{1,19}$/.test(String(epoch)) || (typeof epoch === 'number' && !Number.isSafeInteger(epoch))) {
       throw Error('Invalid backup sandbox binding')
@@ -128,8 +136,22 @@ export class GuestBackup {
     const scope = action === 'restore' || action === 'init' ? action : 'backup'
     const password = action === 'stop' ? undefined : this.env.RESTIC_PASSWORD
     if (action !== 'stop' && !password) throw Error('RESTIC_PASSWORD is required')
-    const repository = action === 'stop' ? undefined : await issueResticRepository(handle.user, epoch, scope, this.env)
-    const input = JSON.stringify({ action, epoch: String(epoch), repository, password, sessionPersist, snapshotId })
+    const repository = action === 'stop'
+      ? undefined
+      : await issueResticRepository(handle.user, epoch, scope, this.env, workspaceId)
+    const jitterSec = action === 'start' || action === 'refresh'
+      ? createHash('sha256').update(workspaceId).digest()[0]! % 30
+      : undefined
+    const input = JSON.stringify({
+      action,
+      epoch: String(epoch),
+      repository,
+      password,
+      sessionPersist,
+      ...(profilePersist === false ? { profilePersist: false } : {}),
+      ...(jitterSec !== undefined ? { jitterSec } : {}),
+      snapshotId,
+    })
     try {
       const timeoutMs = action === 'start' || action === 'refresh' ? 20_000 : 300_000
       const result = await execute(handle, key.envd_token, input, timeoutMs)
@@ -145,21 +167,21 @@ export class GuestBackup {
     await this.invoke('init', handle, epoch)
   }
 
-  async restore(handle: SandboxHandle, epoch: Epoch, snapshotId: string, sessionPersist = true): Promise<void> {
+  async restore(handle: SandboxHandle, epoch: Epoch, snapshotId: string, sessionPersist = true, profilePersist?: boolean): Promise<void> {
     if (!snapshotPattern.test(snapshotId)) throw Error('Expected a full restic snapshot ID')
-    await this.invoke('restore', handle, epoch, sessionPersist, snapshotId)
+    await this.invoke('restore', handle, epoch, sessionPersist, snapshotId, profilePersist)
   }
 
-  async start(handle: SandboxHandle, epoch: Epoch, sessionPersist = true): Promise<void> {
-    await this.invoke('start', handle, epoch, sessionPersist)
+  async start(handle: SandboxHandle, epoch: Epoch, sessionPersist = true, profilePersist?: boolean): Promise<void> {
+    await this.invoke('start', handle, epoch, sessionPersist, undefined, profilePersist)
   }
 
-  async refresh(handle: SandboxHandle, epoch: Epoch, sessionPersist = true): Promise<void> {
-    await this.invoke('refresh', handle, epoch, sessionPersist)
+  async refresh(handle: SandboxHandle, epoch: Epoch, sessionPersist = true, profilePersist?: boolean): Promise<void> {
+    await this.invoke('refresh', handle, epoch, sessionPersist, undefined, profilePersist)
   }
 
-  async snapshot(handle: SandboxHandle, epoch: Epoch, sessionPersist = true): Promise<GuestSnapshot> {
-    const { snapshotId, skippedLargeFiles } = await this.invoke('snapshot', handle, epoch, sessionPersist)
+  async snapshot(handle: SandboxHandle, epoch: Epoch, sessionPersist = true, profilePersist?: boolean): Promise<GuestSnapshot> {
+    const { snapshotId, skippedLargeFiles } = await this.invoke('snapshot', handle, epoch, sessionPersist, undefined, profilePersist)
     if (typeof snapshotId !== 'string' || !snapshotPattern.test(snapshotId) ||
         typeof skippedLargeFiles !== 'number' || !Number.isSafeInteger(skippedLargeFiles) ||
         skippedLargeFiles < 0) throw Error('Invalid guest snapshot result')

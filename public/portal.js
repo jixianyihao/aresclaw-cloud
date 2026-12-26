@@ -52,12 +52,45 @@ function timingText(elapsed) {
     .join(' · ')
 }
 
+const PROFILE_LABELS = {
+  standard: '标准受管',
+  developer: '研发自定义',
+  batch: '批处理',
+}
+
 let currentFiles = []
+let currentUser = ''
+let selectedWorkspaceId = new URLSearchParams(location.search).get('ws') || ''
+let workspacesList = []
+let profilesList = []
+let multiWorkspaceSupported = true
 let selectedSessionId = null
 let busyAction = false
 let navigating = false
 let prepareAssets = false
 let workspacePolicy
+
+function activeWorkspace() {
+  if (!workspacesList.length) return null
+  return workspacesList.find((w) => w.workspaceId === selectedWorkspaceId) || workspacesList[0] || null
+}
+
+function wsPath(path) {
+  const ws = selectedWorkspaceId
+  if (!ws || (currentUser && ws === currentUser)) return path
+  const sep = path.includes('?') ? '&' : '?'
+  return `${path}${sep}ws=${encodeURIComponent(ws)}`
+}
+
+function syncUrlWorkspace() {
+  const url = new URL(location.href)
+  if (selectedWorkspaceId && (!currentUser || selectedWorkspaceId !== currentUser)) {
+    url.searchParams.set('ws', selectedWorkspaceId)
+  } else {
+    url.searchParams.delete('ws')
+  }
+  history.replaceState(null, '', url.pathname + url.search)
+}
 
 function esc(value) {
   return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
@@ -108,8 +141,112 @@ const actionErrors = {
   'workspace-busy': '沙盒暂时无法切换设置，请在唤醒后或任务结束后重试。',
   'workspace-backup-unavailable': '工作区备份服务尚未配置，无法启用备份。',
   'workspace-pause-unavailable': '无法恢复原沙盒。为保留未备份文件，请稍后重试。',
+  'workspace-policy-immutable': '当前项目采用平台托管画像，安全与存储策略不可自助修改。',
+  'workspace-busy-or-missing': '只能删除已休眠（未运行/未暂停）的非默认项目。',
+  'workspace-not-found': '目标项目不存在或已被删除。',
+  'workspace-forbidden': '无权访问该项目工作空间。',
+  'invalid-workspace-name': '项目名称不能为空且不能超过 64 个字符。',
   'sandbox-quota-exceeded': '沙盒配额已用完，请释放其他实例后重试。',
   'workspace-restore-limit': '同时恢复的工作区过多，请稍后重试。',
+}
+
+function profileBadge(code) {
+  return PROFILE_LABELS[code] || code || '标准受管'
+}
+
+function formatProfileSummary(profile) {
+  if (!profile) return ''
+  const cpu = (profile.defaultCpuMcpu / 1000).toFixed(profile.defaultCpuMcpu % 1000 === 0 ? 0 : 1)
+  const mem = profile.defaultMemMb >= 1024 ? `${(profile.defaultMemMb / 1024).toFixed(0)}G` : `${profile.defaultMemMb}M`
+  const skillText = profile.allowSkillInstall ? '允许自装 Skill/插件' : '仅内置合规 Skill（禁止自装）'
+  const persistText = profile.profilePersist ? '保存对话、项目目录、产物与个人配置' : '仅保存对话、项目目录与产物（按需恢复）'
+  const mutableText = profile.userPolicyMutable ? '支持自助调整休眠策略' : '安全与生命周期策略由平台统一托管'
+  return `${profile.name} · 规格 ${cpu}C/${mem} · ${skillText} · ${persistText} · ${mutableText}`
+}
+
+function renderProfiles() {
+  const select = el('newProjectProfile')
+  if (!select) return
+  const prev = select.value
+  select.innerHTML = profilesList
+    .map((p) => `<option value="${esc(p.code)}">${esc(p.name)} (${esc(profileBadge(p.code))})</option>`)
+    .join('')
+  if (prev && profilesList.some((p) => p.code === prev)) {
+    select.value = prev
+  } else if (profilesList.some((p) => p.code === 'standard')) {
+    select.value = 'standard'
+  }
+  const current = profilesList.find((p) => p.code === select.value) || profilesList[0]
+  el('profileSummary').textContent = formatProfileSummary(current)
+}
+
+function renderWorkspaces() {
+  const bar = el('workspaceBar')
+  const list = el('workspaceList')
+  const delBtn = el('deleteProjectBtn')
+  if (!bar || !list) return
+  if (!multiWorkspaceSupported || !workspacesList.length) {
+    bar.classList.add('hidden')
+    return
+  }
+  bar.classList.remove('hidden')
+  const current = activeWorkspace()
+  if (current && selectedWorkspaceId !== current.workspaceId) {
+    selectedWorkspaceId = current.workspaceId
+    syncUrlWorkspace()
+  }
+  list.innerHTML = workspacesList
+    .map((w) => {
+      const isActive = current && w.workspaceId === current.workspaceId
+      const stateTitle = STATE_LABELS[w.state] || w.state
+      return `<button type="button" class="workspace-chip ${isActive ? 'active' : ''}" role="tab" aria-selected="${isActive ? 'true' : 'false'}" data-ws="${esc(w.workspaceId)}" title="${esc(stateTitle)}">
+        <span class="ws-dot ${esc(w.state)}" aria-hidden="true"></span>
+        <span>${esc(w.name)}</span>
+        <span class="ws-badge">${esc(profileBadge(w.profileCode))}</span>
+      </button>`
+    })
+    .join('')
+  for (const btn of list.querySelectorAll('.workspace-chip')) {
+    btn.addEventListener('click', () => {
+      const nextWs = btn.dataset.ws
+      if (!nextWs || nextWs === selectedWorkspaceId || busyAction) return
+      selectedWorkspaceId = nextWs
+      selectedSessionId = null
+      syncUrlWorkspace()
+      clearAlert()
+      renderWorkspaces()
+      void loadPolicy().catch(() => {})
+      void refresh().catch((err) => showAlert(`加载失败：${err.message}`, 'error-bar'))
+    })
+  }
+  const canDelete = Boolean(current && !current.isDefault && current.state === 'sleeping')
+  delBtn.classList.toggle('hidden', !canDelete)
+  delBtn.disabled = busyAction || !canDelete
+}
+
+async function loadWorkspacesAndProfiles() {
+  if (!multiWorkspaceSupported) return
+  try {
+    const [{ workspaces }, { profiles }] = await Promise.all([
+      api('/_ac/api/workspaces'),
+      api('/_ac/api/profiles'),
+    ])
+    workspacesList = workspaces || []
+    profilesList = profiles || []
+    if (selectedWorkspaceId && !workspacesList.some((w) => w.workspaceId === selectedWorkspaceId)) {
+      selectedWorkspaceId = workspacesList[0]?.workspaceId || ''
+      syncUrlWorkspace()
+    }
+    renderProfiles()
+    renderWorkspaces()
+  } catch (err) {
+    if (err.status === 404) {
+      multiWorkspaceSupported = false
+      el('workspaceBar')?.classList.add('hidden')
+      return
+    }
+    throw err
+  }
 }
 
 function updatePolicyHint() {
@@ -123,14 +260,27 @@ function updatePolicyHint() {
 
 function renderPolicy(policy) {
   workspacePolicy = policy
+  const ws = activeWorkspace()
+  const mutable = ws ? ws.userPolicyMutable !== false : true
   el('policyTab').classList.remove('hidden')
   el('policyMode').value = policy.mode
   el('policyBackup').checked = policy.backupEnabled
   el('policySessions').checked = policy.sessionPersist
+  el('policyMode').disabled = !mutable
+  el('policyBackup').disabled = !mutable
+  el('policySessions').disabled = !mutable
+  el('policySave').classList.toggle('hidden', !mutable)
+  const locked = el('policyLockedNotice')
+  if (locked) {
+    locked.classList.toggle('hidden', mutable)
+    locked.textContent = mutable
+      ? ''
+      : `当前项目使用「${profileBadge(ws?.profileCode)}」画像：内置合规 Skill，不支持自装插件，安全与生命周期策略由平台统一托管，不可自助修改。`
+  }
   const warning = el('policyWarning')
   warning.classList.toggle('hidden', policy.backupEnabled || policy.idlePolicy !== 'kill')
   warning.textContent = (policy.ephemeral ? '每轮对话结束' : '空闲 30 分钟') +
-    '后沙盒会自动销毁，工作区文件不会保留。可在「工作区设置」中开启备份。'
+    '后沙盒会自动销毁，工作区文件不会保留。' + (mutable ? '可在「工作区设置」中开启备份。' : '')
   el('syncBtn').textContent = policy.backupEnabled ? '立即保存' : policy.sessionPersist ? '保存配置和会话' : '保存配置'
   el('sleepBtn').textContent = policy.mode === 'pause' ? '暂停沙盒' : '销毁沙盒'
   updatePolicyHint()
@@ -138,12 +288,65 @@ function renderPolicy(policy) {
 
 async function loadPolicy() {
   try {
-    renderPolicy(await api(policyPath))
+    renderPolicy(await api(wsPath(policyPath)))
   } catch (err) {
     if (err.status !== 404) throw err
     workspacePolicy = null
   }
 }
+
+el('newProjectProfile')?.addEventListener('change', () => {
+  const current = profilesList.find((p) => p.code === el('newProjectProfile').value)
+  el('profileSummary').textContent = formatProfileSummary(current)
+})
+
+el('newProjectToggle')?.addEventListener('click', () => {
+  const form = el('createProjectForm')
+  const open = form.classList.toggle('hidden')
+  if (!open) el('newProjectName').focus()
+})
+
+el('createProjectCancel')?.addEventListener('click', () => {
+  el('createProjectForm').classList.add('hidden')
+  el('newProjectName').value = ''
+})
+
+el('createProjectForm')?.addEventListener('submit', (event) => {
+  event.preventDefault()
+  if (busyAction) return
+  const name = el('newProjectName').value.trim()
+  const profileCode = el('newProjectProfile').value || 'standard'
+  if (!name) return
+  void runAction('正在创建新项目…', async () => {
+    const created = await api('/_ac/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify({ name, profileCode }),
+    })
+    el('createProjectForm').classList.add('hidden')
+    el('newProjectName').value = ''
+    selectedWorkspaceId = created.workspaceId
+    selectedSessionId = null
+    syncUrlWorkspace()
+    await loadWorkspacesAndProfiles()
+    await loadPolicy().catch(() => {})
+    showAlert(`已创建项目「${created.name}」（${profileBadge(created.profileCode)}）。`)
+  })
+})
+
+el('deleteProjectBtn')?.addEventListener('click', () => {
+  const current = activeWorkspace()
+  if (!current || current.isDefault || busyAction) return
+  if (!window.confirm(`确认删除项目「${current.name}」？此操作会移除项目记录。`)) return
+  void runAction('正在删除项目…', async () => {
+    await api(`/_ac/api/workspaces/${encodeURIComponent(current.workspaceId)}`, { method: 'DELETE' })
+    selectedWorkspaceId = currentUser || ''
+    selectedSessionId = null
+    syncUrlWorkspace()
+    await loadWorkspacesAndProfiles()
+    await loadPolicy().catch(() => {})
+    showAlert(`已删除项目「${current.name}」。`)
+  })
+})
 
 el('policyMode').addEventListener('change', () => {
   const mode = el('policyMode').value
@@ -153,7 +356,8 @@ el('policyMode').addEventListener('change', () => {
 el('policyBackup').addEventListener('change', updatePolicyHint)
 el('policyForm').addEventListener('submit', (event) => {
   event.preventDefault()
-  if (!workspacePolicy || busyAction) return
+  const ws = activeWorkspace()
+  if (!workspacePolicy || busyAction || (ws && ws.userPolicyMutable === false)) return
   const mode = el('policyMode').value
   const backupEnabled = el('policyBackup').checked
   const sessionPersist = el('policySessions').checked
@@ -162,11 +366,11 @@ el('policyForm').addEventListener('submit', (event) => {
   const body = JSON.stringify({ mode, backupEnabled, sessionPersist, confirmDataLoss, expectedVersion: workspacePolicy.version })
   void runAction('正在应用工作区设置…', async () => {
     try {
-      renderPolicy(await api(policyPath, { method: 'POST', body }))
+      renderPolicy(await api(wsPath(policyPath), { method: 'POST', body }))
       showAlert('工作区设置已应用。')
     } catch (err) {
       if (err.message === 'workspace-policy-conflict') {
-        renderPolicy(await api(policyPath))
+        renderPolicy(await api(wsPath(policyPath)))
         showAlert('设置已被其他页面修改。已加载最新设置，请核对后重试。', 'error-bar')
       } else throw err
     }
@@ -191,7 +395,7 @@ function renderFiles() {
       (f) => `<tr>
         <td class="mono">${esc(f.path)}</td>
         <td class="mono">${esc(fmtBytes(f.size))}</td>
-        <td><a class="btn btn-secondary" href="/_ac/api/files/download?path=${encodeURIComponent(f.path)}">下载</a></td>
+        <td><a class="btn btn-secondary" href="${esc(wsPath(`/_ac/api/files/download?path=${encodeURIComponent(f.path)}`))}">下载</a></td>
       </tr>`,
     )
     .join('')
@@ -205,7 +409,7 @@ async function loadSessionDetail(sessionId) {
   const view = el('transcriptView')
   view.innerHTML = '<div class="empty">正在读取存档内容...</div>'
   try {
-    const { session } = await api(`/_ac/api/sessions/${encodeURIComponent(sessionId)}`)
+    const { session } = await api(wsPath(`/_ac/api/sessions/${encodeURIComponent(sessionId)}`))
     if (selectedSessionId !== sessionId) return
     const header = `<div><strong>${esc(session.title)}</strong> <span class="muted">· ${esc(fmtTime(session.updatedAt))}</span></div>`
     const body = (session.messages || [])
@@ -233,7 +437,7 @@ let legacyPortal = false
 async function readOverview() {
   if (!legacyPortal) {
     try {
-      return await api('/_ac/api/overview')
+      return await api(wsPath('/_ac/api/overview'))
     } catch (err) {
       if (err.status !== 404) throw err
       // Older running gateways can serve the new static files before the next restart.
@@ -241,16 +445,23 @@ async function readOverview() {
     }
   }
   const [state, { sessions }, { files }] = await Promise.all([
-    api('/_ac/api/state'), api('/_ac/api/sessions'), api('/_ac/api/files'),
+    api(wsPath('/_ac/api/state')), api(wsPath('/_ac/api/sessions')), api(wsPath('/_ac/api/files')),
   ])
   return { ...state, sessions, files }
 }
 
 async function refresh() {
+  if (multiWorkspaceSupported) {
+    await loadWorkspacesAndProfiles().catch(() => {})
+  }
   const state = await readOverview()
+  currentUser = state.user || currentUser
+  if (!selectedWorkspaceId && state.workspaceId) selectedWorkspaceId = state.workspaceId
   prepareAssets = state.webAssets === true
 
-  el('userLabel').textContent = `账号：${state.user} · 在线登录：${state.activeSessions}`
+  const ws = activeWorkspace()
+  const projectSuffix = ws ? ` · 项目：${ws.name}（${profileBadge(ws.profileCode)}）` : ''
+  el('userLabel').textContent = `账号：${state.user} · 在线登录：${state.activeSessions}${projectSuffix}`
   const sb = state.sandbox
   const pill = el('sandboxPill')
   pill.textContent = STATE_LABELS[sb.state] || sb.state
@@ -291,6 +502,7 @@ async function refresh() {
   const sessions = state.sessions || []
   if (sessions.length === 0) {
     sessionList.innerHTML = '<div class="empty">暂无已存档会话。</div>'
+    el('transcriptView').innerHTML = '<div class="empty">暂无已存档会话。点击右上角「进入云工作区」开始对话。</div>'
   } else {
     sessionList.innerHTML = sessions
       .map(
@@ -336,6 +548,8 @@ async function runAction(label, fn) {
   el('syncBtn').disabled = true
   el('sleepBtn').disabled = true
   el('policySave').disabled = true
+  if (el('createProjectSubmit')) el('createProjectSubmit').disabled = true
+  if (el('deleteProjectBtn')) el('deleteProjectBtn').disabled = true
   showAlert(label)
   try {
     await fn()
@@ -345,13 +559,14 @@ async function runAction(label, fn) {
     busyAction = false
     el('wakeBtn').disabled = false
     el('policySave').disabled = false
+    if (el('createProjectSubmit')) el('createProjectSubmit').disabled = false
     if (!navigating) await refresh().catch(() => {})
   }
 }
 
 el('wakeBtn').addEventListener('click', () => {
   void runAction('正在唤醒或复用云沙盒，请稍候...', async () => {
-    const pending = api('/_ac/api/wake', { method: 'POST' })
+    const pending = api(wsPath('/_ac/api/wake'), { method: 'POST' })
     if (prepareAssets) {
       // Only fetch immutable public files. The native Web page still chooses which code to execute.
       void api('/_ac/api/web-assets').then(urls => Promise.allSettled(urls.map(async url => {
@@ -367,7 +582,7 @@ el('wakeBtn').addEventListener('click', () => {
 
 el('syncBtn').addEventListener('click', () => {
   void runAction('正在保存…', async () => {
-    const res = await api('/_ac/api/sync', { method: 'POST' })
+    const res = await api(wsPath('/_ac/api/sync'), { method: 'POST' })
     if (workspacePolicy && !workspacePolicy.backupEnabled) {
       return showAlert(workspacePolicy.sessionPersist ? '已保存配置和会话，工作区文件未备份。' : '已保存配置，工作区文件未备份。')
     }
@@ -379,7 +594,7 @@ el('sleepBtn').addEventListener('click', () => {
   void runAction('正在处理沙盒…', async () => {
     // A second tab may have changed "pause" to "destroy" since this page opened.
     if (workspacePolicy !== null) {
-      const latest = await api(policyPath)
+      const latest = await api(wsPath(policyPath))
       if (latest.version !== workspacePolicy?.version) {
         renderPolicy(latest)
         return showAlert('工作区设置已更新，请核对后重新操作。', 'error-bar')
@@ -387,7 +602,7 @@ el('sleepBtn').addEventListener('click', () => {
       if (!latest.backupEnabled && latest.mode !== 'pause' &&
         !window.confirm('未备份的工作区文件将丢失，确认销毁沙盒？')) return clearAlert()
     }
-    const res = await api('/_ac/api/sleep', { method: 'POST' })
+    const res = await api(wsPath('/_ac/api/sleep'), { method: 'POST' })
     if (workspacePolicy) {
       return showAlert(res.state === 'paused' ? '原沙盒已暂停，可在原节点唤醒。' : '沙盒已销毁。')
     }
@@ -410,8 +625,9 @@ for (const tab of document.querySelectorAll('.tab')) {
   })
 }
 
-void loadPolicy().catch(() => showAlert('工作区设置加载失败，请刷新页面重试。', 'error-bar'))
-void refresh().catch((err) => showAlert(`加载失败：${err.message}`, 'error-bar'))
+void refresh()
+  .then(() => loadPolicy().catch(() => showAlert('工作区设置加载失败，请刷新页面重试。', 'error-bar')))
+  .catch((err) => showAlert(`加载失败：${err.message}`, 'error-bar'))
 setInterval(() => {
   if (!busyAction) void refresh().catch(() => {})
 }, 8000)

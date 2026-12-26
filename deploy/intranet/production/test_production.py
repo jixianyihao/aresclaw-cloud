@@ -7,7 +7,7 @@ from unittest.mock import patch
 import yaml
 
 from deploy import HERE, archive_cors, migrate_job, read_site
-from manifests import GW, PEERS, REPLICATED, RESTIC, app, postrender, protections, web
+from manifests import GW, REPLICATED, RESTIC, app, postrender, protections, web
 from validate import index, runtime
 
 
@@ -29,6 +29,7 @@ class Production(unittest.TestCase):
                           {"lbClass": ""}, {"sentinels": ["redis:26379"] * 3},
                           {"allowOut": ["*:443:tcp"]}, {"s3Endpoint": "https://u:p@s3.test"},
                           {"s3PresignEndpoint": "http://upload.test"}, {"s3PresignEndpoint": "https://u@s3.test"},
+                          {"cookieDomain": ".example.invalid"},
                           {"batchTemplate": "dsh-interactive"}, {"password": "forbidden"}):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.config(**overrides)
@@ -41,7 +42,11 @@ class Production(unittest.TestCase):
             return {v["name"]: v for v in pod["containers"][0]["env"]}
         gateway = env(self.gateway[:-1])
         proxy = env(self.proxy)
-        self.assertEqual(gateway["ARES_GATEWAY_HEADLESS"]["value"], PEERS)
+        self.assertEqual(gateway["ARES_MULTI_REPLICA"]["value"], "1")
+        self.assertEqual(gateway["ARES_REDIS_MASTER_NAME"]["value"], self.site["redisMaster"])
+        self.assertEqual(gateway["ARES_REDIS_SENTINEL_NODES"]["value"], ",".join(self.site["sentinels"]))
+        self.assertNotIn("ARES_GATEWAY_HEADLESS", gateway)
+        self.assertNotIn("ARES_GATEWAY_POD_IP", gateway)
         self.assertEqual(gateway["ARES_RESTIC_SIGNING_KEY"], proxy["ARES_RESTIC_SIGNING_KEY"])
         for key in ("S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY", "ARES_DATABASE_URL"):
             self.assertNotEqual(gateway[key], proxy[key])
@@ -108,6 +113,8 @@ class Production(unittest.TestCase):
         self.assertIn("current_database() <> 'aresclaw'", sql)
         self.assertIn("business_templates", sql)
         self.assertIn("pg_advisory_xact_lock", sql)
+        self.assertIn("ac_sandbox_jobs", sql)
+        self.assertIn("allow_skill_install", sql)
         spec = job["spec"]["template"]["spec"]
         self.assertIn(self.site["postgresHost"], spec["containers"][0]["command"])
         self.assertNotIn("ac-pg-0", str(job))

@@ -9,19 +9,24 @@ import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { Clients } from '../src/agent/auth.js'
-import { openDatabase } from '../src/agent/db.js'
+import { Environments, openDatabase, SandboxKeys } from '../src/agent/db.js'
+import { TaskBusy } from '../src/agent/native.js'
 import { Files } from '../src/agent/files.js'
 import { AgentApi } from '../src/agent/http.js'
 import { Tasks } from '../src/agent/tasks.js'
 import { Workspaces } from '../src/agent/workspaces.js'
 import { AccountStore } from '../src/auth/accounts.js'
+import { SecretBox } from '../src/auth/seal.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { loadConfig } from '../src/config.js'
-import type { AccountSandboxPool } from '../src/runtime/pool.js'
+import { CubeSandboxRuntime } from '../src/runtime/cubesandbox.js'
+import { AccountSandboxPool } from '../src/runtime/pool.js'
+import { ResumeStore } from '../src/runtime/resume-store.js'
 import { createAresClawServer } from '../src/server/app.js'
-import { GatewayFleet } from '../src/server/fleet.js'
 import { watchTurns } from '../src/server/fleet-events.js'
+import { GatewayLifecycle } from '../src/server/lifecycle.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
+import type { GatewayCache } from '../src/storage/redis.js'
 
 async function listen(t: TestContext, server: Server) {
   server.listen(0, '127.0.0.1')
@@ -34,24 +39,109 @@ const origin = new URL('https://site.example.test')
 const key = '4c'.repeat(32)
 const pat = 'test'.repeat(10)
 
+function createMemoryCache(): GatewayCache & { routes: Map<string, string>; activities: Map<string, number> } {
+  const routes = new Map<string, string>()
+  const activities = new Map<string, number>()
+  const strings = new Map<string, string>()
+  const locks = new Map<string, string>()
+  return {
+    routes,
+    activities,
+    async getRoute(id) { return routes.get(id) ?? null },
+    async setRoute(id, sealed) { routes.set(id, sealed) },
+    async delRoute(id) { routes.delete(id) },
+    async touchActivity(id, nowMs) { activities.set(id, nowMs) },
+    async getActivity(id) { return activities.get(id) ?? null },
+    async getActivities(ids) {
+      const m = new Map<string, number>()
+      for (const id of ids) if (activities.has(id)) m.set(id, activities.get(id)!)
+      return m
+    },
+    async checkRateLimit() { return false },
+    async tryAcquireLock(name, token) {
+      if (locks.has(name) && locks.get(name) !== token) return false
+      locks.set(name, token)
+      return true
+    },
+    async renewLock(name, token) { return locks.get(name) === token },
+    async releaseLock(name, token) { if (locks.get(name) === token) locks.delete(name) },
+    async getString(k) { return strings.get(k) ?? null },
+    async setString(k, v, _ttl, nx) {
+      if (nx && strings.has(k)) return false
+      strings.set(k, v)
+      return true
+    },
+    async delKey(k) { strings.delete(k) },
+    async close() {},
+  }
+}
+
 async function setup(t: TestContext) {
-  const dir = await mkdtemp(join(tmpdir(), 'fleet-'))
+  const dir = await mkdtemp(join(tmpdir(), 'stateless-ha-'))
   const db = await openDatabase(dir)
   t.after(async () => { await db.close(); await rm(dir, { recursive: true, force: true }) })
   const ws = new Workspaces(db)
   await ws.ensure()
-  await db.rows("INSERT INTO ac_environments(account,holder,expires_ms) VALUES('alice','owner1',db_now_ms()+60000)")
-  const { leaseEpoch } = await ws.claim('alice', 'owner1', '127.0.0.1')
-  await ws.update('alice', leaseEpoch, { state: 'running', sandboxId: 'vm1' })
+  const box = new SecretBox(key)
+  const keys = new SandboxKeys(db, box)
+  const resumeStore = new ResumeStore(db, box)
+  const cache = createMemoryCache()
+
+  const cubeId = 'cube-vm-1'
+  const sandboxId = createHash('sha256').update(cubeId).digest('hex').slice(0, 12)
+  const traffic = 'cube-traffic-secret'
+  const launchPath = '/?token=launchtok'
+  let vmState = 'running'
   const calls: string[] = []
-  const dsh = createServer(async (req, res) => {
+  const cubeApiCalls: string[] = []
+
+  const cube = createServer(async (req, res) => {
     let body = ''
     for await (const chunk of req) body += chunk
-    calls.push(JSON.stringify({ url: req.url, body, cookie: req.headers.cookie, hop: req.headers['x-ares-gateway-hop'] }))
+    if (req.url === `/sandboxes/${cubeId}/timeout` && req.method === 'POST') {
+      cubeApiCalls.push('timeout:' + body)
+      return res.writeHead(vmState === 'missing' ? 404 : 204).end()
+    }
+    if (req.url === `/sandboxes/${cubeId}/pause` && req.method === 'POST') {
+      cubeApiCalls.push('pause')
+      vmState = 'paused'
+      return res.writeHead(204).end()
+    }
+    if (req.url === `/sandboxes/${cubeId}`) {
+      if (req.method === 'DELETE') {
+        cubeApiCalls.push('delete')
+        vmState = 'missing'
+        return res.writeHead(204).end()
+      }
+      return res.writeHead(vmState === 'missing' ? 404 : 200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ state: vmState, sandboxID: cubeId, templateID: 'ac-dsh' }))
+    }
+    if (req.url?.startsWith('/v2/sandboxes/') && req.url.endsWith('/connect')) {
+      cubeApiCalls.push('connect')
+      vmState = 'running'
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ sandboxID: cubeId, envdVersion: '0.2.10' }))
+    }
+    // CubeProxy DSH endpoints
+    if (req.url === launchPath) {
+      calls.push('dsh-auth')
+      return res.writeHead(302, { 'set-cookie': 'dsh=shared-cookie; Path=/; HttpOnly' }).end()
+    }
+    if (req.url === '/api/session/list' || req.url === '/api/schedule/list') {
+      return res.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ result: { ok: true, value: { items: [], total: 0 } } }))
+    }
+    calls.push(JSON.stringify({
+      url: req.url,
+      body,
+      cookie: req.headers.cookie,
+      cubeId: req.headers['e2b-sandbox-id'],
+      port: req.headers['e2b-sandbox-port'],
+      traffic: req.headers['e2b-traffic-access-token'],
+    }))
     res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': 'dsh=private' }).end(body)
   })
-  dsh.on('upgrade', (req, socket) => {
-    calls.push('ws:' + req.headers.cookie)
+  cube.on('upgrade', (req, socket) => {
+    calls.push('ws:' + req.headers.cookie + ':' + req.headers['e2b-sandbox-id'] + ':' + req.headers['e2b-sandbox-port'])
     socket.on('error', () => socket.destroy())
     socket.on('end', () => socket.destroy())
     socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n')
@@ -66,116 +156,305 @@ async function setup(t: TestContext) {
     }
     socket.on('data', data => socket.write(data))
   })
-  const serviceUrl = 'http://127.0.0.1:' + await listen(t, dsh)
-  const handle = { id: 'vm1', provider: 'local', user: 'alice', serviceUrl, serviceToken: 'mock' }
+  const cubeUrl = 'http://127.0.0.1:' + await listen(t, cube)
+
+  // Seed a running workspace with NO ac_environments owner lease (stateless steady state!).
+  await keys.record({ sandboxId, account: 'alice', provider: 'cubesandbox', cubeSandboxId: cubeId, envdToken: 'envd-secret' })
+  await resumeStore.saveRunning('alice', sandboxId, {
+    cubeId, template: 'ac-dsh', traffic, createdAt: 1000, dshPid: 101, launchPath,
+  })
+  const seedOwner = await new Environments(db, 30_000).acquire('alice')
+  const claimed = await ws.claim('alice', seedOwner.holder)
+  await ws.update('alice', claimed.leaseEpoch, {
+    state: 'running',
+    sandboxId,
+    templateId: 'ac-dsh',
+    trafficTokenEnc: box.seal(traffic, 'traffic:alice:' + sandboxId),
+    dshCookieEnc: box.seal('dsh=owner', 'dsh:alice:' + sandboxId),
+  })
+  await seedOwner.release()
+
   const accounts = new AccountStore()
   for (const user of ['alice', 'bob']) accounts.add(user, '0'.repeat(64))
   const storage = new LocalFsStorage(dir)
-  const config = { ...loadConfig(), publicOrigin: origin.origin, autoLoginUser: undefined }
-  const destinations: string[] = []
-  async function replica(ip: string, port: number) {
+  const config = {
+    ...loadConfig(),
+    mode: 'cubesandbox' as const,
+    cube: { apiUrl: cubeUrl, proxyUrl: cubeUrl, apiKey: 'test-key', template: 'ac-dsh', pluginMode: false },
+    publicOrigin: origin.origin,
+    autoLoginUser: undefined,
+  }
+  const nowRef = { now: Date.now() }
+
+  async function replica() {
     const sessions = new SessionStore({ ttlMs: 60000, cookieSecure: true })
     await sessions.restorePasswords(db, accounts, key)
-    const fleet = new GatewayFleet(db, { ip, service: 'peers', port, origin, tls: false, key }, async name => {
-      destinations.push(name)
-      return ['127.0.0.1']
-    })
-    let running = ip === '127.0.0.1'
+    sessions.enableSharedState({ db, cache })
+    const lifecycle = new GatewayLifecycle()
+    const runtime = new CubeSandboxRuntime(config.cube, 180_000, config.guestDir, undefined, keys, resumeStore)
     let failure: string | undefined
-    const pool = {
-      getActive: (u: string) => u === 'alice' && running ? { handle, dshCookie: 'dsh=owner' } : null,
-      getStatus: () => ({ id: running ? 'vm1' : null, state: running ? 'running' : 'sleeping' }),
-      adjustWsCount() {},
-      async turnCompleted(user: string) { calls.push('complete:' + user) },
-      async recoverExisting(user: string, id: string) {
-        calls.push('recover:' + user + ':' + id)
-        return running = user === 'alice' && id === 'vm1'
-      },
-      async wake() { throw Error(failure ?? 'must not create a VM') },
-      async sleep() { if (failure) throw Error(failure) },
-    } as unknown as AccountSandboxPool
+    const pool = new AccountSandboxPool({
+      workspaces: ws,
+      cache,
+      sealBox: box,
+      runtime,
+      storage,
+      getUserSessionState: u => sessions.getUserState(u),
+      idleTimeoutMs: 600_000,
+      syncIntervalMs: 0,
+      renewIntervalMs: 30_000,
+      clock: () => nowRef.now,
+      native: { environments: new Environments(db, 30_000), enabled: u => accounts.has(u), earlyMs: 1000, batchSize: 10 },
+    })
+    const origWake = pool.wake.bind(pool)
+    const origSleep = pool.sleep.bind(pool)
+    pool.wake = async (...args) => { if (failure) throw Error(failure); return origWake(...args) }
+    pool.sleep = async (...args) => { if (failure) throw Error(failure); return origSleep(...args) }
+    pool.turnCompleted = async (user: string) => { calls.push('complete:' + user) }
+    t.after(() => pool.shutdownAll())
+
     const clients = new Clients([{ id: 'service', user: 'alice', scopes: ['aresclaw.sandbox.lifecycle'],
       tokenSha256: createHash('sha256').update(pat).digest('hex') }], user => accounts.has(user))
     const agent = new AgentApi(clients, new Tasks(db), new Files(storage), {
-      pool, sandbox() { throw Error('status must not open a VM') },
+      pool, workspaces: ws, db, cache, sandbox() { throw Error('status must not open a VM') },
     })
-    const server = createAresClawServer({ config, accounts, pool, storage, sessions, fleet, agent })
+    const server = createAresClawServer({ config, accounts, pool, storage, sessions, lifecycle, agent })
     const address = await listen(t, server)
-    return { fleet, sessions, server, address, url: 'http://127.0.0.1:' + address, fail(message: string) { failure = message } }
+    return {
+      lifecycle, sessions, server, pool, runtime, address,
+      url: 'http://127.0.0.1:' + address,
+      fail(message: string) { failure = message },
+      crash() { server.closeAllConnections(); server.close() },
+    }
   }
-  const owner = await replica('127.0.0.1', 0)
-  const edge = await replica('127.0.0.2', owner.address)
+
+  const replicaA = await replica()
+  const replicaB = await replica()
+  const replicaC = await replica()
   const login = async (user: string) => {
-    const session = await edge.sessions.createPassword(user)
-    return edge.sessions.cookieName + '=' + session.token
+    const session = await replicaA.sessions.createPassword(user)
+    return replicaA.sessions.cookieName + '=' + session.token
   }
   const cookie = await login('alice')
-  const send = (path: string, init: RequestInit = {}) => fetch(edge.url + path, {
+  const sendTo = (target: { url: string }, path: string, init: RequestInit = {}) => fetch(target.url + path, {
     ...init, headers: { cookie, origin: origin.origin, ...init.headers },
   })
-  return { db, config, login, owner, edge, send, cookie, calls, destinations, replica }
+  return {
+    db, ws, cache, config, sandboxId, cubeId, nowRef, login,
+    replicaA, replicaB, replicaC, sendTo, cookie, calls, cubeApiCalls, replica,
+  }
 }
 
-it('routes authenticated HTTP once, preserves streaming bodies and isolates cookies and accounts', async t => {
-  const { login, send, calls, destinations } = await setup(t)
+it('routes authenticated HTTP directly from any replica to CubeProxy with zero hops, zero connect() and zero owner lease', async t => {
+  const { login, replicaA, replicaB, replicaC, sendTo, calls, cubeApiCalls, cubeId, cache } = await setup(t)
   const payload = JSON.stringify({ text: '完整对话', account: 'bob' })
   const path = '/api/session/prompt?account=bob'
-  const res = await send(path, { method: 'POST', body: payload, headers: { 'x-forwarded-host': 'other' } })
-  assert.equal(res.status, 200)
-  assert.equal(await res.text(), payload)
-  assert.equal(res.headers.get('set-cookie'), null)
-  assert.equal((await send('/_ac/api/activity', { method: 'POST' })).status, 204)
-  assert.equal((await send(path, { headers: { cookie: await login('bob') } })).status, 503)
-  assert.equal((await send(path, { headers: { origin: 'https://bad.example.test' } })).status, 403)
-  assert.equal((await send(path, { headers: { 'x-ares-gateway-hop': 'forged' } })).status, 403)
-  assert.deepEqual(calls.map(c => JSON.parse(c)), [{ url: path, body: payload, cookie: 'dsh=owner' }])
-  assert.deepEqual(destinations, ['peers'])
+
+  // Both replicaB and replicaC proxy directly to CubeProxy without touching replicaA or Sandbox.connect().
+  for (const target of [replicaB, replicaC, replicaA]) {
+    const res = await sendTo(target, path, { method: 'POST', body: payload, headers: { 'x-forwarded-host': 'other' } })
+    assert.equal(res.status, 200)
+    assert.equal(await res.text(), payload)
+    assert.equal(res.headers.get('set-cookie'), null)
+  }
+  assert.equal(cubeApiCalls.length, 0)
+  assert.ok(cache.routes.has('alice'))
+  assert.ok(cache.activities.has('alice'))
+  assert.equal((await sendTo(replicaB, '/_ac/api/activity', { method: 'POST' })).status, 204)
+  assert.equal((await sendTo(replicaB, path, { headers: { cookie: await login('bob') } })).status, 503)
+  assert.equal((await sendTo(replicaB, path, { headers: { origin: 'https://bad.example.test' } })).status, 403)
+  assert.equal(calls.length, 3)
+  assert.deepEqual(JSON.parse(calls[0]!), {
+    url: path, body: payload, cookie: 'dsh=owner', cubeId, port: '3081', traffic: 'cube-traffic-secret',
+  })
+})
+
+it('survives sudden SIGKILL-like pod crash with immediate zero-503 failover for HTTP and WebSocket', { timeout: 5000 }, async t => {
+  const { replicaA, replicaB, replicaC, sendTo, cookie, calls, cubeApiCalls, cubeId } = await setup(t)
+  // First request hits replicaA, then replicaA crashes suddenly with zero graceful drain.
+  assert.equal((await sendTo(replicaA, '/api/ping', { method: 'POST', body: 'a' })).status, 200)
+  replicaA.crash()
+
+  // Immediately route HTTP and WS to surviving replicas B & C: 0ms wait, 0 503s!
+  const resB = await sendTo(replicaB, '/api/ping', { method: 'POST', body: 'after-crash' })
+  assert.equal(resB.status, 200)
+  assert.equal(await resB.text(), 'after-crash')
+
+  const client = request(replicaC.url + '/api/remote.mux', {
+    headers: { cookie, origin: origin.origin, connection: 'Upgrade', upgrade: 'websocket' },
+  })
+  client.end()
+  const [, socket] = await once(client, 'upgrade')
+  t.after(() => socket.destroy())
+  socket.write('hello-after-crash')
+  assert.equal((await once(socket, 'data'))[0].toString(), 'hello-after-crash')
+  assert.ok(calls.includes(`ws:dsh=owner:${cubeId}:3081`))
+  assert.equal(cubeApiCalls.length, 0)
+})
+
+it('renews CubeSandbox timeout remotely from a surviving governance leader after creator pod crash', async t => {
+  const { replicaA, replicaB, nowRef, cubeApiCalls } = await setup(t)
+  replicaA.crash()
+  nowRef.now += 65_000
+  await replicaB.pool.tick()
+  assert.ok(cubeApiCalls.some(c => c.startsWith('timeout:')))
+})
+
+it('keeps one scheduler during Redis outage, lease takeover and Redis recovery', async t => {
+  const { db, replicaA, replicaB, replicaC, nowRef, cubeApiCalls, cache } = await setup(t)
+  const a = replicaA.pool, b = replicaB.pool, c = replicaC.pool
+  const due = t.mock.method(Environments.prototype, 'due')
+  const reconcile = t.mock.method(CubeSandboxRuntime.prototype, 'reconcile', async () => ({
+    lost: new Set<string>(), running: new Map<string, string>(),
+  }))
+  const timeouts = () => cubeApiCalls.filter(call => call.startsWith('timeout:')).length
+  const acquire = cache.tryAcquireLock
+  const renew = cache.renewLock
+  cache.tryAcquireLock = async () => { throw Error('Redis unavailable') }
+  cache.renewLock = async () => false
+  await a.tick()
+  await Promise.all([b.tick(), c.tick()])
+  assert.equal(timeouts(), 1)
+  assert.equal(due.mock.callCount(), 1)
+  assert.equal(reconcile.mock.callCount(), 1)
+
+  // The surviving gateways have already flushed activity. Takeover must not wait for the next flush.
+  await db.rows("UPDATE ac_environments SET expires_ms=0 WHERE account=':governance'")
+  nowRef.now += 5000
+  await Promise.all([b.tick(), c.tick()])
+  assert.equal(timeouts(), 2)
+  assert.equal(due.mock.callCount(), 2)
+  assert.equal(reconcile.mock.callCount(), 2)
+
+  cache.tryAcquireLock = acquire
+  cache.renewLock = renew
+  nowRef.now += 60_000
+  await Promise.all([b.tick(), c.tick()])
+  assert.equal(timeouts(), 3)
+  assert.equal(due.mock.callCount(), 3)
+  assert.equal(reconcile.mock.callCount(), 3)
+})
+
+it('does not treat a busy Redis lock as an outage or elect two leaders on a partial outage', async t => {
+  const { replicaA, replicaB, replicaC, cache, cubeApiCalls, nowRef } = await setup(t)
+  const due = t.mock.method(Environments.prototype, 'due')
+  t.mock.method(CubeSandboxRuntime.prototype, 'reconcile', async () => ({
+    lost: new Set<string>(), running: new Map<string, string>(),
+  }))
+  await replicaA.pool.tick()
+  await replicaB.pool.tick()
+  cache.tryAcquireLock = async () => { throw Error('Redis unavailable on C') }
+  await replicaC.pool.tick()
+  assert.equal(due.mock.callCount(), 1)
+  assert.equal(cubeApiCalls.filter(call => call.startsWith('timeout:')).length, 1)
+  cache.renewLock = async () => false
+  nowRef.now += 60_000
+  await Promise.all([replicaA.pool.tick(), replicaB.pool.tick(), replicaC.pool.tick()])
+  assert.equal(due.mock.callCount(), 2)
+  assert.equal(cubeApiCalls.filter(call => call.startsWith('timeout:')).length, 2)
+})
+
+async function runningFleet(t: TestContext, count: number) {
+  const fleet = await setup(t)
+  const { replicaA: { runtime }, db } = fleet
+  const seed = await runtime.resolveRunning('alice')
+  assert.ok(seed)
+  await db.rows(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?)
+    INSERT INTO workspaces(workspace_id,owner_sub,name,sandbox_id,sandbox_state,last_active_at)
+    SELECT 'ws-'||n, 'alice', 'project', 'ws-'||n, 'running', last_active_at
+    FROM ids CROSS JOIN workspaces WHERE workspace_id='alice'`, count - 1)
+  runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+  runtime.resolveRunning = async id => id === 'alice' ? seed : {
+    ...seed, handle: { ...seed.handle, workspaceId: id, id, cubeSandboxId: id },
+  }
+  return fleet
+}
+
+it('visits all 2,000 running workspaces once with bounded concurrency even across a slow scan', async t => {
+  const { replicaA: { pool, runtime }, cache, nowRef, cubeId } = await runningFleet(t, 2000)
+  const pages = t.mock.method(cache, 'getActivities')
+  const visits: string[] = []
+  let active = 0
+  let peak = 0
+  let overlap: Promise<void> | undefined
+  runtime.extendById = async id => {
+    visits.push(id)
+    peak = Math.max(peak, ++active)
+    if (!overlap) {
+      nowRef.now += 60_000
+      overlap = pool.tick()
+    }
+    await new Promise<void>(resolve => setImmediate(resolve))
+    active--
+    if (id === 'ws-100') throw Error('one timeout request failed')
+    return true
+  }
+  await pool.tick()
+  await overlap
+  assert.equal(new Set(visits).size, 2000)
+  assert.equal(visits.length, 2000)
+  assert.ok(visits.includes(cubeId))
+  assert.ok(peak > 1 && peak <= 16)
+  assert.deepEqual(pages.mock.calls.map(call => call.arguments[0].length), [500, 500, 500, 500])
+  assert.equal(pool.getEvents('ws-100').at(-1)?.detail, 'renew-unconfirmed')
+})
+
+it('stops dispatching renewals when another gateway takes the governance lease', async t => {
+  const { replicaA: { pool, runtime }, cache } = await runningFleet(t, 33)
+  const resolveRunning = runtime.resolveRunning
+  const extend = t.mock.method(runtime, 'extendById', async () => true)
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  let resolved = 0
+  runtime.resolveRunning = async id => {
+    resolved++
+    started.resolve()
+    await resume.promise
+    return resolveRunning(id)
+  }
+  const pending = pool.tick()
+  await started.promise
+  cache.renewLock = cache.tryAcquireLock = async () => false
+  await pool.tick()
+  resume.resolve()
+  await pending
+  assert.equal(resolved, 16)
+  assert.equal(extend.mock.callCount(), 0)
+})
+
+it('renews a remote sandbox when an active DSH task prevents idle suspension', async t => {
+  const { replicaA: { pool, runtime }, cubeApiCalls, nowRef } = await setup(t)
+  runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+  const sleep = t.mock.method(pool, 'sleep', async () => { throw new TaskBusy() })
+  nowRef.now += 360_000
+  await pool.tick()
+  assert.equal(sleep.mock.callCount(), 1)
+  assert.equal(cubeApiCalls.filter(call => call.startsWith('timeout:')).length, 1)
 })
 
 it('shares login and logout across three replicas without a sticky ingress', async t => {
-  const { edge, owner, cookie, send, replica } = await setup(t)
-  const other = await replica('127.0.0.3', owner.address)
+  const { replicaA, replicaB, replicaC, cookie, sendTo } = await setup(t)
   const headers = { cookie, origin: origin.origin }
   const path = '/_ac/api/activity'
-  assert.equal((await fetch(other.url + path, { method: 'POST', headers })).status, 204)
-  const logout = await send('/_ac/logout', { method: 'POST', redirect: 'manual' })
+  assert.equal((await fetch(replicaC.url + path, { method: 'POST', headers })).status, 204)
+  const logout = await sendTo(replicaB, '/_ac/logout', { method: 'POST', redirect: 'manual' })
   assert.equal(logout.status, 303)
   assert.match(logout.headers.get('set-cookie')!, /Max-Age=0/)
-  for (const { url } of [edge, owner, other]) {
+  for (const { url } of [replicaA, replicaB, replicaC]) {
     assert.equal((await fetch(url + path, { method: 'POST', headers })).status, 401)
   }
 })
 
-it('accepts each sealed internal hop only once, for its original operation', async t => {
-  const { owner, send, cookie } = await setup(t)
-  const path = '/_ac/api/activity'
-  let sealed = ''
-  owner.server.prependOnceListener('request', req => {
-    sealed = String(req.headers['x-ares-gateway-hop'])
-    assert.equal(req.headers.cookie, undefined)
-  })
-  assert.equal((await send(path, { method: 'POST' })).status, 204)
-  assert.ok(sealed.startsWith('v1:') && !sealed.includes(cookie))
-  for (const suffix of [path, '/_ac/api/wake', '/v1/agent/sandbox/wake']) {
-    const response = await fetch(owner.url + suffix, {
-      method: 'POST', headers: { origin: origin.origin, 'x-ares-gateway-hop': sealed },
-    })
-    assert.equal(response.status, 403)
-  }
-})
-
-it('checks machine scopes before routing and never substitutes a browser login', async t => {
-  const { edge, send, destinations, calls } = await setup(t)
+it('checks machine scopes and reports running/paused status directly from any replica', async t => {
+  const { replicaB, sendTo, calls, sandboxId } = await setup(t)
   const path = '/v1/agent/sandbox'
   const headers = { authorization: 'Bearer ' + pat }
-  assert.equal((await send(path)).status, 401)
-  assert.equal((await send(path + '/files', { headers })).status, 403)
-  assert.deepEqual(destinations, [])
-  assert.equal((await fetch(edge.url + '/api/session/list', { headers })).status, 401)
-  const res = await send(path + '?user=bob', { headers })
+  assert.equal((await sendTo(replicaB, path)).status, 401)
+  assert.equal((await sendTo(replicaB, path + '/files', { headers })).status, 403)
+  assert.equal((await fetch(replicaB.url + '/api/session/list', { headers })).status, 401)
+  const res = await sendTo(replicaB, path + '?user=bob', { headers })
   assert.equal(res.status, 200)
-  assert.deepEqual(await res.json(), { id: 'vm1', state: 'running' })
-  assert.deepEqual(destinations, ['peers'])
+  assert.deepEqual(await res.json(), { id: sandboxId, state: 'running' })
   assert.deepEqual(calls, [])
 })
 
@@ -191,21 +470,21 @@ it('allows only the configured HTTPS origin for direct portal transfers', async 
     ['https://*.example.test', false],
   ] as const) {
     process.env.ARES_S3_PRESIGN_ENDPOINT = endpoint
-    const { send } = await setup(t)
-    const csp = (await send('/_ac/')).headers.get('content-security-policy')!
+    const { replicaB, sendTo } = await setup(t)
+    const csp = (await sendTo(replicaB, '/_ac/')).headers.get('content-security-policy')!
     assert.equal(csp.includes('connect-src'), allowed)
     if (allowed) assert.ok(csp.endsWith("connect-src 'self' https://objects.example.test:8443"))
     assert.doesNotMatch(csp, /user|pass|private|key=abc/)
   }
 })
 
-it('the browser retries a draining owner and requests reattachment without sending a prompt', async () => {
+it('the browser retries a draining replica and requests reattachment without sending a prompt', async () => {
   const script = await readFile(new URL('../public/activity.mjs', import.meta.url), 'utf8')
   const callbacks: (() => Promise<void>)[] = []
   const calls: string[] = []
   const responses = [
     new Response(null, { status: 503 }),
-    Response.json({ fleet: true, reconnect: true, sandbox: { state: 'sleeping' } }),
+    Response.json({ reconnect: true, sandbox: { state: 'running' } }),
     Response.json({ connected: true }),
   ]
   runInNewContext(script, {
@@ -223,57 +502,40 @@ it('the browser retries a draining owner and requests reattachment without sendi
     'POST /_ac/api/reconnect', 'reload'])
 })
 
-it('preserves backpressure and lifecycle errors from the owning replica', async t => {
-  const { owner, send } = await setup(t)
+it('preserves backpressure and lifecycle errors on any replica', async t => {
+  const { replicaB, sendTo } = await setup(t)
   for (const error of ['sandbox-quota-exceeded', 'workspace-restore-limit']) {
-    owner.fail(error)
-    const response = await send('/_ac/api/wake', { method: 'POST' })
+    replicaB.fail(error)
+    const response = await sendTo(replicaB, '/_ac/api/wake', { method: 'POST' })
     assert.equal(response.status, 429)
     assert.equal(response.headers.get('retry-after'), '5')
     assert.deepEqual(await response.json(), { error })
   }
-  owner.fail('workspace-pause-unavailable')
-  const response = await send('/_ac/api/sleep', { method: 'POST' })
+  replicaB.fail('workspace-pause-unavailable')
+  const response = await sendTo(replicaB, '/_ac/api/sleep', { method: 'POST' })
   assert.equal(response.status, 409)
   assert.deepEqual(await response.json(), { error: 'workspace-pause-unavailable' })
 })
 
-it('rejects a stale cached lease before DSH, never replays POST, and refuses untrusted destinations', async t => {
-  const { db, send, calls } = await setup(t)
-  assert.equal((await send('/_ac/api/activity', { method: 'POST' })).status, 204)
-  await db.rows("UPDATE ac_environments SET holder='owner2'")
-  await db.rows("UPDATE workspaces SET lease_holder='owner2'")
-  const post = () => send('/api/session/prompt', { method: 'POST', body: 'ask once' })
-  assert.equal((await post()).status, 503)
-  assert.deepEqual(calls, [])
-  assert.equal((await post()).status, 200)
-  await db.rows("UPDATE workspaces SET upstream_host='10.1.2.3'")
-  assert.equal((await post()).status, 503)
-  for (const ip of ['169.254.169.254', 'localhost', '127.0.0.1:4444', 'https://example.test/']) {
-    await db.rows('UPDATE workspaces SET upstream_host=?', ip)
-    assert.equal((await post()).status, 503)
-  }
-  await db.rows("UPDATE workspaces SET upstream_host='127.0.0.1',owner_sub='bob'")
-  assert.equal((await post()).status, 503)
-  assert.equal(calls.length, 1)
-})
+it('invalidates route cache and rejects reconnect when a workspace is paused', async t => {
+  const { db, cache, replicaB, sendTo, calls } = await setup(t)
+  // Running workspace can rebind via /_ac/api/reconnect.
+  assert.equal((await sendTo(replicaB, '/_ac/api/reconnect', { method: 'POST' })).status, 200)
+  assert.ok(calls.includes('dsh-auth'))
 
-it('reconnect is limited to the previously running sandbox and ignores paused workspaces', async t => {
-  const { db, send, calls } = await setup(t)
-  await db.rows('UPDATE ac_environments SET holder=NULL,expires_ms=0')
-  const state = () => send('/_ac/api/state?connection=1').then(res => res.json())
-  const reconnect = () => send('/_ac/api/reconnect', { method: 'POST' })
-  assert.equal((await state()).reconnect, true)
-  assert.equal((await reconnect()).status, 200)
+  // Transition workspace to paused and clear route cache.
   await db.rows("UPDATE workspaces SET sandbox_state='paused'")
-  assert.equal((await state()).reconnect, false)
-  assert.equal((await reconnect()).status, 409)
-  assert.deepEqual(calls, ['recover:alice:vm1'])
+  await cache.delRoute('alice')
+  const state = await (await sendTo(replicaB, '/_ac/api/state?connection=1')).json()
+  assert.equal(state.sandbox.state, 'paused')
+  assert.equal(state.reconnect, false)
+  assert.equal((await sendTo(replicaB, '/_ac/api/reconnect', { method: 'POST' })).status, 409)
+  assert.equal((await sendTo(replicaB, '/api/ping', { method: 'POST', body: 'x' })).status, 503)
 })
 
-it('forwards native WS and drains it with a restart code while separating readiness and liveness', { timeout: 5000 }, async t => {
-  const { edge, owner, cookie, calls } = await setup(t)
-  const client = request(edge.url + '/api/remote.mux', { headers: {
+it('drains open WebSockets with restart code 1012 while separating readiness and liveness', { timeout: 5000 }, async t => {
+  const { replicaB, cookie, calls, cubeId } = await setup(t)
+  const client = request(replicaB.url + '/api/remote.mux', { headers: {
     cookie, origin: origin.origin, connection: 'Upgrade', upgrade: 'websocket',
   } })
   client.end()
@@ -281,36 +543,19 @@ it('forwards native WS and drains it with a restart code while separating readin
   t.after(() => socket.destroy())
   socket.write('ping')
   assert.equal((await once(socket, 'data'))[0].toString(), 'ping')
-  assert.deepEqual(calls, ['ws:dsh=owner'])
+  assert.ok(calls.includes(`ws:dsh=owner:${cubeId}:3081`))
   const closed = once(socket, 'data')
-  const draining = owner.fleet.drain(500)
+  const draining = replicaB.lifecycle.drain(500)
   assert.deepEqual((await closed)[0], Buffer.from([0x88, 2, 3, 0xf4]))
   socket.destroy()
   await draining
-  assert.equal((await fetch(owner.url + '/_ac/ready')).status, 503)
-  assert.equal((await fetch(owner.url + '/_ac/health')).status, 200)
+  assert.equal((await fetch(replicaB.url + '/_ac/ready')).status, 503)
+  assert.equal((await fetch(replicaB.url + '/_ac/health')).status, 200)
 })
 
-it('cuts an open WebSocket when its original lease changes', { timeout: 5000 }, async t => {
-  const { db, edge, cookie } = await setup(t)
-  await db.rows('UPDATE ac_environments SET expires_ms=db_now_ms()+800')
-  const client = request(edge.url + '/api/remote.mux', { headers: {
-    cookie, origin: origin.origin, connection: 'Upgrade', upgrade: 'websocket',
-  } })
-  client.end()
-  const [, socket] = await once(client, 'upgrade')
-  t.after(() => socket.destroy())
-  socket.resume()
-  const closed = once(socket, 'close')
-  await db.rows("UPDATE ac_environments SET holder='successor',expires_ms=db_now_ms()+60000")
-  await db.rows("UPDATE workspaces SET lease_holder='successor'")
-  await closed
-  assert.equal(socket.destroyed, true)
-})
-
-it('observes turn completion at the DSH-facing owner exactly once while forwarding the same bytes', { timeout: 5000 }, async t => {
-  const { edge, cookie, calls } = await setup(t)
-  const client = request(edge.url + '/api/remote.mux?events=1', { headers: {
+it('observes turn completion directly at the serving replica while forwarding the same bytes', { timeout: 5000 }, async t => {
+  const { replicaC, cookie, calls, cubeId } = await setup(t)
+  const client = request(replicaC.url + '/api/remote.mux?events=1', { headers: {
     cookie, origin: origin.origin, connection: 'Upgrade', upgrade: 'websocket',
     'sec-websocket-extensions': 'permessage-deflate',
   } })
@@ -320,13 +565,7 @@ it('observes turn completion at the DSH-facing owner exactly once while forwardi
   let received = head.toString()
   while (!received.includes('turn/end')) received += (await once(socket, 'data'))[0].toString()
   assert.match(received, /turn\/start/)
-  assert.deepEqual(calls, ['ws:dsh=owner', 'complete:alice'])
-})
-
-it('keeps a standalone gateway unchanged and rejects partial fleet configuration', async t => {
-  const { db, config } = await setup(t)
-  assert.equal(GatewayFleet.fromEnvironment(db, config, {}), undefined)
-  assert.throws(() => GatewayFleet.fromEnvironment(db, config, { ARES_GATEWAY_POD_IP: '127.0.0.1' }))
+  assert.deepEqual(calls, [`ws:dsh=owner:${cubeId}:3081`, 'complete:alice'])
 })
 
 it('only accepts matching live DSH turn events across frame and TCP boundaries', () => {

@@ -20,24 +20,38 @@ export interface SavedUserState {
 }
 
 const segment = /^[a-zA-Z0-9_-]{1,128}$/
+const wsSegment = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/
 
 function sha256(data: Buffer) {
   return createHash('sha256').update(data).digest('hex')
 }
 
-export function userStateKey(user: string, version: string, sessionId?: string): string {
-  const prefix = `users/${user}/revs/`
-  if (version.startsWith(prefix)) version = version.slice(prefix.length)
-  if (!validUsername(user) || !segment.test(version) || (sessionId !== undefined && !segment.test(sessionId))) {
+export function userStateKey(user: string, version: string, sessionId?: string, workspaceId?: string): string {
+  const ws = workspaceId && workspaceId !== user ? workspaceId : undefined
+  const wsPrefix = ws ? `users/${user}/workspaces/${ws}/revs/` : `users/${user}/revs/`
+  if (version.startsWith(wsPrefix)) version = version.slice(wsPrefix.length)
+  else if (version.startsWith(`users/${user}/revs/`)) version = version.slice(`users/${user}/revs/`.length)
+  if (!validUsername(user) || !segment.test(version) || (ws && !wsSegment.test(ws)) ||
+      (sessionId !== undefined && !segment.test(sessionId))) {
     throw new Error('Invalid user state object path')
   }
-  const dir = sessionId ? `sessions/${sessionId}` : 'profile'
-  return `users/${user}/${dir}/${version}.tar.zst`
+  if (!sessionId) return `users/${user}/profile/${version}.tar.zst`
+  return ws
+    ? `users/${user}/workspaces/${ws}/sessions/${sessionId}/${version}.tar.zst`
+    : `users/${user}/sessions/${sessionId}/${version}.tar.zst`
 }
 
-function ownsPart(user: string, ref: BlobRef, id?: string) {
+function ownsPart(user: string, ref: BlobRef, id?: string, workspaceId?: string) {
   const version = ref.key.split('/').at(-1)!.replace(/\.tar\.zst$/, '')
-  return segment.test(version) && ref.key === userStateKey(user, version, id)
+  return segment.test(version) && ref.key === userStateKey(user, version, id, workspaceId)
+}
+
+function sessionIdFromRef(ref: BlobRef, workspaceId?: string, user?: string): string | undefined {
+  const parts = ref.key.split('/')
+  if (workspaceId && user && workspaceId !== user && parts[2] === 'workspaces' && parts[3] === workspaceId && parts[4] === 'sessions') {
+    return parts[5]
+  }
+  return parts[3]
 }
 
 export async function matchesStoredBlob(storage: StorageBackend, ref: BlobRef): Promise<boolean> {
@@ -59,18 +73,20 @@ type StatePart = { name: string; sessionId?: string; ref: BlobRef }
  * same part, with a matching content digest and a verified immutable object. */
 export async function reusableStateParts(
   storage: StorageBackend, user: string, previous: UserManifest | null | undefined, parts: StatePart[],
+  workspaceId?: string,
 ) {
   const reused = new Map<string, { ref: BlobRef; sessions: SessionSummary[] }>()
   if (!previous?.sessionBlobs || previous.user !== user) return reused
-  const old = new Map(previous.sessionBlobs.map(ref => [ref.key.split('/')[3], ref]))
+  const old = new Map(previous.sessionBlobs.map(ref => [sessionIdFromRef(ref, workspaceId, user), ref]))
   const candidates = parts.filter(({ sessionId, ref }) => {
     const prior = sessionId ? old.get(sessionId) : previous.dshStateBlob
-    return prior && prior.sha256 === ref.sha256 && prior.bytes === ref.bytes && ownsPart(user, prior, sessionId)
+    return prior && prior.sha256 === ref.sha256 && prior.bytes === ref.bytes && ownsPart(user, prior, sessionId, workspaceId)
   })
   const summaries = new Map<string, SessionSummary>()
   if (candidates.some(part => part.sessionId && part.sessionId !== '_attachments')) {
     const indexRef = previous.indexBlob
-    const prefix = `users/${user}/revs/`
+    const ws = workspaceId && workspaceId !== user ? workspaceId : undefined
+    const prefix = ws ? `users/${user}/workspaces/${ws}/revs/` : `users/${user}/revs/`
     if (!indexRef.key.startsWith(prefix) || !/^[a-zA-Z0-9_-]+\/index\.json$/.test(indexRef.key.slice(prefix.length))) return reused
     const raw = await storage.get(indexRef.key)
     if (!raw || sha256(raw) !== indexRef.sha256) return reused
@@ -122,14 +138,18 @@ function pack(records: Buffer[]) {
 /** Bridge-compatible path. Keep original tar metadata instead of extracting user files on the gateway. */
 export async function saveUserState(
   storage: StorageBackend, user: string, version: string, archive: Buffer, sessionPersist: boolean,
-  previous?: UserManifest | null,
+  previous?: UserManifest | null, profilePersist = true, workspaceId?: string,
 ): Promise<SavedUserState> {
   const profile: Buffer[] = []
   const parts = new Map<string, { records: Buffer[]; entries: TarEntry[] }>()
   parseTarEntries(decompressZstdAllFrames(archive), sessionPersist, (entry, record) => {
     const id = partFor(entry.path)
-    if (id === undefined) profile.push(record)
-    else if (sessionPersist && id !== null) {
+    if (id === undefined) {
+      // Standard profile (profilePersist=false) never persists personal profiles/ or custom skills.
+      if (profilePersist || !(entry.path === 'profiles' || entry.path.startsWith('profiles/'))) {
+        profile.push(record)
+      }
+    } else if (sessionPersist && id !== null) {
       const part = parts.get(id) ?? { records: [], entries: [] }
       part.records.push(record)
       part.entries.push(entry)
@@ -139,7 +159,7 @@ export async function saveUserState(
   const sessions: SessionSummary[] = []
   function prepare(records: Buffer[], sessionId?: string) {
     const data = pack(records)
-    const key = userStateKey(user, version, sessionId)
+    const key = userStateKey(user, version, sessionId, workspaceId)
     return { name: key, sessionId, data, ref: { key, bytes: data.length, sha256: sha256(data) } }
   }
   const uploads = [prepare(profile)]
@@ -147,7 +167,7 @@ export async function saveUserState(
     sessions.push(...sessionIndex(part.entries, id))
     uploads.push(prepare(part.records, id))
   }
-  const reused = await reusableStateParts(storage, user, previous, uploads)
+  const reused = await reusableStateParts(storage, user, previous, uploads, workspaceId)
   const refs = await mapArchiveBatches(uploads, async ({ name, data }) => reused.get(name)?.ref ?? storage.put(name, data))
   sessions.sort((a, b) => b.updatedAt - a.updatedAt)
   return { dshStateBlob: refs[0]!, sessionBlobs: refs.slice(1), sessions }
@@ -161,7 +181,10 @@ async function verified(storage: StorageBackend, ref: BlobRef): Promise<Buffer> 
   return buf
 }
 
-export async function loadUserState(storage: StorageBackend, manifest: UserManifest, sessionPersist: boolean): Promise<Buffer> {
+export async function loadUserState(
+  storage: StorageBackend, manifest: UserManifest, sessionPersist: boolean,
+  profilePersist = true, workspaceId?: string,
+): Promise<Buffer> {
   const { user, dshStateBlob, sessionBlobs } = manifest
   const records: Buffer[] = []
   const persist = sessionPersist && manifest.sessionPersist !== false
@@ -170,19 +193,25 @@ export async function loadUserState(storage: StorageBackend, manifest: UserManif
       throw new Error('Unexpected DSH state archive owner')
     }
     const legacy = await verified(storage, dshStateBlob)
-    if (persist) return legacy
+    if (persist && profilePersist) return legacy
     parseTarEntries(decompressZstdAllFrames(legacy), false, (entry, record) => {
-      if (partFor(entry.path) === undefined) records.push(record)
+      const id = partFor(entry.path)
+      if (id === undefined) {
+        if (profilePersist || !(entry.path === 'profiles' || entry.path.startsWith('profiles/'))) records.push(record)
+      } else if (persist && id !== null) {
+        records.push(record)
+      }
     })
     return pack(records)
   }
 
   const read = async (ref: BlobRef, id?: string) => {
-    if (!ownsPart(user, ref, id)) throw new Error('Unexpected DSH state archive owner or path')
+    if (!ownsPart(user, ref, id, workspaceId)) throw new Error('Unexpected DSH state archive owner or path')
     const archive = await verified(storage, ref)
     const part: Buffer[] = []
     parseTarEntries(decompressZstdAllFrames(archive), false, (entry, record) => {
       if (partFor(entry.path) !== id) throw new Error('Unexpected DSH state archive entry')
+      if (!profilePersist && id === undefined && (entry.path === 'profiles' || entry.path.startsWith('profiles/'))) return
       part.push(record)
     })
     return part
@@ -190,7 +219,7 @@ export async function loadUserState(storage: StorageBackend, manifest: UserManif
   const profile = await read(dshStateBlob)
   if (!persist) return pack(profile)
   const sessions = await mapArchiveBatches(sessionBlobs, ref => {
-    const id = ref.key.split('/')[3]
+    const id = sessionIdFromRef(ref, workspaceId, user)
     if (!id) throw new Error('Missing session id')
     return read(ref, id)
   })

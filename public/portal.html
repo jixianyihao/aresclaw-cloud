@@ -28,6 +28,33 @@
   </header>
 
   <main class="shell">
+    <section class="workspace-bar hidden" id="workspaceBar" aria-label="项目工作空间">
+      <div class="workspace-bar-head">
+        <div class="workspace-list" id="workspaceList" role="tablist" aria-label="切换项目"></div>
+        <div class="workspace-actions">
+          <button type="button" class="btn btn-secondary" id="newProjectToggle">+ 新建项目</button>
+          <button type="button" class="btn btn-ghost btn-danger hidden" id="deleteProjectBtn">删除当前项目</button>
+        </div>
+      </div>
+      <form id="createProjectForm" class="create-project hidden">
+        <div class="create-project-grid">
+          <label class="field">
+            <span>项目名称</span>
+            <input type="text" id="newProjectName" maxlength="64" placeholder="例如：月度财务报表 / 数据分析实验" required>
+          </label>
+          <label class="field">
+            <span>沙盒画像（SandboxProfile）</span>
+            <select id="newProjectProfile"></select>
+          </label>
+        </div>
+        <div class="profile-summary muted" id="profileSummary"></div>
+        <div class="create-project-actions">
+          <button type="submit" class="btn btn-primary" id="createProjectSubmit">创建项目</button>
+          <button type="button" class="btn btn-ghost" id="createProjectCancel">取消</button>
+        </div>
+      </form>
+    </section>
+
     <section class="metrics" aria-label="空间状态概览">
       <article class="metric-card">
         <span class="metric-label">沙盒状态</span>
@@ -104,6 +131,7 @@
     </section>
 
     <section class="panel hidden" id="tab-policy">
+      <div id="policyLockedNotice" class="alert hidden" role="status"></div>
       <form id="policyForm" class="policy-form">
         <label for="policyMode">工作区模式</label>
         <select id="policyMode">

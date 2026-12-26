@@ -21,19 +21,45 @@ export function modeOf(policy: WorkspacePolicy): LifecycleMode {
   return policy.idlePolicy === 'none' ? 'standalone' : policy.idlePolicy
 }
 
+export interface LifecycleTimingOverrides {
+  /** Idle seconds before pause/kill; null/undefined uses default, ignored when idlePolicy === 'none'. */
+  idlePauseSec?: number | null
+  /** Paused retention seconds before destroy; 0 means never expire paused, null/undefined uses default. */
+  pauseRetentionSec?: number | null
+}
+
 // Cube's timeout is a safety net, in seconds. Gateway idle decisions use milliseconds.
-export function lifecycleTiming(policy: WorkspacePolicy) {
+export function lifecycleTiming(policy: WorkspacePolicy, overrides?: LifecycleTimingOverrides) {
   const minute = 60_000
+  const customIdleMs = overrides?.idlePauseSec != null && overrides.idlePauseSec > 0
+    ? overrides.idlePauseSec * 1000
+    : null
+  const customRetentionMs = overrides?.pauseRetentionSec === 0
+    ? null
+    : overrides?.pauseRetentionSec != null && overrides.pauseRetentionSec > 0
+      ? overrides.pauseRetentionSec * 1000
+      : undefined
+
   switch (modeOf(policy)) {
     case 'ephemeral':
       // Recycle at turn completion. Also cap an unused workspace with no completed turn.
-      return { timeoutSeconds: 300, idleMs: 5 * minute, pauseRetentionMs: null }
+      return { timeoutSeconds: 300, idleMs: customIdleMs ?? 5 * minute, pauseRetentionMs: null }
     case 'standalone':
       return { timeoutSeconds: 86400, idleMs: null, pauseRetentionMs: null }
-    case 'pause':
+    case 'pause': {
       // Without a backup the suspended VM is the only copy. Retry connect on the same node.
-      return { timeoutSeconds: 86400, idleMs: 15 * minute, pauseRetentionMs: policy.backupEnabled ? 24 * 60 * minute : null }
-    case 'kill':
-      return { timeoutSeconds: 2100, idleMs: 30 * minute, pauseRetentionMs: null }
+      const idleMs = customIdleMs ?? 15 * minute
+      const defaultRetentionMs = policy.backupEnabled ? 24 * 60 * minute : null
+      const pauseRetentionMs = !policy.backupEnabled
+        ? null
+        : customRetentionMs !== undefined
+          ? customRetentionMs
+          : defaultRetentionMs
+      return { timeoutSeconds: Math.max(86400, Math.ceil(idleMs / 1000) + 300), idleMs, pauseRetentionMs }
+    }
+    case 'kill': {
+      const idleMs = customIdleMs ?? 30 * minute
+      return { timeoutSeconds: Math.max(2100, Math.ceil(idleMs / 1000) + 300), idleMs, pauseRetentionMs: null }
+    }
   }
 }

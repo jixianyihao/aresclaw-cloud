@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadRedisConfig, type RedisConfig } from './storage/redis.js'
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -36,6 +37,7 @@ export interface CubeConfig {
   proxyUrl: string
   template: string
   pluginMode?: boolean
+  modelProxyUrl?: string
   allowOut?: string[]
 }
 
@@ -44,11 +46,14 @@ export interface AppConfig {
   host: string
   port: number
   publicOrigin?: string
+  workspaceDomain?: string
+  cookieDomain?: string
   tlsCertPath?: string
   tlsKeyPath?: string
   storageMode: StorageMode
   dataDir: string
   s3?: S3Config
+  redis?: RedisConfig
   e2b?: E2BConfig
   cube?: CubeConfig
   idleTimeoutMs: number
@@ -161,12 +166,15 @@ export function loadConfig(): AppConfig {
     }
     const domain = process.env.CUBE_SANDBOX_DOMAIN || 'sandbox.ares.test'
     if (!/^[a-z0-9.-]+$/i.test(domain)) throw Error('Invalid CubeSandbox domain')
+    const pluginMode = process.env.ARES_DSH_PLUGIN_MODE === '1'
+    const rawModelProxy = !pluginMode ? process.env.ARES_CUBE_MODEL_PROXY_URL?.trim() : undefined
     cube = {
       apiKey, domain,
       apiUrl: origin(process.env.CUBE_API_URL || 'http://ac-cube-api:3000'),
       proxyUrl: origin(process.env.CUBE_PROXY_URL || 'http://ac-cube-proxy'),
       template: process.env.CUBE_TEMPLATE || 'ac-dsh-web',
-      pluginMode: process.env.ARES_DSH_PLUGIN_MODE === '1',
+      pluginMode,
+      ...(rawModelProxy ? { modelProxyUrl: origin(rawModelProxy) } : {}),
       allowOut: (process.env.CUBE_ALLOW_OUT ?? '').split(',').map(v => v.trim()).filter(Boolean),
     }
   }
@@ -195,11 +203,14 @@ export function loadConfig(): AppConfig {
     host,
     port,
     publicOrigin: process.env.ARES_PUBLIC_ORIGIN || undefined,
+    workspaceDomain: process.env.ARES_WORKSPACE_DOMAIN?.trim() || undefined,
+    cookieDomain: process.env.ARES_COOKIE_DOMAIN?.trim() || undefined,
     tlsCertPath,
     tlsKeyPath,
     storageMode,
     dataDir,
     s3,
+    redis: loadRedisConfig(),
     e2b,
     cube,
     idleTimeoutMs: readInt('ARES_IDLE_TIMEOUT_MS', 5 * 60 * 1000),

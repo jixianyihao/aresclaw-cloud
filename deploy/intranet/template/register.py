@@ -14,7 +14,14 @@ import sys
 import time
 
 ALIAS = "ac-dsh-warm"
-POOLS = {"interactive": "dsh-interactive", "sdk-batch": "dsh-sdk"}
+POOLS = {"interactive": "dsh-interactive", "standard": "dsh-standard", "sdk-batch": "dsh-sdk"}
+POOL_GROUPS = {"interactive": "interactive", "standard": "interactive", "sdk-batch": "sdk-batch"}
+POOL_IMAGES = {"interactive": "ac-dsh-warm", "standard": "ac-dsh-standard", "sdk-batch": "ac-dsh-warm"}
+
+
+def image_for_pool(registry, tag, pool=None, image_name=None):
+    repo = image_name or POOL_IMAGES.get(pool, "ac-dsh-warm")
+    return registry.rstrip("/") + "/" + repo + ":" + tag
 
 
 @contextmanager
@@ -69,12 +76,15 @@ def ready_nodes(detail):
 
 
 def check_pool(call, pool, nodes):
-    other = next(alias for key, alias in POOLS.items() if key != pool)
-    peer = call("/templates/aliases/" + other)
-    if peer:
-        peer_detail = call(template_path(peer["templateID"]))
-        if not peer_detail.get("replicas") or addresses(peer_detail["replicas"]).intersection(nodes):
-            raise SystemExit(f"无法确认与 {other} 节点隔离，请核对另一池副本。")
+    group = POOL_GROUPS[pool]
+    for key, alias in POOLS.items():
+        if POOL_GROUPS[key] == group:
+            continue
+        peer = call("/templates/aliases/" + alias)
+        if peer:
+            peer_detail = call(template_path(peer["templateID"]))
+            if not peer_detail.get("replicas") or addresses(peer_detail["replicas"]).intersection(nodes):
+                raise SystemExit(f"无法确认与 {alias} 节点隔离，请核对另一池副本。")
 
 
 def move_alias(call, pool, source, target):
@@ -196,6 +206,7 @@ def main():
     parser.add_argument("--move-from", help="当前正式模板 ID")
     parser.add_argument("--target", help="切换或回退到的模板 ID")
     parser.add_argument("--tag", default="0.3.0-rc.3-node24-plugin1")
+    parser.add_argument("--image-name", help="覆盖镜像名（standard 池默认 ac-dsh-standard，其余默认 ac-dsh-warm）")
     parser.add_argument("--private", action="store_true", help="交互输入镜像仓库只读凭据")
     args = parser.parse_args()
     if os.environ.get("DSH_TOOLS_IMAGE") and not args.pool:
@@ -208,7 +219,7 @@ def main():
     registry = args.registry.rstrip("/")
     if "://" in registry or "@" in registry or not registry:
         raise SystemExit("REGISTRY 请填写不含协议和凭据的仓库地址与项目名。")
-    image = registry + "/ac-dsh-warm:" + args.tag
+    image = image_for_pool(registry, args.tag, args.pool, args.image_name)
     k = ["kubectl", "--context", args.context, "-n", args.namespace]
     encoded = subprocess.check_output(k + ["get", "secret", "cube-api-key", "-o", "jsonpath={.data.key}"])
     key = base64.b64decode(encoded, validate=True).decode("ascii").strip()

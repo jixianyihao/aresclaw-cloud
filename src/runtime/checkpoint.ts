@@ -19,6 +19,7 @@ interface CheckpointInput {
   nextWakeAt?: number | null
   updatedAt: number
   policy?: WorkspacePolicy
+  profilePersist?: boolean
   guestSnapshot?: string
 }
 
@@ -26,6 +27,8 @@ interface CheckpointInput {
 export async function buildCheckpoint(input: CheckpointInput) {
   const { storage, control, handle, restic, checkpoint, fp, reason, prevManifest, nextWakeAt, updatedAt, policy } = input
   const user = handle.user
+  const workspaceId = handle.workspaceId && handle.workspaceId !== user ? handle.workspaceId : undefined
+  const profilePersist = input.profilePersist ?? handle.profilePersist ?? true
   if (prevManifest && prevManifest.user !== user) throw new Error('Unexpected archive owner')
   const guestSnapshot = policy?.backupEnabled === false ? undefined : input.guestSnapshot
   const saveWorkspace = !guestSnapshot && policy?.backupEnabled !== false
@@ -40,7 +43,8 @@ export async function buildCheckpoint(input: CheckpointInput) {
 
   const expectedRevision = prevManifest?.revision ?? 0
   const revision = expectedRevision + 1
-  const revPrefix = `users/${user}/revs/${String(revision).padStart(6, '0')}-${randomBytes(4).toString('hex')}`
+  const revRoot = workspaceId ? `users/${user}/workspaces/${workspaceId}/revs` : `users/${user}/revs`
+  const revPrefix = `${revRoot}/${String(revision).padStart(6, '0')}-${randomBytes(4).toString('hex')}`
   const workspace = async () => {
     if (!saveWorkspace) return { ref: emptyWorkspaceRef(), files: [] }
     if (reuse.workspace) return reuse.workspace
@@ -57,8 +61,8 @@ export async function buildCheckpoint(input: CheckpointInput) {
       const ref = await storage.put(`${revPrefix}/dsh-state.tar.zst`, data)
       return { ref, sessions, sessionBlobs: [] }
     }
-    const saved = await control.uploadUserState?.(handle, storage, revPrefix, policy.sessionPersist, prevManifest) ??
-      await saveUserState(storage, user, revPrefix, await control.exportArchive(handle, 'dsh-state'), policy.sessionPersist, prevManifest)
+    const saved = await control.uploadUserState?.(handle, storage, revPrefix, policy.sessionPersist, prevManifest, profilePersist) ??
+      await saveUserState(storage, user, revPrefix, await control.exportArchive(handle, 'dsh-state'), policy.sessionPersist, prevManifest, profilePersist, workspaceId)
     if (!policy.sessionPersist && (saved.sessionBlobs.length || saved.sessions.length)) {
       throw new Error('Unexpected session data with session persistence disabled')
     }

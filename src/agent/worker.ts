@@ -190,7 +190,7 @@ export class AgentWorker {
       )
       if (!claimed.length) throw new ApiError(409, 'cancelled')
       checkBatch?.()
-      feed?.emit('session.ready', { session_id: sessionId, workspace_id: input.workspaceId ?? user ?? undefined })
+      feed?.emit('session.ready', { session_id: sessionId, workspace_id: active.handle.workspaceId ?? user ?? undefined })
       dispatched = true
       const sent = await rpc<{ accepted: boolean }>(active, 'session/prompt', {
         sessionId,

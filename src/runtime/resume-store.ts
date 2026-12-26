@@ -10,7 +10,6 @@ interface ResumePayload {
   createdAt: number
   dshPid: number
   launchPath: string
-  modelRelay?: { pid: number; port: number }
 }
 
 export type ResumeRecord = ResumePayload & { id: string }
@@ -27,9 +26,6 @@ function validate(id: string, value: ResumePayload) {
       typeof value.traffic !== 'string' || !/^[\x21-\x7e]+$/.test(value.traffic) ||
       typeof value.template !== 'string' || !value.template ||
       !Number.isSafeInteger(value.createdAt) || !Number.isSafeInteger(value.dshPid) || value.dshPid <= 1 ||
-      (value.modelRelay !== undefined && (!value.modelRelay || !Number.isSafeInteger(value.modelRelay.pid) ||
-        value.modelRelay.pid <= 1 || !Number.isInteger(value.modelRelay.port) ||
-        value.modelRelay.port < 1 || value.modelRelay.port > 65535)) ||
       typeof value.launchPath !== 'string' || !/^\/\?token=[A-Za-z0-9_-]+$/.test(value.launchPath)) {
     throw Error('Invalid CubeSandbox resume record')
   }
@@ -86,10 +82,10 @@ export class ResumeStore {
     return row && Number(row.revision) === 0 ? this.open(account, row) : null
   }
 
-  async load(account: string, manifest: UserManifest | null) {
+  async load(account: string, manifest: UserManifest | null, ownerSub = account) {
     const row = await this.read(account)
     if (!row || Number(row.revision) === 0) return null
-    if (!manifest || manifest.user !== account || manifest.sandboxId !== row.sandbox_id ||
+    if (!manifest || manifest.user !== ownerSub || manifest.sandboxId !== row.sandbox_id ||
         !Number.isSafeInteger(manifest.revision) || manifest.revision !== Number(row.revision)) {
       throw Error('CubeSandbox pause manifest mismatch')
     }

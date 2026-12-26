@@ -83,6 +83,10 @@ def validate(request):
     if request["action"] == "stop":
         return
     check(request["password"] and type(request["sessionPersist"]) is bool)
+    if "profilePersist" in request:
+        check(type(request["profilePersist"]) is bool)
+    if "jitterSec" in request:
+        check(type(request["jitterSec"]) is int and 0 <= request["jitterSec"] <= 60)
     url = request["repository"]
     check(url.startswith("rest:https://"))
     repo = urlsplit(url[5:])
@@ -109,6 +113,8 @@ def excluded(config):
     paths = [".credentials.yaml", "storages/session_projcache"]
     if not config["sessionPersist"]:
         paths.extend(["sessions", "attachments"])
+    if config.get("profilePersist", True) is False:
+        paths.append("profiles")
     return paths
 
 
@@ -160,8 +166,8 @@ def backup(config, deadline, forced):
         args.extend(["--exclude", str(DSH / path)])
     large = list(large_files(deadline))
     # A global size filter would silently drop large personal plugin binaries.
-    # Use literal workspace exclusions whenever profiles are present.
-    if (DSH / "profiles").exists():
+    # Use literal workspace exclusions whenever profiles are persisted and present.
+    if config.get("profilePersist", True) and (DSH / "profiles").exists():
         for path in large:
             args.extend(["--exclude", re.sub(r"([\\*?\[])", r"\\\1", path)])
     else:
@@ -217,7 +223,8 @@ def daemon():
 
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGALRM, timeout)
-    next_run = time.monotonic() + INTERVAL
+    initial_jitter = int(state().get("jitterSec", 0) or 0)
+    next_run = time.monotonic() + INTERVAL + max(0, min(60, initial_jitter))
     while not stopping:
         with lock("control.lock", time.monotonic() + 5):
             config = state()

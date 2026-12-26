@@ -158,6 +158,7 @@ function spawnDsh() {
   dshStderrTail = ''
 
   const args = [
+    '--preserve-symlinks',
     DSH_BIN,
     '--profile',
     'web',

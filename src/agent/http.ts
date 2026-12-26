@@ -100,10 +100,7 @@ export class AgentApi {
     res.end(data)
   }
 
-  async serve(
-    req: IncomingMessage, res: ServerResponse, url: URL, pool?: SessionPool,
-    routeOwner?: (account: string) => Promise<boolean>,
-  ) {
+  async serve(req: IncomingMessage, res: ServerResponse, url: URL, pool?: SessionPool) {
     try {
       const { pathname } = url
       const route = sandboxRoute(pathname)
@@ -120,8 +117,6 @@ export class AgentApi {
         const account = this.clients.account(owner)
         if (!account) throw new ApiError(403, 'account-required')
         if (!this.actions) throw new ApiError(404, 'sandbox-api-disabled')
-        // Both replicas authorize before reading the body or touching an account's sandbox.
-        if (await routeOwner?.(account)) return
         return await this.actions.serve(route, owner, account, verb ?? '', url.searchParams, res,
           () => json(req), () => body(req, MAX_WORKSPACE_FILE))
       }

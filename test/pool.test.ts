@@ -7,7 +7,7 @@ import { packDirToTarZst } from '../src/storage/archive.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import type { SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
-import { Environments, openDatabase, OwnerBusy } from '../src/agent/db.js'
+import { Environments, openDatabase } from '../src/agent/db.js'
 import http from 'node:http'
 import { once } from 'node:events'
 
@@ -107,7 +107,9 @@ describe('AccountSandboxPool', () => {
     outcome = 'ok'
     const saved = await pool.sleep('u')
     assert.equal(pool.getStatus('u').state, 'paused')
-    await assert.rejects(environments.acquire('u'), OwnerBusy)
+    // Stateless transition lock is released once pause commits so any peer replica can resume without a 90s wait.
+    const probeLock = await environments.acquire('u')
+    await probeLock.release()
     assert.equal(pool.getActive('u'), null)
     assert.equal(await pool.sleep('u'), saved)
     assert.equal(await pool.sync('u'), saved)
@@ -133,18 +135,21 @@ describe('AccountSandboxPool', () => {
     now += 19_000
     await pool.tick()
     assert.equal(pool.getActive('u')?.handle, first.handle)
-    // A repeated scan can still return the previous alarm until DSH's next checkpoint.
-    const stale = t.mock.method(environments, 'due', async () => [{ account: 'u', next_ms: now - 1000 }])
+    // The old alarm remains due until DSH's next checkpoint. Scans must not count as user activity.
+    const deadline = pool.getStatus('u').idleDeadline!
     state.alarm = 0
     state.busy = true
     now += 10_000
+    await pool.tick()
+    assert.equal(pool.getStatus('u').idleDeadline, deadline)
+    now = deadline
     await pool.tick()
     assert.equal(pool.getStatus('u').state, 'running', 'DSH is still executing the scheduled turn')
     state.busy = false
     now += 250
     await pool.tick()
     assert.equal(pool.getStatus('u').state, 'paused')
-    stale.mock.restore()
+    assert.deepEqual(await environments.due(1000, 2), [])
     await pool.tick()
     assert.equal(pool.getStatus('u').state, 'paused', 'the completed alarm must not wake the sandbox again')
     outcome = 'lost'

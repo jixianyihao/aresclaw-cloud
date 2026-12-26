@@ -2,6 +2,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
+import type { SandboxKeys } from '../agent/db.js'
 
 interface TokenBinding {
   user: string
@@ -15,6 +16,8 @@ export interface UpstreamProviderConfig {
 }
 
 export interface ModelProxyOptions {
+  /** Only the independent CubeSandbox relay resolves credentials from shared state. */
+  cubeKeys?: Pick<SandboxKeys, 'getActive'>
   /** Legacy single-provider mode (used when `providers` is omitted). */
   upstreamBaseUrl?: string
   upstreamApiKey?: string
@@ -22,11 +25,17 @@ export interface ModelProxyOptions {
   providers?: Record<string, UpstreamProviderConfig>
 }
 
+function cubeToken(user: string, sandboxId: string, secret: string): string {
+  const digest = createHmac('sha256', secret).update(JSON.stringify(['ac-model-v1', user, sandboxId])).digest('hex').slice(0, 48)
+  return 'ac_mp_' + sandboxId + '_' + digest
+}
+
 /**
  * Lightweight streaming HTTP reverse proxy for model calls (Anthropic-messages compatible).
  * Used in Local / self-hosted mode so real API keys never enter sandbox environments.
  */
 export class ModelProxy {
+  private readonly cubeKeys?: ModelProxyOptions['cubeKeys']
   private readonly providers = new Map<string, { baseUrl: URL; apiKey: string }>()
   private readonly defaultProvider: { baseUrl: URL; apiKey: string } | null
   private readonly tokens = new Map<string, TokenBinding>()
@@ -34,6 +43,7 @@ export class ModelProxy {
   private port = 0
 
   constructor(options: ModelProxyOptions) {
+    this.cubeKeys = options.cubeKeys
     if (options.providers) {
       for (const [name, cfg] of Object.entries(options.providers)) {
         if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
@@ -61,10 +71,7 @@ export class ModelProxy {
 
   issueToken(user: string, sandboxId: string, relaySecret?: string): string {
     // Rebuild only the VM-scoped proxy credential after a gateway handoff.
-    const key = relaySecret
-      ? createHmac('sha256', relaySecret).update(JSON.stringify(['ac-model-v1', user, sandboxId])).digest('hex').slice(0, 48)
-      : randomBytes(24).toString('hex')
-    const token = 'ac_mp_' + key
+    const token = relaySecret ? cubeToken(user, sandboxId, relaySecret) : 'ac_mp_' + randomBytes(24).toString('hex')
     this.tokens.set(token, { user, sandboxId, tokenBuf: Buffer.from(token, 'utf8') })
     return token
   }
@@ -75,19 +82,26 @@ export class ModelProxy {
     }
   }
 
-  private verifyRequest(req: http.IncomingMessage): TokenBinding | null {
+  private async verifyRequest(req: http.IncomingMessage): Promise<boolean> {
     const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
     const bearer = authHeader?.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : undefined
     const presented = xApiKey ?? bearer
-    if (!presented) return null
+    if (!presented) return false
     const presentedBuf = Buffer.from(presented, 'utf8')
+    if (this.cubeKeys) {
+      const id = /^ac_mp_([a-f0-9]{12})_[a-f0-9]{48}$/.exec(presented)?.[1]
+      if (!id) return false
+      const key = await this.cubeKeys.getActive(id)
+      if (!key?.envd_token || key.provider !== 'cubesandbox' || !key.cube_sandbox_id) return false
+      return timingSafeEqual(presentedBuf, Buffer.from(cubeToken(key.account, id, key.envd_token)))
+    }
     for (const binding of this.tokens.values()) {
       if (presentedBuf.byteLength === binding.tokenBuf.byteLength && timingSafeEqual(presentedBuf, binding.tokenBuf)) {
-        return binding
+        return true
       }
     }
-    return null
+    return false
   }
 
   get baseUrl(): string {
@@ -102,11 +116,21 @@ export class ModelProxy {
     return `${this.baseUrl}/p/${name}`
   }
 
-  async start(): Promise<string> {
+  async start(port = 0, host = '127.0.0.1'): Promise<string> {
     if (this.server) return this.baseUrl
-    const server = http.createServer((req, res) => {
-      const binding = this.verifyRequest(req)
-      if (!binding) {
+    const server = http.createServer(async (req, res) => {
+      if (this.cubeKeys && (req.method !== 'POST' || !/^\/p\/minimax-cn\/v1\/messages(?:\?.*)?$/.test(req.url ?? ''))) {
+        res.writeHead(404).end()
+        return
+      }
+      let verified: boolean
+      try {
+        verified = await this.verifyRequest(req)
+      } catch {
+        res.writeHead(503).end()
+        return
+      }
+      if (!verified) {
         res.writeHead(401, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: 'invalid-proxy-token' }))
         return
@@ -179,7 +203,7 @@ export class ModelProxy {
       req.pipe(upstream)
     })
 
-    server.listen(0, '127.0.0.1')
+    server.listen(port, host)
     await once(server, 'listening')
     this.server = server
     const addr = server.address()

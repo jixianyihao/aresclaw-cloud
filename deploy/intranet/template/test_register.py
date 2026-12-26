@@ -2,7 +2,7 @@
 from copy import deepcopy
 import unittest
 
-from register import ALIAS, move_alias, register
+from register import ALIAS, image_for_pool, move_alias, register
 
 
 class Cube:
@@ -56,9 +56,10 @@ class RegisterTests(unittest.TestCase):
 
     def test_pools(self):
         self.create()
+        self.create(["node1"], "dsh-standard", "standard")
         self.create(["node2", "node3"], "dsh-sdk", "sdk-batch")
-        self.assertEqual(len(self.api.templates), 2)
-        spec = self.api.writes[1][2]
+        self.assertEqual(len(self.api.templates), 3)
+        spec = self.api.writes[2][2]
         self.assertEqual(spec["nodes"], ["node2", "node3"])
         self.assertEqual((spec["cpu"], spec["memory"], spec["maxCpu"], spec["maxMemory"]),
                          (1000, 2048, 8000, 8192))
@@ -108,6 +109,20 @@ class RegisterTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             move_alias(self.api, "interactive", "tpl-0", "tpl-1")
         self.assertEqual(len(self.api.writes), 2)
+
+    def test_standard_pool_uses_readonly_image(self):
+        self.assertEqual(
+            image_for_pool("registry.test/ac", "v1", "standard"),
+            "registry.test/ac/ac-dsh-standard:v1",
+        )
+        self.assertEqual(
+            image_for_pool("registry.test/ac", "v1", "interactive"),
+            "registry.test/ac/ac-dsh-warm:v1",
+        )
+        self.assertEqual(
+            image_for_pool("registry.test/ac", "v1", "sdk-batch"),
+            "registry.test/ac/ac-dsh-warm:v1",
+        )
 
 
 if __name__ == "__main__":

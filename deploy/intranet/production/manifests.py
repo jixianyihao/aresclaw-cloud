@@ -7,7 +7,6 @@ from urllib.parse import urlsplit
 import yaml
 
 GW = "ac-gateway"
-PEERS = "aresclaw-gateway-peers"
 RESTIC = "restic-proxy"
 CONTROL_LBS = {"ac-cube-master": 8089, "ac-cube-ops": 3010}
 REPLICATED = {f"ac-cube-{n}": 2 for n in ("api", "master", "ops", "templatecenter", "webui", "proxy")}
@@ -105,7 +104,11 @@ def app(site, name):
             ARES_PUBLIC_ORIGIN="https://" + site["publicHost"], ARES_STORAGE_MODE="s3",
             ARES_S3_PRESIGN_ENDPOINT=site.get("s3PresignEndpoint") or site["s3Endpoint"],
             ARES_DATA_DIR="/srv/data", ARES_DSH_PLUGIN_MODE="1", ARES_DISABLE_DEV_ACCOUNTS="1",
-            ARES_GATEWAY_HEADLESS=PEERS, ARES_GATEWAY_POD_IP={"fieldRef": {"fieldPath": "status.podIP"}},
+            ARES_MULTI_REPLICA="1",
+            ARES_REDIS_MASTER_NAME=site["redisMaster"],
+            ARES_REDIS_SENTINEL_NODES=",".join(site["sentinels"]),
+            ARES_REDIS_PASSWORD={"secretKeyRef": {"name": "ac-gateway-redis", "key": "password", "optional": True}},
+            ARES_REDIS_SENTINEL_PASSWORD={"secretKeyRef": {"name": "ac-gateway-redis", "key": "sentinel-password", "optional": True}},
             ARES_STATE_KEY=ref("ac-gateway-state", "key"), ARES_ACCOUNTS=ref("ac-web-users", "accounts"),
             ARES_RESTIC_PROXY_URL="https://" + site["resticHost"], ARES_RESTIC_TOKEN_TTL_SECONDS="900",
             RESTIC_PASSWORD=ref("ac-restic-repository", "password"),
@@ -118,6 +121,10 @@ def app(site, name):
             CUBE_SANDBOX_DOMAIN=site["sandboxDomain"],
             CUBE_API_KEY=ref("cube-api-key", "key"), CUBE_TEMPLATE=site["interactiveTemplate"],
             CUBE_BATCH_TEMPLATE=site["batchTemplate"], CUBE_ALLOW_OUT=",".join(dict.fromkeys(allow)))
+        if site.get("workspaceDomain"):
+            env["ARES_WORKSPACE_DOMAIN"] = site["workspaceDomain"]
+        if site.get("cookieDomain"):
+            env["ARES_COOKIE_DOMAIN"] = site["cookieDomain"]
         if site["oauth"]:
             for key in ("issuer", "client-id", "client-secret", "users", "scope"):
                 src = ref("ac-web-oauth", key)
@@ -174,21 +181,21 @@ def app(site, name):
 
 
 def web(site):
-    peers = resource(site, "Service", PEERS, {
-        "clusterIP": "None", "selector": {"app": GW},
-        "ports": [{"name": "https", "port": 4318, "targetPort": "https"}]})
     host = site["publicHost"]
+    ws_domain = site.get("workspaceDomain") or ""
+    hosts = [host, "*." + ws_domain] if ws_domain else [host]
+    rules = [{"host": h, "http": {"paths": [{"path": "/", "pathType": "Prefix",
+        "backend": {"service": {"name": GW, "port": {"number": 4318}}}}]}} for h in hosts]
     ingress = resource(site, "Ingress", GW, {
         "ingressClassName": site["ingressClass"],
-        "tls": [{"hosts": [host], "secretName": "ac-web-tls"}],
-        "rules": [{"host": host, "http": {"paths": [{"path": "/", "pathType": "Prefix",
-            "backend": {"service": {"name": GW, "port": {"number": 4318}}}}]}}]}, "networking.k8s.io/v1")
+        "tls": [{"hosts": hosts, "secretName": "ac-web-tls"}],
+        "rules": rules}, "networking.k8s.io/v1")
     options = {"backend-protocol": "HTTPS", "ssl-redirect": "true", "proxy-read-timeout": "3600",
                "proxy-send-timeout": "3600", "proxy-buffering": "off", "proxy-request-buffering": "off",
                "proxy-body-size": "100m", "proxy-ssl-server-name": "on", "proxy-ssl-name": host,
                "proxy-ssl-secret": site["namespace"] + "/ac-web-upstream-ca", "proxy-ssl-verify": "on"}
     ingress["metadata"]["annotations"] = {"nginx.ingress.kubernetes.io/" + k: v for k, v in options.items()}
-    return [peers, *app(site, GW), ingress]
+    return [*app(site, GW), ingress]
 
 
 def protections(site, objects):
@@ -214,7 +221,7 @@ def protections(site, objects):
     cube = {"podSelector": {"matchLabels": {
         "app.kubernetes.io/instance": "ac", "app.kubernetes.io/name": "cube"}}}
     rules = {
-        GW: [rule([ingress, pods(GW)], 4318)],
+        GW: [rule([ingress], 4318)],
         RESTIC: [rule(nodes, 8443)],
         "ac-cube-api": [rule([pods(GW)], 3000)],
         "ac-cube-proxy": [rule([pods(GW)], 80), rule([pods("ac-cube-master")], 8082)],

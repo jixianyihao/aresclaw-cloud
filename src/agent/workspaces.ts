@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto'
-import type { WorkspacePolicy } from '../runtime/lifecycle-policy.js'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { policyForMode, type WorkspacePolicy } from '../runtime/lifecycle-policy.js'
 import type { Database } from './db.js'
+import { workspacePolicyFromProfile, type SandboxProfile } from './templates.js'
 
 // The standalone gateway ships without deploy/. A parity test checks the numbered migration.
 export const workspaceSchema = `
@@ -77,6 +78,9 @@ export interface Workspace extends WorkspacePolicy {
   workspaceId: string
   ownerSub: string
   name: string
+  clusterId: string
+  profileCode: string
+  cubeSandboxId: string | null
   version: number
   repoInitialized: boolean
   templateId: string | null
@@ -98,6 +102,7 @@ export interface Workspace extends WorkspacePolicy {
 
 const columns = {
   repoInitialized: 'repo_initialized', templateId: 'template_id', sandboxId: 'sandbox_id',
+  cubeSandboxId: 'cube_sandbox_id', profileCode: 'profile_code',
   state: 'sandbox_state', envdTokenEnc: 'envd_token_enc', trafficTokenEnc: 'traffic_token_enc',
   dshCookieEnc: 'dsh_cookie_enc', poolLabel: 'pool_label', restoreDeadline: 'restore_deadline',
   lastSnapshotId: 'last_snapshot_id', pausedAt: 'paused_at',
@@ -138,6 +143,9 @@ const text = (value: unknown) => value == null ? null : String(value)
 function workspace(row: Record<string, unknown>): Workspace {
   return {
     workspaceId: String(row.workspace_id), ownerSub: String(row.owner_sub), name: String(row.name),
+    clusterId: row.cluster_id ? String(row.cluster_id) : 'default',
+    profileCode: row.profile_code ? String(row.profile_code) : 'standard',
+    cubeSandboxId: text(row.cube_sandbox_id),
     ephemeral: Boolean(row.ephemeral), idlePolicy: row.idle_policy as Workspace['idlePolicy'],
     backupEnabled: Boolean(row.backup_enabled), sessionPersist: Boolean(row.session_persist),
     version: Number(row.policy_version), repoInitialized: Boolean(row.repo_initialized),
@@ -150,6 +158,16 @@ function workspace(row: Record<string, unknown>): Workspace {
     pausedAt: row.paused_at == null ? null : asTime(row.paused_at),
     createdAt: asTime(row.created_at), updatedAt: asTime(row.updated_at),
   }
+}
+
+// Both named projects and the first claim of a default workspace initialize the same policy.
+function initialProfileValues(profile?: SandboxProfile) {
+  const policy = profile ? workspacePolicyFromProfile(profile) : policyForMode('ephemeral')
+  return [
+    profile?.code ?? 'standard', profile?.poolLabel ?? 'interactive', profile?.cubeTemplateId ?? null,
+    Number(policy.ephemeral), policy.idlePolicy, Number(policy.backupEnabled), Number(policy.sessionPersist),
+    profile ? 1 : 0,
+  ]
 }
 
 export class Workspaces {
@@ -170,12 +188,96 @@ export class Workspaces {
   async ensure() {
     await this.db.write('aresclaw.schema', async rows => {
       for (const statement of workspaceSchema.trim().split(';')) if (statement.trim()) await rows(statement)
+      const additive: Array<[string, string]> = [
+        ['cluster_id', "TEXT NOT NULL DEFAULT 'default'"],
+        ['profile_code', "TEXT NOT NULL DEFAULT 'standard'"],
+        ['cube_sandbox_id', 'TEXT'],
+      ]
+      if (this.db.dialect === 'pg') {
+        for (const [col, def] of additive) {
+          await rows(`ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS ${col} ${def}`)
+        }
+      } else {
+        const cols = await rows<{ name: string }>('PRAGMA table_info(workspaces)')
+        const existing = new Set(cols.map(col => col.name))
+        for (const [col, def] of additive) {
+          if (!existing.has(col)) await rows(`ALTER TABLE workspaces ADD COLUMN ${col} ${def}`)
+        }
+      }
     })
   }
 
-  async get(account: string): Promise<Workspace | null> {
-    const [row] = await this.db.rows('SELECT * FROM workspaces WHERE workspace_id=?', account)
+  async get(workspaceId: string): Promise<Workspace | null> {
+    const [row] = await this.db.rows('SELECT * FROM workspaces WHERE workspace_id=?', workspaceId)
     return row ? workspace(row) : null
+  }
+
+  async getOwned(ownerSub: string, workspaceId: string): Promise<Workspace | null> {
+    const [row] = await this.db.rows(
+      'SELECT * FROM workspaces WHERE workspace_id=? AND owner_sub=?',
+      workspaceId,
+      ownerSub,
+    )
+    return row ? workspace(row) : null
+  }
+
+  async listByOwner(ownerSub: string): Promise<Workspace[]> {
+    const rows = await this.db.rows(
+      'SELECT * FROM workspaces WHERE owner_sub=? ORDER BY CASE WHEN workspace_id=owner_sub THEN 0 ELSE 1 END, updated_at DESC',
+      ownerSub,
+    )
+    return rows.map(workspace)
+  }
+
+  async createProject(ownerSub: string, name: string, profile: SandboxProfile): Promise<Workspace> {
+    const cleanName = name.trim()
+    if (!cleanName || cleanName.length > 64 || /[\x00-\x1f\x7f]/.test(cleanName)) {
+      throw Object.assign(new Error('invalid-workspace-name'), { statusCode: 400 })
+    }
+    const workspaceId = 'ws-' + randomBytes(6).toString('hex')
+    const [row] = await this.db.rows(
+      `INSERT INTO workspaces(
+        workspace_id,owner_sub,name,profile_code,pool_label,template_id,
+        ephemeral,idle_policy,backup_enabled,session_persist,policy_version
+      ) VALUES(?,?,?,?,?,?,?<>0,?,?<>0,?<>0,?) RETURNING *`,
+      workspaceId,
+      ownerSub,
+      cleanName,
+      ...initialProfileValues(profile),
+    )
+    if (!row) throw conflict('workspace-create-failed')
+    return workspace(row)
+  }
+
+  async deleteProject(ownerSub: string, workspaceId: string): Promise<void> {
+    if (workspaceId === ownerSub) throw conflict('cannot-delete-default-workspace')
+    const [row] = await this.db.rows(
+      `DELETE FROM workspaces WHERE workspace_id=? AND owner_sub=? AND sandbox_state='terminated' RETURNING workspace_id`,
+      workspaceId,
+      ownerSub,
+    )
+    if (!row) throw conflict('workspace-busy-or-missing')
+  }
+
+  /** Oldest running workspaces owned by the same user, eligible for LRU pause eviction on quota overflow. */
+  async findEvictableRunning(ownerSub: string, excludeWorkspaceId: string): Promise<Workspace[]> {
+    const rows = await this.db.rows(
+      `SELECT * FROM workspaces
+        WHERE owner_sub=? AND workspace_id<>? AND sandbox_state='running' AND idle_policy='pause'
+        ORDER BY last_active_at ASC LIMIT 8`,
+      ownerSub,
+      excludeWorkspaceId,
+    )
+    return rows.map(workspace)
+  }
+
+  async listRunning(limit = 500, afterId = ''): Promise<Workspace[]> {
+    // Activity and state can change during a sweep. Page by the immutable primary key.
+    const rows = await this.db.rows(
+      "SELECT * FROM workspaces WHERE sandbox_state='running' AND workspace_id>? ORDER BY workspace_id LIMIT ?",
+      afterId, limit,
+    )
+    return rows.map(workspace)
   }
 
   async setPolicy(account: string, policy: WorkspacePolicy, expectedVersion: number, epoch?: number): Promise<Workspace> {
@@ -194,17 +296,29 @@ export class Workspaces {
     return workspace(row)
   }
 
-  // Lock the environment row while publishing its holder, so a late claimant cannot overwrite a successor.
-  async claim(account: string, holder: string, upstreamHost = process.env.ARES_GATEWAY_POD_IP): Promise<Workspace> {
-    const [row] = await this.db.rows(`INSERT INTO workspaces(workspace_id,owner_sub,name,lease_epoch,lease_holder,upstream_host)
-      SELECT account,account,account,1,holder,? FROM ac_environments
+  // Lock the environment row while publishing its transition holder, so a late claimant cannot overwrite a successor.
+  // When bumpEpoch is false (operating on an already-running VM), keep lease_epoch intact so active guest backups keep working.
+  async claim(
+    workspaceId: string,
+    holder: string,
+    upstreamHost?: string,
+    options?: { bumpEpoch?: boolean; ownerSub?: string; profile?: SandboxProfile },
+  ): Promise<Workspace> {
+    const ownerSub = options?.ownerSub ?? workspaceId
+    const epochExpr = options?.bumpEpoch === false
+      ? 'CASE WHEN workspaces.lease_epoch>0 THEN workspaces.lease_epoch ELSE 1 END'
+      : 'workspaces.lease_epoch+CASE WHEN workspaces.lease_holder=excluded.lease_holder THEN 0 ELSE 1 END'
+    const [row] = await this.db.rows(`INSERT INTO workspaces(
+        workspace_id,owner_sub,name,profile_code,pool_label,template_id,
+        ephemeral,idle_policy,backup_enabled,session_persist,policy_version,lease_epoch,lease_holder,upstream_host)
+      SELECT account,?,?,?,?,?,?<>0,?,?<>0,?<>0,?,1,holder,? FROM ac_environments
       WHERE account=? AND holder=? AND expires_ms>db_now_ms()${this.lock}
       ON CONFLICT(workspace_id) DO UPDATE SET
-        lease_epoch=workspaces.lease_epoch+CASE WHEN workspaces.lease_holder=excluded.lease_holder THEN 0 ELSE 1 END,
+        lease_epoch=${epochExpr},
         restore_id=CASE WHEN workspaces.lease_holder=excluded.lease_holder THEN workspaces.restore_id END,
         restore_deadline=CASE WHEN workspaces.lease_holder=excluded.lease_holder THEN workspaces.restore_deadline END,
         lease_holder=excluded.lease_holder,upstream_host=excluded.upstream_host,updated_at=CURRENT_TIMESTAMP
-      RETURNING *`, upstreamHost || null, account, holder)
+      RETURNING *`, ownerSub, workspaceId, ...initialProfileValues(options?.profile), upstreamHost || null, workspaceId, holder)
     if (!row) throw conflict('environment-lease-lost')
     return workspace(row)
   }
@@ -230,7 +344,7 @@ export class Workspaces {
       if (patch.pausedAt === undefined) sets.push(patch.state === 'paused' ? 'paused_at=CURRENT_TIMESTAMP' : 'paused_at=NULL')
     }
     if (patch.state === 'terminated') {
-      for (const key of ['sandboxId', 'envdTokenEnc', 'trafficTokenEnc', 'dshCookieEnc'] as const) {
+      for (const key of ['sandboxId', 'cubeSandboxId', 'envdTokenEnc', 'trafficTokenEnc', 'dshCookieEnc'] as const) {
         if (patch[key] === undefined) sets.push(columns[key] + '=NULL')
       }
     }
@@ -254,11 +368,11 @@ export class Workspaces {
     }
   }
 
-  async expiredPauses(beforeMs: number, limit: number): Promise<string[]> {
+  async expiredPauses(beforeMs: number, limit: number, afterId = ''): Promise<string[]> {
     const rows = await this.db.rows<{ workspace_id: string }>(`SELECT workspace_id FROM workspaces w
-      WHERE sandbox_state='paused' AND backup_enabled=TRUE AND paused_at<=?
+      WHERE sandbox_state='paused' AND backup_enabled=TRUE AND paused_at<=? AND workspace_id>?
       AND NOT EXISTS (SELECT 1 FROM ac_environments e WHERE e.account=w.workspace_id AND e.expires_ms>db_now_ms())
-      ORDER BY paused_at LIMIT ?`, this.date(beforeMs), limit)
+      ORDER BY workspace_id LIMIT ?`, this.date(beforeMs), afterId, limit)
     return rows.map(row => row.workspace_id)
   }
 
@@ -269,14 +383,14 @@ export class Workspaces {
       const batch = all.slice(i, i + 100)
       await this.db.write('aresclaw.lost', async rows => {
         const gone = await rows(`SELECT w.workspace_id,w.lease_epoch,w.sandbox_id,w.sandbox_state,w.backup_enabled
-          FROM ac_environments e JOIN workspaces w ON e.account=w.workspace_id
-          WHERE e.expires_ms<=db_now_ms() AND w.sandbox_id IN (${batch.map(() => '?').join(',')})
+          FROM workspaces w LEFT JOIN ac_environments e ON e.account=w.workspace_id
+          WHERE (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms()) AND w.sandbox_id IN (${batch.map(() => '?').join(',')})
           AND w.sandbox_state IN ('running','pausing','paused')${this.lock}`, ...batch)
         for (const row of gone) {
           const args = [String(row.workspace_id), Number(row.lease_epoch), String(row.sandbox_id)]
           // Without a backup the suspended VM was the only copy. Leave its tombstone visible.
           if (row.sandbox_state !== 'paused' || row.backup_enabled) {
-            await rows(`UPDATE workspaces SET sandbox_state='terminated',sandbox_id=NULL,paused_at=NULL,
+            await rows(`UPDATE workspaces SET sandbox_state='terminated',sandbox_id=NULL,cube_sandbox_id=NULL,paused_at=NULL,
               envd_token_enc=NULL,traffic_token_enc=NULL,dsh_cookie_enc=NULL,updated_at=CURRENT_TIMESTAMP
               WHERE workspace_id=? AND lease_epoch=? AND sandbox_id=?`, ...args)
           }

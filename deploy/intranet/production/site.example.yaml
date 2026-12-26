@@ -7,6 +7,10 @@ pullSecret: ac-registry
 clusterDomain: cluster.local
 sandboxDomain: sandbox.example.invalid
 publicHost: aresclaw.example.invalid
+# 可选，多项目独立子域名后缀（例如 ws.aresclaw.example.invalid）；留空则自动使用 /w/{workspace_id}/ 路径路由。
+workspaceDomain: ""
+# 可选，跨子域共享会话的根域（例如 .aresclaw.example.invalid）；仅在开启 workspaceDomain 时填写。
+cookieDomain: ""
 resticHost: restic.example.invalid
 ingressClass: nginx-internal
 ingressNamespace: ingress-nginx

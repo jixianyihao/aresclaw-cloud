@@ -2,16 +2,19 @@ import { it, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import type { IncomingMessage } from 'node:http'
-import type { Database } from '../src/agent/db.js'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openDatabase } from '../src/agent/db.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { WebOAuth } from '../src/auth/web-oauth.js'
 import { loadConfig } from '../src/config.js'
 import type { AccountSandboxPool } from '../src/runtime/pool.js'
 import { createAresClawServer } from '../src/server/app.js'
-import { GatewayFleet } from '../src/server/fleet.js'
+import { GatewayLifecycle } from '../src/server/lifecycle.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import { startMockOidc } from './fixtures/mock-oidc.js'
 
@@ -20,7 +23,13 @@ const request = (cookie: string) => ({ headers: { cookie } }) as IncomingMessage
 const pair = (cookie: string) => cookie.split(';')[0]!
 const corrupt = (cookie: string) => cookie.slice(0, -2) + (cookie.at(-2) === 'A' ? 'B' : 'A') + cookie.at(-1)
 
-async function setup(t: TestContext, routed = false) {
+async function setup(t: TestContext, shared = false) {
+  const dir = await mkdtemp(join(tmpdir(), 'ac-oauth-ha-'))
+  const db = shared ? await openDatabase(dir) : undefined
+  t.after(async () => {
+    await db?.close()
+    await rm(dir, { recursive: true, force: true })
+  })
   const idp = await startMockOidc()
   t.after(() => idp.close())
   const accounts = new AccountStore()
@@ -28,32 +37,22 @@ async function setup(t: TestContext, routed = false) {
   accounts.add('bob', 'b'.repeat(64))
   const users = (user: string) => JSON.stringify([{ issuer: idp.issuer, sub: idp.subject, user }])
   const env = {
-    ARES_GATEWAY_HEADLESS: 'gateway.internal', ARES_STATE_KEY: randomBytes(32).toString('hex'),
+    ARES_MULTI_REPLICA: '1', ARES_STATE_KEY: randomBytes(32).toString('hex'),
     ARES_WEB_OAUTH_ISSUER: idp.issuer, ARES_WEB_OAUTH_CLIENT_ID: idp.clientId,
     ARES_WEB_OAUTH_CLIENT_SECRET: idp.clientSecret, ARES_WEB_OAUTH_USERS: users('alice'),
   }
   let now = Date.now()
-  async function gateway(changes: NodeJS.ProcessEnv = {}, ownerPort?: number) {
+  async function gateway(changes: NodeJS.ProcessEnv = {}) {
     const oauth = WebOAuth.fromEnvironment(origin, accounts, { ...env, ...changes })!
     const sessions = new SessionStore({
-      ttlMs: 12 * 3600_000, cookieSecure: true, clock: () => now,
+      ttlMs: 12 * 3600_000, cookieSecure: true, clock: () => now, db,
     })
-    const db = {
-      async rows(sql: string, user: string) {
-        assert.match(sql, /FROM workspaces/)
-        assert.equal(user, 'alice')
-        return [{ owner_sub: user, upstream_host: '127.0.0.1', holder: 'lease', lease_holder: 'lease', remaining: 60_000 }]
-      },
-    } as unknown as Database
-    const fleet = ownerPort === undefined ? undefined : new GatewayFleet(db, {
-      ip: ownerPort ? '127.0.0.2' : '127.0.0.1', port: ownerPort, service: env.ARES_GATEWAY_HEADLESS,
-      key: env.ARES_STATE_KEY, origin: new URL(origin), tls: false,
-    }, async () => ['127.0.0.1'])
+    const lifecycle = shared ? new GatewayLifecycle() : undefined
     // As behind TLS termination, the public origin is HTTPS and each replica listens on HTTP.
     const config = { ...loadConfig(), publicOrigin: origin, autoLoginUser: undefined, webAssets: undefined }
     const pool = { sleep: async () => null } as unknown as AccountSandboxPool
     const server = createAresClawServer({
-      config, pool, storage: new LocalFsStorage(config.dataDir), accounts, oauth, sessions, fleet,
+      config, pool, storage: new LocalFsStorage(config.dataDir), accounts, oauth, sessions, lifecycle,
     })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
@@ -65,8 +64,8 @@ async function setup(t: TestContext, routed = false) {
     })
     return { sessions, send, port }
   }
-  const a = await gateway({}, routed ? 0 : undefined)
-  const b = await gateway({}, routed ? a.port : undefined)
+  const a = await gateway()
+  const b = await gateway()
   async function begin() {
     const start = await a.send('/_ac/login')
     assert.equal(start.status, 302)
@@ -121,7 +120,7 @@ it('accepts a PKCE callback on another gateway and restores the mapped login wit
   assert.equal((await gateway()).sessions.getFromRequest(request(cookie)), undefined)
 })
 
-it('coalesces refresh at the owner, rotates the browser credentials and preserves the absolute deadline', async t => {
+it('coalesces refresh across stateless replicas, rotates credentials and propagates logout everywhere', async t => {
   const { a, b, idp, login, gateway, advance } = await setup(t, true)
   idp.expiresIn = 0.001
   const old = await login()
@@ -146,10 +145,10 @@ it('coalesces refresh at the owner, rotates the browser credentials and preserve
   assert.equal(idp.refreshCount, 1)
   assert.deepEqual((await c.send('/_ac', cookie)).headers.getSetCookie(), [])
   assert.match((await b.send('/_ac/logout', cookie)).headers.getSetCookie()[0]!, /Max-Age=0;/)
-  assert.equal(a.sessions.getFromRequest(request(cookie)), undefined)
-  assert.match((await c.send('/_ac/logout', cookie)).headers.getSetCookie()[0]!, /Max-Age=0;/)
-  assert.equal(c.sessions.getFromRequest(request(cookie)), undefined)
-  assert.equal(c.sessions.getFromRequest(request(old)), undefined)
+  // Logout on replica B is immediately respected by BOTH replica A and replica C via shared state.
+  assert.equal(await a.sessions.getSharedSession(request(cookie)), undefined)
+  assert.equal(await c.sessions.getSharedSession(request(cookie)), undefined)
+  assert.equal((await c.send('/_ac/api/state', cookie)).status, 401)
 })
 
 it('can use the rotated single-use refresh token on a newly started gateway', async t => {

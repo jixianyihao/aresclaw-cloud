@@ -30,10 +30,11 @@ function upstreamStatus(error: unknown): number | undefined {
   return (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode
 }
 
-async function checkLease(db: WorkspaceDatabase, { account, epoch, scope }: ResticTicket): Promise<boolean> {
+async function checkLease(db: WorkspaceDatabase, { account, workspaceId = account, epoch, scope }: ResticTicket): Promise<boolean> {
   const { rows: [workspace] } = await db.query(
     `SELECT lease_epoch::text AS epoch, repo_initialized
-       FROM workspaces WHERE workspace_id = $1 AND owner_sub = $1 AND backup_enabled = TRUE`, [account],
+       FROM workspaces WHERE workspace_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE`,
+    [workspaceId, account],
   )
   if (!workspace) throw new RestError(403)
   if (workspace.epoch !== epoch) throw new RestError(409)
@@ -41,14 +42,14 @@ async function checkLease(db: WorkspaceDatabase, { account, epoch, scope }: Rest
   return Boolean(workspace.repo_initialized)
 }
 
-async function publish(db: WorkspaceDatabase, { account, epoch }: ResticTicket, snapshot?: string) {
+async function publish(db: WorkspaceDatabase, { account, workspaceId = account, epoch }: ResticTicket, snapshot?: string) {
   const { rows } = await db.query(
     `UPDATE workspaces
-        SET ${snapshot ? 'last_snapshot_id = $3' : 'repo_initialized = TRUE'}, updated_at = CURRENT_TIMESTAMP
-      WHERE workspace_id = $1 AND owner_sub = $1 AND backup_enabled = TRUE AND lease_epoch = $2
+        SET ${snapshot ? 'last_snapshot_id = $4' : 'repo_initialized = TRUE'}, updated_at = CURRENT_TIMESTAMP
+      WHERE workspace_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
         AND repo_initialized = ${snapshot ? 'TRUE' : 'FALSE'}
       RETURNING workspace_id`,
-    snapshot ? [account, epoch, snapshot] : [account, epoch],
+    snapshot ? [workspaceId, account, epoch, snapshot] : [workspaceId, account, epoch],
   )
   if (!rows.length) throw new RestError(409)
 }
@@ -175,12 +176,12 @@ async function handle(
   if (req.url === '/healthz' && req.method === 'GET') return res.end('ok')
   const ticket = await verifyResticTicket(req.headers.authorization, options.signingKey)
   if (!ticket) throw new RestError(401)
-  const { account, scope } = ticket
+  const { account, workspaceId = account, scope } = ticket
   // Match the raw request target. URL normalization would silently fold traversal or encoded paths.
-  if (!req.url?.startsWith('/' + account + '/')) throw new RestError(403)
-  const path = req.url.slice(account.length + 2)
+  if (!req.url?.startsWith('/' + workspaceId + '/')) throw new RestError(403)
+  const path = req.url.slice(workspaceId.length + 2)
   const initialized = await checkLease(options.database, ticket)
-  const root = workspacePrefix(options.prefix, account)
+  const root = workspacePrefix(options.prefix, account, workspaceId)
   if (path === '?create=true' && req.method === 'POST') {
     if (scope !== 'init') throw new RestError(403)
     if (initialized || await hasConfig(options, root, signal)) throw new RestError(409)
@@ -230,7 +231,10 @@ export function createResticProxy(options: ProxyOptions): RequestListener {
     res.on('close', () => abort.abort())
     res.setHeader('cache-control', 'no-store')
     void handle(options, req, res, abort).catch(error => {
-      if (res.headersSent || res.destroyed) return res.destroy()
+      if (res.headersSent || res.destroyed) {
+        res.destroy()
+        return
+      }
       const upstream = upstreamStatus(error)
       res.statusCode = error instanceof RestError ? error.status
         : upstream === 409 || upstream === 412 ? 409

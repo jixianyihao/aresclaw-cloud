@@ -1,14 +1,22 @@
-// Injected into native DSH Web at `/`.
+// Injected into native DSH Web at `/` or `/w/{workspaceId}/`.
 // Sends throttled user-activity heartbeats and renders a minimal floating workspace capsule.
 const MIN_INTERVAL_MS = 15_000
 let lastSent = 0
 let sleeping = false
 
+const WS_ID = typeof window.__ARES_WS_ID === 'string' ? window.__ARES_WS_ID : ''
+function apiPath(base, query = '') {
+  const params = []
+  if (query) params.push(query)
+  if (WS_ID) params.push('ws=' + encodeURIComponent(WS_ID))
+  return params.length ? `${base}?${params.join('&')}` : base
+}
+
 function reportActivity() {
   const now = Date.now()
   if (now - lastSent < MIN_INTERVAL_MS) return
   lastSent = now
-  fetch('/_ac/api/activity', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
+  fetch(apiPath('/_ac/api/activity'), { method: 'POST', credentials: 'same-origin' }).catch(() => {})
 }
 
 for (const evt of ['pointerdown', 'keydown', 'wheel']) {
@@ -72,7 +80,7 @@ function mountCapsule() {
     setBusy(true)
     status.textContent = '保存中...'
     try {
-      const res = await fetch('/_ac/api/sync', { method: 'POST', credentials: 'same-origin' })
+      const res = await fetch(apiPath('/_ac/api/sync'), { method: 'POST', credentials: 'same-origin' })
       if (!res.ok) throw new Error(String(res.status))
       const data = await res.json()
       status.textContent = `已存 v${data.revision}`
@@ -89,7 +97,7 @@ function mountCapsule() {
     sleeping = true
     status.textContent = '休眠中...'
     try {
-      const res = await fetch('/_ac/api/sleep', { method: 'POST', credentials: 'same-origin' })
+      const res = await fetch(apiPath('/_ac/api/sleep'), { method: 'POST', credentials: 'same-origin' })
       if (!res.ok) throw new Error(String(res.status))
       window.location.replace('/_ac/')
     } catch {
@@ -112,14 +120,14 @@ function mountCapsule() {
 if (document.body) mountCapsule()
 else window.addEventListener('DOMContentLoaded', mountCapsule, { once: true })
 
-// During a rollout, only rebind an existing, running sandbox. The gateway
-// rechecks ownership on POST. User prompts and tool actions are never retried.
-let interval = 20_000
+// During a rollout, only rebind an existing, running sandbox.
+// User prompts and tool actions are never retried.
+let interval = 10_000
 let attempts = 0
 async function checkConnection() {
   try {
     if (sleeping) return
-    const res = await fetch('/_ac/api/state?connection=1', { credentials: 'same-origin', signal: AbortSignal.timeout(10_000) })
+    const res = await fetch(apiPath('/_ac/api/state', 'connection=1'), { credentials: 'same-origin', signal: AbortSignal.timeout(10_000) })
     if (res.status === 401) {
       location.href = '/_ac/login'
       return
@@ -128,13 +136,13 @@ async function checkConnection() {
     if (!res.ok) return
     const data = await res.json()
     if (sleeping) return
-    interval = data.fleet ? 5_000 : 20_000
+    interval = 10_000
     if (data.reconnect) {
       if (++attempts > 3) {
         location.href = '/_ac/'
         return
       }
-      const restored = await fetch('/_ac/api/reconnect', { method: 'POST', credentials: 'same-origin' })
+      const restored = await fetch(apiPath('/_ac/api/reconnect'), { method: 'POST', credentials: 'same-origin' })
       if (restored.ok && !sleeping) location.reload()
       if (restored.status === 409) location.href = '/_ac/'
       return

@@ -182,50 +182,41 @@ it('takes over a fresh live VM before its first archive, including when storage 
   assert.equal(state.creates, 1)
   assert.equal(state.inits, 1)
   assert.equal(state.starts, 1)
-  assert.equal(state.connects, 1)
-  assert.equal(state.lists, 1)
+  assert.equal(state.connects, 0)
   assert.equal(state.pauses + state.deletes + state.stops, 0)
 })
 
-it('reclaims an expired live lease from native inventory without letting the stale gateway kill the VM', async t => {
+it('releases the transition lock immediately after wake so peer replicas serve and take over without a 90s lease wait', async t => {
   const { processPool, db, user, state, id, store } = await fixture(t)
-  const old = processPool()
-  await old.wake(user)
-  await old.sync(user)
-  const [lease] = await db.rows('SELECT expires_ms-db_now_ms() AS remaining FROM ac_environments WHERE account=?', user)
-  assert.ok(Number(lease.remaining) > 0 && Number(lease.remaining) <= 30_000)
-  const next = processPool()
-  await assert.rejects(next.wake(user), OwnerBusy)
-  assert.equal(state.connects, 1)
-  await db.rows('UPDATE ac_environments SET expires_ms=0 WHERE account=?', user)
-  await next.tick()
-  assert.equal(next.getActive(user)?.handle.id, id)
-  assert.equal(state.pages, 2)
-  assert.equal(state.connects, 2)
-  await assert.rejects(old.wake(user), /lease-lost/)
-  assert.equal(old.getActive(user), null)
-  await old.shutdownAll()
+  const first = processPool()
+  await first.wake(user)
+  await first.sync(user)
+  const [lease] = await db.rows('SELECT holder, expires_ms FROM ac_environments WHERE account=?', user)
+  assert.equal(lease!.holder, null)
+  assert.equal(Number(lease!.expires_ms), 0)
+  // Second replica immediately serves/attaches without waiting for any lease expiry and without Sandbox.connect().
+  const second = processPool()
+  const active = await second.wake(user)
+  assert.equal(active.handle.id, id)
+  assert.equal(state.connects, 1) // Only the initial paused->running connect by first!
+  await first.shutdownAll()
   assert.equal(state.deletes + state.stops + state.creates, 0)
   assert.equal((await store.loadRunning(user))?.id, id)
-  await next.shutdownAll()
+  await second.shutdownAll()
   assert.equal(state.vm, 'running')
 })
 
-it('detaches a stale renewer and clears both credentials when the new owner confirms loss', async t => {
-  const { processPool, state, db, user, store, keys, id } = await fixture(t)
+it('clears credentials across replicas when CubeSandbox confirms 404 loss on renew', async t => {
+  const { processPool, state, user, store, keys, id } = await fixture(t)
   const first = processPool()
   const a = await first.wake(user)
-  await db.rows('UPDATE ac_environments SET expires_ms=0 WHERE account=?', user)
   const second = processPool()
   const b = await second.wake(user)
   a.handle.renewedAt = b.handle.renewedAt = state.now
   state.now += 16_000
-  await first.tick()
-  assert.equal(first.getActive(user), null)
-  assert.equal(state.deletes + state.renewals, 0)
-  assert.ok(await store.loadRunning(user))
   await second.tick()
   assert.equal(state.renewals, 1)
+  assert.ok(await store.loadRunning(user))
   b.handle.renewedAt = state.now
   state.now += 16_000
   state.vm = 'missing'
@@ -234,6 +225,8 @@ it('detaches a stale renewer and clears both credentials when the new owner conf
   assert.equal(second.getActive(user), null)
   assert.equal(await store.loadRunning(user), null)
   assert.equal(await keys.getActive(id), null)
+  await first.shutdownAll()
+  await second.shutdownAll()
 })
 
 it('keeps a live binding for retry after connect, process verification or DSH authentication fails', async t => {
@@ -244,10 +237,14 @@ it('keeps a live binding for retry after connect, process verification or DSH au
   const next = processPool(0)
   await next.tick()
   assert.equal(state.connects, 1)
+  // Simulate DSH unreachable so attachRunning falls back to recoverRunning (Sandbox.connect + process verify).
+  state.expireCookie = true
   state.error = 503
   await assert.rejects(next.wake(user))
+  state.expireCookie = true
   state.error = 404
   await assert.rejects(next.wake(user))
+  state.expireCookie = true
   state.error = 0
   state.dshPid++
   await assert.rejects(next.wake(user), /verify suspended/)
@@ -256,6 +253,7 @@ it('keeps a live binding for retry after connect, process verification or DSH au
     expired: () => true }), /grant expired/)
   assert.equal((await store.loadRunning(user))?.id, id)
   assert.equal(state.creates + state.deletes + state.pauses, 0)
+  state.expireCookie = true
   state.error = 404
   state.vm = 'missing'
   await assert.rejects(next.wake(user), /archive-rebuild/)

@@ -64,6 +64,13 @@ const schema = [
   `CREATE INDEX IF NOT EXISTS ac_sandbox_keys_account ON ac_sandbox_keys (account,created_ms)`,
   `CREATE TABLE IF NOT EXISTS ac_paused_sandboxes (
     account TEXT PRIMARY KEY, sandbox_id TEXT NOT NULL, revision BIGINT NOT NULL, sealed TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS ac_sandbox_jobs (
+    job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, account TEXT NOT NULL,
+    state TEXT NOT NULL, result_json TEXT, error TEXT, expires_ms BIGINT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_sandbox_jobs_expires ON ac_sandbox_jobs (expires_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_oauth_state (
+    token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, expires_ms BIGINT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_oauth_state_expires ON ac_oauth_state (expires_ms)`,
 ]
 
 export async function openDatabase(dir: string, url?: string): Promise<Database> {

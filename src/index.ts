@@ -1,6 +1,7 @@
 import { Restic } from './storage/restic.js'
+import { RedisCache, RedisClient } from './storage/redis.js'
 import { Workspaces } from './agent/workspaces.js'
-import { GatewayFleet } from './server/fleet.js'
+import { GatewayLifecycle } from './server/lifecycle.js'
 import { GuestBackup } from './runtime/guest-backup.js'
 import { AgentWorker } from './agent/worker.js'
 import { AgentApi } from './agent/http.js'
@@ -8,6 +9,7 @@ import { Clients } from './agent/auth.js'
 import { Files } from './agent/files.js'
 import { Tasks } from './agent/tasks.js'
 import { Environments, openDatabase, SandboxKeys } from './agent/db.js'
+import { UserGovernanceStore } from './agent/governance.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { loadConfig, type AppConfig } from './config.js'
@@ -24,6 +26,7 @@ import type { StorageBackend } from './storage/types.js'
 import { LocalRuntime } from './runtime/local.js'
 import { AliyunE2BRuntime } from './runtime/aliyun-e2b.js'
 import { CubeSandboxRuntime } from './runtime/cubesandbox.js'
+import { ClusterRuntimeRegistry } from './runtime/factory.js'
 import type { SandboxRuntime } from './runtime/types.js'
 import { AccountSandboxPool } from './runtime/pool.js'
 import { ModelProxy, type UpstreamProviderConfig } from './proxy/model-proxy.js'
@@ -70,8 +73,10 @@ async function main(): Promise<void> {
   const sessions = new SessionStore({
     ttlMs: config.sessionTtlMs,
     cookieSecure: config.cookieSecure,
+    cookieDomain: config.cookieDomain,
   })
   const storage = buildStorage(config)
+  const cache = config.redis ? new RedisCache(new RedisClient(config.redis)) : undefined
   const database = await openDatabase(config.dataDir, process.env.ARES_DATABASE_URL)
   const stateKey = process.env.ARES_STATE_KEY
   const box = stateKey ? new SecretBox(stateKey) : undefined
@@ -80,6 +85,9 @@ async function main(): Promise<void> {
   }
   if (process.env.ARES_DATABASE_URL && stateKey) {
     await sessions.restorePasswords(database, accounts, stateKey, Boolean(oauth || config.autoLoginUser))
+  }
+  if (process.env.ARES_DATABASE_URL || cache) {
+    sessions.enableSharedState({ db: process.env.ARES_DATABASE_URL ? database : undefined, cache })
   }
   const sandboxKeys = new SandboxKeys(database, box)
   await sandboxKeys.protectExisting()
@@ -124,11 +132,16 @@ async function main(): Promise<void> {
       if (providers.deepseek) modelProxyUrl = modelProxy.providerUrl('deepseek')
       if (providers['minimax-cn']) minimaxProxyUrl = modelProxy.providerUrl('minimax-cn')
     }
+    const templates = config.cube
+      ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
+          process.env.ARES_ACCOUNT_TEMPLATES)
+      : undefined
+    const standbySize = process.env.CUBE_STANDBY_SIZE ? Number(process.env.CUBE_STANDBY_SIZE) : 1
+    if (!Number.isSafeInteger(standbySize) || standbySize < 1) throw new Error('Invalid CUBE_STANDBY_SIZE')
     runtime = config.cube
       ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys,
           box ? new ResumeStore(database, box) : undefined,
-          new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
-            process.env.ARES_ACCOUNT_TEMPLATES), config.maxWorkspaceArchiveBytes)
+          templates, config.maxWorkspaceArchiveBytes, standbySize)
       : new LocalRuntime({
           dataDir: config.dataDir,
           nodeBin: config.localNodeBin,
@@ -146,21 +159,30 @@ async function main(): Promise<void> {
     if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid ' + key)
     return value
   }
-  const fleet = GatewayFleet.fromEnvironment(database, config)
+  const lifecycle = new GatewayLifecycle()
   const workspaces = process.env.ARES_WORKSPACE_POLICIES === '1'
     ? new Workspaces(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) }) : undefined
   if (workspaces && (!box || !config.cube)) throw Error('Workspace policies require CubeSandbox and ARES_STATE_KEY')
-  if (fleet && (!workspaces || !config.publicOrigin?.startsWith('https://')))
-    throw Error('Gateway HA requires workspace policies and an HTTPS public origin')
   const batch = process.env.CUBE_BATCH_TEMPLATE
-  if (workspaces && (!batch || batch === config.cube?.template))
+  if (workspaces && batch && batch === config.cube?.template)
     throw Error('Workspace policies require a dedicated CUBE_BATCH_TEMPLATE')
   await workspaces?.ensure()
+  const governance = new UserGovernanceStore(database)
+  await governance.ensure()
   const enabled = (user: string) => accounts.has(user)
   const clients = Clients.fromEnvironment(enabled)
-  const environments = new Environments(database, Math.max(config.sandboxTtlMs + 60000, 300000))
+  // Short transition lock (30s): acquired only during state transitions, released immediately after commit.
+  const environments = new Environments(database, positive('ARES_TRANSITION_LOCK_MS', 30_000))
+  const poolTemplates = config.cube
+    ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
+        process.env.ARES_ACCOUNT_TEMPLATES)
+    : undefined
   const pool = new AccountSandboxPool({
     workspaces,
+    templates: poolTemplates,
+    governance,
+    cache,
+    sealBox: box,
     guestBackup: workspaces && process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
     restic: !workspaces && process.env.ARES_RESTIC_BIN ? new Restic(process.env.ARES_RESTIC_BIN) : undefined,
     native: {
@@ -210,9 +232,19 @@ async function main(): Promise<void> {
     maxRunMs: positive('ARES_MAX_RUN_MS', 3600000),
   })
   const cube = runtime instanceof CubeSandboxRuntime ? runtime : undefined
-  const agent = new AgentApi(clients, tasks, files, cube ? { pool, workspaces, sandbox: handle => cube.userSandbox(handle) } : undefined, worker)
+  const agent = new AgentApi(clients, tasks, files, cube ? {
+    pool, workspaces, db: database, cache, sandbox: handle => cube.userSandbox(handle),
+  } : undefined, worker)
   worker.start()
-  const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent, oauth, fleet })
+  const clusters = new ClusterRuntimeRegistry()
+  clusters.register('default', runtime, {
+    label: config.cube ? 'Primary CubeSandbox Cluster' : config.e2b ? 'Primary Aliyun E2B Cluster' : 'Local Runtime',
+    isDefault: true,
+  })
+  const server = createAresClawServer({
+    config, accounts, sessions, storage, pool, agent, oauth, lifecycle,
+    governance, templates: poolTemplates, clusters, adminToken: process.env.ARES_ADMIN_TOKEN,
+  })
   await new Promise<void>((resolve) => {
     server.listen(config.port, config.host, () => resolve())
   })
@@ -220,16 +252,17 @@ async function main(): Promise<void> {
   const addr = server.address()
   const actualPort = typeof addr === 'object' && addr ? addr.port : config.port
   console.log(
-    `ARESCLAW_CLOUD_READY ${JSON.stringify({ url: `${proto}://${config.host}:${actualPort}/_ac/`, mode: config.mode, storage: config.storageMode, db: process.env.ARES_DATABASE_URL ? 'postgres' : 'sqlite', providers: configuredProviders, autoLoginUser: config.autoLoginUser ?? null })}`,
+    `ARESCLAW_CLOUD_READY ${JSON.stringify({ url: `${proto}://${config.host}:${actualPort}/_ac/`, mode: config.mode, storage: config.storageMode, db: process.env.ARES_DATABASE_URL ? 'postgres' : 'sqlite', redis: config.redis?.mode ?? 'none', providers: configuredProviders, autoLoginUser: config.autoLoginUser ?? null })}`,
   )
 
   const shutdown = async () => {
-    console.log('Shutting down gracefully (flushing active sandboxes)...')
-    await fleet?.drain()
+    console.log('Shutting down gracefully (draining connections)...')
+    await lifecycle.drain()
     server.close()
     await worker.close()
     await pool.shutdownAll()
     if (runtime instanceof CubeSandboxRuntime) await runtime.stopStandby().catch(() => {})
+    await cache?.close().catch(() => {})
     await database.close()
     await modelProxy?.stop()
     process.exit(0)

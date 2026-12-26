@@ -9,7 +9,8 @@ import { AresClaw } from '../sdk/aresclaw.js'
 import { Clients } from '../src/agent/auth.js'
 import { AgentApi } from '../src/agent/http.js'
 import type { SessionPool } from '../src/agent/sessions.js'
-import { ApiError, type Input, type Tasks } from '../src/agent/tasks.js'
+import type { Input, Tasks } from '../src/agent/tasks.js'
+import { writeDomainError } from '../src/server/context.js'
 
 const token = 'session-client-for-tests-only'
 const batchToken = 'batch-client-for-tests-only'
@@ -34,7 +35,7 @@ async function fixture(t: TestContext) {
     async use(user, action, _warm, workspaceId = user) {
       assert.equal(user, 'alice')
       if (!['alice', 'ws-a', 'ws-b'].includes(workspaceId))
-        throw new ApiError(403, 'workspace-forbidden')
+        throw Object.assign(Error('workspace-forbidden'), { statusCode: 403 })
       return action({
         dshCookie: 'session-cookie',
         handle: {
@@ -49,7 +50,7 @@ async function fixture(t: TestContext) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url!, origin)
     if (url.pathname.startsWith('/v1/')) {
-      return api.serve(req, res, url, pool)
+      return api.serve(req, res, url, pool).catch(error => writeDomainError(res, error))
     }
     // Each simulated DSH exposes different sessions and requires its own internal workspace ID.
     const ws = String(req.headers['e2b-sandbox-id'])

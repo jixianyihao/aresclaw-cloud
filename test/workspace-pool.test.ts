@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 import { Environments, openDatabase } from '../src/agent/db.js'
+import { UserGovernanceStore } from '../src/agent/governance.js'
+import { BusinessTemplates } from '../src/agent/templates.js'
 import { Workspaces } from '../src/agent/workspaces.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { policyForMode, type LifecycleMode } from '../src/runtime/lifecycle-policy.js'
@@ -118,12 +120,13 @@ async function fixture(t: TestContext, withGuest = true) {
     },
     async restore(_handle, _epoch, snapshotId) { events.push('restore-' + snapshotId) },
   }
-  const pool = new AccountSandboxPool({
-    runtime, storage, workspaces, guestBackup: withGuest ? guestBackup : undefined,
+  const makePool = (templates?: BusinessTemplates, governance?: UserGovernanceStore) => new AccountSandboxPool({
+    runtime, storage, workspaces, templates, governance, guestBackup: withGuest ? guestBackup : undefined,
     getUserSessionState: () => session, clock: () => state.now,
     idleTimeoutMs: 60_000, syncIntervalMs: 0, renewIntervalMs: 60_000,
     native: { enabled: () => true, environments: new Environments(db, 420_000), earlyMs: 1000, batchSize: 2 },
   })
+  const pool = makePool()
   const url = serviceUrl + '/_ac/api/workspace/policy'
   async function change(mode: LifecycleMode, backupEnabled?: boolean) {
     const current = await fetch(url)
@@ -137,8 +140,80 @@ async function fixture(t: TestContext, withGuest = true) {
     assert.equal((await workspaces.get(user))?.version, version + 1)
   }
   const activeRuns = () => db.rows('SELECT * FROM sandbox_runs WHERE workspace_id=? AND ended_at IS NULL', user)
-  return { pool, state, events, workspaces, change, activeRuns, db, storage, serviceUrl, runtime }
+  return { pool, makePool, state, events, workspaces, change, activeRuns, db, storage, serviceUrl, runtime }
 }
+
+it('requires the selected template before creating a workspace and reserves its own resources', async t => {
+  const { db, makePool, runtime, state, workspaces, activeRuns } = await fixture(t)
+  const governance = new UserGovernanceStore(db)
+  await governance.upsertUserPolicy(user, { profileCode: 'developer', memMb: 3072 }, 'ops')
+  await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN)')
+  await db.rows("INSERT INTO business_templates VALUES ('developer','dsh-dev',0)")
+  const pool = makePool(new BusinessTemplates(db, 'dsh-standard'), governance)
+  await assert.rejects(pool.wake(user), /missing, invalid or disabled/)
+  assert.equal(state.creates, 0)
+  assert.equal(await workspaces.get(user), null)
+  await db.rows('UPDATE business_templates SET enabled=1')
+  const create = t.mock.method(runtime, 'create')
+  const { handle } = await pool.wake(user)
+  assert.equal(handle.profileCode, 'developer')
+  assert.equal(create.mock.calls[0]!.arguments[1].template, 'dsh-dev')
+  const [run] = await activeRuns()
+  assert.equal(run?.cpu_mcpu, 2000)
+  assert.equal(run?.mem_mb, 3072)
+})
+
+it('keeps the explicit project profile when the user default changes', async t => {
+  const { db, makePool, change } = await fixture(t)
+  await change('pause')
+  const governance = new UserGovernanceStore(db)
+  await governance.upsertUserPolicy(user, { profileCode: 'developer' }, 'ops')
+  const pool = makePool(new BusinessTemplates(db, 'dsh-standard'), governance)
+  assert.equal((await pool.wake(user)).handle.profileCode, 'standard')
+})
+
+it('keeps a new standard workspace and snapshots its files after the first turn', async t => {
+  const { makePool, db, workspaces, state } = await fixture(t)
+  const pool = makePool(new BusinessTemplates(db, 'dsh-standard'))
+  const preview = await pool.getWorkspacePolicy(user)
+  assert.equal(await workspaces.get(user), null)
+  const { handle } = await pool.wake(user)
+  await pool.turnCompleted(user)
+  assert.equal(state.destroys, 0)
+  assert.deepEqual(preview, { ...policyForMode('pause'), version: 0, profileCode: 'standard' })
+  const row = await workspaces.get(user)
+  assert.ok(row?.lastSnapshotId)
+  assert.equal(row.state, 'running')
+  assert.equal(row.sandboxId, handle.id)
+  assert.equal(row.ephemeral, false)
+  assert.equal(row.idlePolicy, 'pause')
+  assert.equal(row.backupEnabled, true)
+  assert.equal(row.sessionPersist, true)
+  assert.equal(row.version, 1)
+})
+
+it('honors an assigned batch template on first wake and retains its temporary lifecycle', async t => {
+  const { makePool, db, workspaces, state } = await fixture(t)
+  const pool = makePool(new BusinessTemplates(db, 'dsh-batch', 'batch'))
+  await pool.wake(user)
+  const row = await workspaces.get(user)
+  assert.equal(row?.profileCode, 'batch')
+  assert.equal(row.poolLabel, 'sdk-batch')
+  assert.equal(row.sessionPersist, false)
+  await pool.turnCompleted(user)
+  assert.equal(state.destroys, 1)
+  assert.equal(state.snapshots, 0)
+})
+
+it('does not overwrite an existing workspace policy when claiming it with a template', async t => {
+  const { makePool, db, change, workspaces } = await fixture(t, false)
+  await change('pause', false)
+  const pool = makePool(new BusinessTemplates(db, 'dsh-standard'))
+  await pool.wake(user)
+  const row = await workspaces.get(user)
+  assert.equal(row?.backupEnabled, false)
+  assert.equal(row.version, 1)
+})
 
 it('counts split DSH data, rejects foreign manifests and reports missing workspace archives as 404', async t => {
   const { storage, serviceUrl } = await fixture(t)
@@ -240,6 +315,127 @@ it('expires a backed-up pause at 24 hours without reconnecting it', async t => {
   assert.equal(state.connects, 0)
   assert.equal((await workspaces.get(user))?.state, 'terminated')
 })
+
+it('pages past older retained pauses and expires a detached VM exactly at its own deadline', async t => {
+  const { db, pool, makePool, change, runtime, state, storage, workspaces } = await fixture(t)
+  const governance = new UserGovernanceStore(db)
+  const discarded: string[] = []
+  runtime.discardPaused = async key => { discarded.push(key) }
+  await change('pause')
+  await pool.wake(user)
+  await pool.sleep(user)
+  const paused = await workspaces.get(user)
+  assert.ok(paused?.pausedAt && paused.lastSnapshotId)
+  await governance.upsertUserPolicy(user, { pauseRetentionSec: 3600 }, 'ops')
+
+  // Fill the first page with two older VMs that must not expire.
+  for (const [key, seconds] of [['a-long', 172800], ['b-forever', 0]] as const) {
+    await governance.upsertUserPolicy(key, { pauseRetentionSec: seconds }, 'ops')
+    await workspaces.setPolicy(key, policyForMode('pause'), 0)
+    await db.rows(`UPDATE workspaces SET sandbox_id=?,sandbox_state='paused',lease_epoch=1,
+      paused_at=datetime('now','-25 hours'),last_snapshot_id=? WHERE workspace_id=?`, key, paused.lastSnapshotId, key)
+    await storage.putJson(userManifestKey(key), { user: key, sandboxId: key })
+  }
+  state.now = paused.pausedAt + 3_600_000 - 1
+  await makePool(undefined, governance).tick()
+  assert.deepEqual(discarded, [])
+  state.now++
+  await makePool(undefined, governance).tick()
+  assert.deepEqual(discarded, [user])
+  assert.equal((await workspaces.get(user))?.state, 'terminated')
+  assert.equal(state.connects, 0)
+})
+
+for (const changeDuringSweep of ['retention extended', 'same VM paused again'] as const) {
+  it(`rechecks a detached pause under the transition lock: ${changeDuringSweep}`, async t => {
+    const { db, pool, makePool, change, runtime, state, workspaces } = await fixture(t)
+    const governance = new UserGovernanceStore(db)
+    const discard = t.mock.fn(async () => {})
+    runtime.discardPaused = discard
+    await change('pause')
+    await pool.wake(user)
+    await pool.sleep(user)
+    const paused = await workspaces.get(user)
+    assert.ok(paused?.pausedAt && paused.lastSnapshotId)
+    state.now = paused.pausedAt + 86_400_000
+    const acquire = Environments.prototype.acquire
+    let changed = false
+    t.mock.method(Environments.prototype, 'acquire', async function (this: Environments, key: string) {
+      if (key === user) {
+        changed = true
+        if (changeDuringSweep === 'retention extended') {
+          await governance.upsertUserPolicy(user, { pauseRetentionSec: 0 }, 'ops')
+        } else {
+          // A different gateway paused the same VM in the same timestamp tick.
+          await db.rows('UPDATE workspaces SET lease_epoch=lease_epoch+1 WHERE workspace_id=?', user)
+        }
+      }
+      return acquire.call(this, key)
+    })
+    await makePool(undefined, governance).tick()
+    assert.ok(changed)
+    assert.equal(discard.mock.callCount(), 0)
+    assert.equal((await workspaces.get(user))?.state, 'paused')
+  })
+}
+
+it('checks a durable pause with the provider before expiring it', async t => {
+  const { pool, change, workspaces, state, runtime } = await fixture(t)
+  const discarded: string[] = []
+  runtime.saveRunning = runtime.savePaused = async () => true
+  runtime.detach = () => {}
+  runtime.discardPaused = async (key, manifest, required, owner) => {
+    assert.equal(key, user)
+    assert.equal(owner, user)
+    assert.equal(required, true)
+    assert.ok(manifest.sandboxId)
+    discarded.push(manifest.sandboxId)
+  }
+  await change('pause')
+  const { handle } = await pool.wake(user)
+  await pool.sleep(user)
+  const paused = await workspaces.get(user)
+  assert.ok(paused?.pausedAt)
+  state.now = paused.pausedAt + 86_400_000
+  await pool.tick()
+  assert.deepEqual(discarded, [handle.id])
+  assert.equal(state.destroys, 0)
+  assert.equal((await workspaces.get(user))?.state, 'terminated')
+})
+
+for (const scenario of ['resumed', 'paused again', 'resumed after a failed delete'] as const) {
+  it(`does not expire a VM that another gateway has ${scenario}`, async t => {
+    const { pool, makePool, change, workspaces, state, runtime, activeRuns } = await fixture(t)
+    await change('pause')
+    const { handle } = await pool.wake(user)
+    await pool.sleep(user)
+    const paused = await workspaces.get(user)
+    assert.ok(paused?.pausedAt && paused.lastSnapshotId)
+    const expiry = paused.pausedAt + 86_400_000
+    if (scenario === 'resumed after a failed delete') {
+      const destroy = runtime.destroy
+      runtime.destroy = async () => { throw Error('delete failed') }
+      state.now = expiry
+      await assert.rejects(pool.tick(), /delete failed/)
+      assert.equal(pool.getStatus(user).lastError, 'destroy-unconfirmed')
+      runtime.destroy = destroy
+    }
+
+    runtime.recoverPaused = async () => ({ ...handle })
+    const peer = makePool()
+    assert.equal((await peer.wake(user)).handle.id, handle.id)
+    if (scenario === 'paused again') await peer.sleep(user)
+    const current = await workspaces.get(user)
+    assert.ok(current && current.leaseEpoch > paused.leaseEpoch)
+    state.now = expiry + 5000
+    await pool.tick()
+    assert.equal(state.destroys, 0)
+    assert.equal(pool.getStatus(user).id, null)
+    assert.equal((await workspaces.get(user))?.state, current.state)
+    assert.equal((await pool.getSharedStatus(user)).state, current.state)
+    assert.equal((await activeRuns()).length, scenario === 'paused again' ? 0 : 1)
+  })
+}
 
 it('does not fork a paused workspace without backups on a capacity conflict', async t => {
   const { pool, change, state, events, activeRuns } = await fixture(t)

@@ -1,6 +1,6 @@
 import { dshRpc, DshRpcFailure } from '../proxy/dsh-client.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
-import { validUsername as isValidWorkspaceId } from '../auth/accounts.js'
+import { isValidWorkspaceId } from '../server/workspace-route.js'
 import { createDshSession, rpc, type Active } from './native.js'
 import { ApiError, requireField, type Tasks } from './tasks.js'
 

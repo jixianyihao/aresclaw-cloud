@@ -39,19 +39,23 @@ export class EnvdControl implements GuestControl {
     this.instances.set(handle, { sandbox, envs })
   }
 
-  /** Never launch a second DSH over a VM whose first DSH may still be running. */
-  async rejoin(handle: SandboxHandle, sandbox: Sandbox, dshPid: number, launchPath: string,
-    envs: Record<string, string> = {}, modelPid?: number): Promise<void> {
-    const processes = await sandbox.commands.list({ requestTimeoutMs: 10_000 })
-    if (!processes.some(p => p.pid === dshPid && [p.cmd, ...p.args].some(arg => arg.includes(DSH)))) {
-      throw Error('Cannot verify suspended DSH process')
-    }
-    if (modelPid && !processes.some(p => p.pid === modelPid &&
-        p.args.some(arg => arg.includes('data:text/javascript;base64,')))) throw Error('Cannot verify model listener')
+  /** Attach to an already-running VM without listing processes (stateless cross-replica control). */
+  attachExisting(handle: SandboxHandle, sandbox: Sandbox, dshPid: number, launchPath: string,
+    envs: Record<string, string> = {}): void {
     this.instances.set(handle, {
       sandbox, envs, pid: dshPid,
       running: Promise.resolve({ ready: true, dshPid, launchPath }),
     })
+  }
+
+  /** Never launch a second DSH over a VM whose first DSH may still be running. */
+  async rejoin(handle: SandboxHandle, sandbox: Sandbox, dshPid: number, launchPath: string,
+    envs: Record<string, string> = {}): Promise<void> {
+    const processes = await sandbox.commands.list({ requestTimeoutMs: 10_000 })
+    if (!processes.some(p => p.pid === dshPid && [p.cmd, ...p.args].some(arg => arg.includes(DSH)))) {
+      throw Error('Cannot verify suspended DSH process')
+    }
+    this.attachExisting(handle, sandbox, dshPid, launchPath, envs)
   }
 
   async dshLaunch(handle: SandboxHandle): Promise<Ready> {
@@ -91,7 +95,8 @@ export class EnvdControl implements GuestControl {
     const cmd = [
       'set -eu',
       'umask 077',
-      `ip=$(${NODE} -e 'console.log(Object.values(require("os").networkInterfaces()).flat().find(x => x.family==="IPv4" && !x.internal)?.address || "")')`,
+      `ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true)`,
+      `if [ -z "$ip" ]; then ip=$(${NODE} -e 'console.log(Object.values(require("os").networkInterfaces()).flat().find(x => x.family==="IPv4" && !x.internal)?.address || "")'); fi`,
       'test -n "$ip"',
       // The current Node template ships Corepack without its pnpm shim.
       'if [ ! -x /opt/node/bin/pnpm ] && [ -x /opt/node/lib/node_modules/corepack/dist/pnpm.js ]; then',
@@ -102,7 +107,7 @@ export class EnvdControl implements GuestControl {
         ' COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0' +
         ' DSH_HOME=/home/user/.dsh-cloud NODE_EXTRA_CA_CERTS=' +
         (handle.provider === 'cubesandbox' ? '/etc/ssl/certs/ca-certificates.crt' : '/usr/local/share/ca-certificates/e2b-ca.crt') +
-        ` NODE_COMPILE_CACHE=/opt/dsh-compile ${keys} ${NODE} ${DSH} --profile web` +
+        ` ${keys} ${NODE} --preserve-symlinks ${DSH} --profile web` +
         ` --patch ${patch} --no-open --host "$ip" --port ${DSH_PORT} --trusted-host ${host}`,
     ].join('\n')
     const login = Promise.withResolvers<string>()
@@ -207,10 +212,11 @@ ARES_ARCHIVE`
   }
 
   uploadUserState(handle: SandboxHandle, storage: StorageBackend, version: string, sessionPersist: boolean,
-    previous?: UserManifest | null) {
+    previous?: UserManifest | null, profilePersist = true) {
     return tryUploadUserState(
       this.instance(handle).sandbox, action => this.execute(handle, action), handle.dshHome,
       this.maxArchiveBytes, storage, handle.user, version, sessionPersist, previous,
+      profilePersist, handle.workspaceId,
     )
   }
 

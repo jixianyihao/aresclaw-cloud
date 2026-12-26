@@ -100,7 +100,8 @@ export class WebOAuth {
     this.basic = Buffer.from(encode(id) + ':' + encode(secret)).toString('base64')
     this.scope = env.ARES_WEB_OAUTH_SCOPE || 'openid'
     if (!this.scope.split(' ').includes('openid')) throw new Error('Web login requires the openid scope')
-    if ((env.ARES_GATEWAY_HEADLESS || env.ARES_GATEWAY_POD_IP) && (!this.secure || !env.ARES_STATE_KEY)) {
+    if ((env.ARES_DATABASE_URL || env.ARES_REDIS_URL || env.ARES_REDIS_SENTINEL_NODES || env.ARES_MULTI_REPLICA === '1') &&
+        (!this.secure || !env.ARES_STATE_KEY)) {
       throw Error('Shared Web OAuth requires HTTPS and ARES_STATE_KEY')
     }
     // Loopback development logins must never share a key with production gateways.
@@ -241,6 +242,22 @@ export class WebOAuth {
 
   needsRenewal(req: IncomingMessage, grant: WebGrant) {
     return this.revisions.get(req) !== this.credentials.get(grant)?.revision
+  }
+
+  grantRevision(grant: WebGrant): number {
+    return this.credentials.get(grant)?.revision ?? 0
+  }
+
+  applySealedSession(session: UserSession, sealed: string, now: number, ttl: number): boolean {
+    const opened = this.openSession(sealed, now, ttl)
+    if (!opened || opened.token !== session.token || opened.user !== session.user || !opened.oauth || !session.oauth) {
+      return false
+    }
+    const next = this.credentials.get(opened.oauth)
+    const current = this.credentials.get(session.oauth)
+    if (!next || !current || next.sub !== current.sub || next.revision <= current.revision) return false
+    Object.assign(current, next)
+    return true
   }
 
   private grant(user: string, credentials: Credentials): WebGrant {

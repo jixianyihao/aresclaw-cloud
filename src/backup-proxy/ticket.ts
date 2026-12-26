@@ -1,8 +1,9 @@
 import { jwtVerify, SignJWT } from 'jose'
 import { validUsername } from '../auth/accounts.js'
+import { validWorkspaceId } from './config.js'
 
 export type ResticScope = 'init' | 'backup' | 'restore'
-export type ResticTicket = { account: string; epoch: string; scope: ResticScope }
+export type ResticTicket = { account: string; workspaceId?: string; epoch: string; scope: ResticScope }
 
 const issuer = 'aresclaw-gateway'
 const audience = 'aresclaw-restic-proxy'
@@ -28,9 +29,10 @@ export async function issueResticRepository(
   epoch: string | number | bigint,
   scope: ResticScope,
   env: NodeJS.ProcessEnv = process.env,
+  workspaceId = account,
 ): Promise<string> {
   const epochText = String(epoch)
-  if (!validUsername(account) || !validScope(scope) || !validEpoch(epochText) ||
+  if (!validUsername(account) || !validWorkspaceId(workspaceId) || !validScope(scope) || !validEpoch(epochText) ||
       (typeof epoch === 'number' && !Number.isSafeInteger(epoch))) throw Error('Invalid restic grant')
   const root = env.ARES_RESTIC_PROXY_URL ?? ''
   if (!/^https:\/\/[^/?#@\\\s]+\/?$/.test(root)) throw Error('ARES_RESTIC_PROXY_URL must be an HTTPS origin')
@@ -39,12 +41,14 @@ export async function issueResticRepository(
   if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > maxLifetime) throw Error('Invalid restic grant lifetime')
   const now = Math.floor(Date.now() / 1000)
   url.username = 'epoch-' + epochText
-  url.password = await new SignJWT({ epoch: epochText, scope })
+  const claims: Record<string, string> = { epoch: epochText, scope }
+  if (workspaceId !== account) claims.ws = workspaceId
+  url.password = await new SignJWT(claims)
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(issuer).setAudience(audience).setSubject(account)
     .setIssuedAt(now).setExpirationTime(now + ttl)
     .sign(resticSigningKey(env))
-  url.pathname = '/' + account + '/'
+  url.pathname = '/' + workspaceId + '/'
   return 'rest:' + url.href
 }
 
@@ -60,7 +64,14 @@ export async function verifyResticTicket(header: string | undefined, key: Buffer
     })
     if (!validUsername(payload.sub) || !validScope(payload.scope) || payload.epoch !== match[1] ||
         payload.exp! - payload.iat! > maxLifetime) return null
-    return { account: payload.sub, epoch: match[1], scope: payload.scope }
+    if (payload.ws !== undefined && !validWorkspaceId(payload.ws)) return null
+    const workspaceId = typeof payload.ws === 'string' && payload.ws !== payload.sub ? payload.ws : undefined
+    return {
+      account: payload.sub,
+      ...(workspaceId ? { workspaceId } : {}),
+      epoch: match[1],
+      scope: payload.scope,
+    }
   } catch {
     return null
   }

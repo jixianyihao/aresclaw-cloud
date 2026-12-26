@@ -24,6 +24,8 @@ controlPlane:
     replicas: 2
     persistence: {enabled: false}
     service: {type: LoadBalancer, port: 8089}
+    # Phase 3 大集群多机均衡调度：200+ 节点在 CubeMaster 配置中启用实时加权评分插件
+    # (scheduler.score = real_time_weighted_average, priority_select_num = 8) 并配合 cube-bench 验收。
   templateCenter:
     replicas: 2
     colocateWithMaster: false

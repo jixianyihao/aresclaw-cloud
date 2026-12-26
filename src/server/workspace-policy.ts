@@ -4,8 +4,8 @@ import { lifecycleTiming, modeOf, policyForMode, type WorkspacePolicy } from '..
 type CurrentPolicy = WorkspacePolicy & { version: number }
 
 export interface WorkspacePolicyService {
-  getWorkspacePolicy(user: string): Promise<CurrentPolicy | null>
-  setWorkspacePolicy(user: string, policy: WorkspacePolicy, expectedVersion: number): Promise<CurrentPolicy>
+  getWorkspacePolicy(user: string, workspaceId?: string): Promise<CurrentPolicy | null>
+  setWorkspacePolicy(user: string, policy: WorkspacePolicy, expectedVersion: number, workspaceId?: string): Promise<CurrentPolicy>
 }
 
 function view(policy: CurrentPolicy) {
@@ -35,8 +35,13 @@ function failure(status: number, error: string) {
 }
 
 // Dispatch only after the portal's session and same-origin checks.
-export async function handleWorkspacePolicy(req: IncomingMessage, user: string, service: WorkspacePolicyService) {
-  const current = await service.getWorkspacePolicy(user)
+export async function handleWorkspacePolicy(
+  req: IncomingMessage,
+  user: string,
+  service: WorkspacePolicyService,
+  workspaceId = user,
+) {
+  const current = await service.getWorkspacePolicy(user, workspaceId)
   if (!current) return failure(404, 'workspace-policy-disabled')
   if (req.method === 'GET') return { status: 200, body: view(current) }
   if (req.method !== 'POST') return failure(405, 'method-not-allowed')
@@ -67,9 +72,10 @@ export async function handleWorkspacePolicy(req: IncomingMessage, user: string, 
     return failure(409, 'confirm-data-loss')
   }
   try {
-    const saved = await service.setWorkspacePolicy(user, policy, expectedVersion)
+    const saved = await service.setWorkspacePolicy(user, policy, expectedVersion, workspaceId)
     return { status: 200, body: view(saved) }
   } catch (error) {
+    if (error instanceof Error && error.message === 'workspace-policy-immutable') return failure(403, error.message)
     if (error instanceof Error && error.message === 'workspace-backup-unavailable') return failure(503, error.message)
     if (error instanceof Error && ['workspace-policy-conflict', 'workspace-busy'].includes(error.message)) {
       return failure(409, error.message)

@@ -191,7 +191,7 @@ def gateway():
     placement(pod)
     app=pod["containers"][0]
     app["image"]=REG+"/aresclaw-gateway:"+S["GATEWAY_TAG"]
-    app["readinessProbe"]["httpGet"]["path"]="/_ac/health"
+    app["readinessProbe"]["httpGet"]["path"]="/_ac/ready"
     app["volumeMounts"]=[{"name":"store","mountPath":"/srv/data"}]
     env={e["name"]:e for e in app["env"] if e["name"] not in ("MINIMAX_CN_API_KEY","MINIMAX_CN_BASE_URL","DEEPSEEK_API_KEY","DEEPSEEK_BASE_URL")}
     # The lab asset manifest may not match a site-provided DSH plugin bundle.

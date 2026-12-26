@@ -4,7 +4,7 @@ from pathlib import Path
 
 import yaml
 
-from manifests import CONTROL_LBS, GW, PEERS, REPLICATED, RESTIC, need
+from manifests import CONTROL_LBS, GW, REPLICATED, RESTIC, need
 
 
 def index(objects, kind):
@@ -44,8 +44,7 @@ def validate(s, objects, dummy):
         need(not spec["template"]["spec"]["automountServiceAccountToken"], "Pod 自动挂载 Token " + name)
     for name, svc in services.items():
         spec = svc["spec"]
-        target = GW if name == PEERS else name
-        pod = deployments[target]["spec"]["template"]
+        pod = deployments[name]["spec"]["template"]
         need(spec["selector"] and spec["selector"].items() <= pod["metadata"]["labels"].items(),
              "Service 选择器有误 " + name)
         ports = {p["name"] for c in pod["spec"]["containers"] for p in c.get("ports", [])}
@@ -59,10 +58,10 @@ def validate(s, objects, dummy):
                  and spec["externalTrafficPolicy"] == "Local", "LB 限源有误 " + name)
         else:
             need(spec.get("type", "ClusterIP") == "ClusterIP", "意外暴露 Service " + name)
-    need(set(services) == set(REPLICATED) | {PEERS} and services[PEERS]["spec"]["clusterIP"] == "None",
-         "缺少核心 Service 或网关无头服务")
+    need(set(services) == set(REPLICATED), "缺少核心 Service 或存在多余网关无头服务")
     ingress = index(objects, "Ingress")
-    need(set(ingress) == {GW} and ingress[GW]["spec"]["tls"][0]["hosts"] == [s["publicHost"]],
+    expected_hosts = [s["publicHost"], "*." + s["workspaceDomain"]] if s.get("workspaceDomain") else [s["publicHost"]]
+    need(set(ingress) == {GW} and ingress[GW]["spec"]["tls"][0]["hosts"] == expected_hosts,
          "仅允许网关 HTTPS 入口")
 
     def env(name):
@@ -93,8 +92,11 @@ def validate(s, objects, dummy):
          key.startswith(("MINIMAX_", "DEEPSEEK_", "ARES_AUTO_LOGIN")) for key in gateway), "网关插件配置有误")
     need(gateway["ARES_RESTIC_SIGNING_KEY"] == proxy["ARES_RESTIC_SIGNING_KEY"] and
          "RESTIC_PASSWORD" not in proxy and "CUBE_API_KEY" not in proxy, "备份代理收到多余权限")
-    need(gateway["ARES_GATEWAY_HEADLESS"] == PEERS and
-         gateway["ARES_GATEWAY_POD_IP"]["fieldRef"]["fieldPath"] == "status.podIP", "网关副本发现配置有误")
+    need(gateway["ARES_MULTI_REPLICA"] == "1"
+         and gateway["ARES_REDIS_MASTER_NAME"] == s["redisMaster"]
+         and gateway["ARES_REDIS_SENTINEL_NODES"] == ",".join(s["sentinels"])
+         and "ARES_GATEWAY_HEADLESS" not in gateway and "ARES_GATEWAY_POD_IP" not in gateway,
+         "无状态多副本网关 Redis Sentinel 配置有误")
 
 
 def runtime(s, expected, current):

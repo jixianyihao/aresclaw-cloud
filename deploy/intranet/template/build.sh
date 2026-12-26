@@ -22,8 +22,18 @@ case "${1:-}" in
     fi
     extra=(intranet-ca.crt -C "$src" guest/ac-backupd)
     ;;
-  "") [[ -z ${DSH_TOOLS_IMAGE:-} ]] || { echo '已配置工具镜像，请用 --production' >&2; exit 2; } ;;
-  *) echo 'usage: bash template/build.sh [--production]' >&2; exit 2 ;;
+  --standard)
+    base="${REGISTRY%/}/ac-dsh-warm:${DSH_IMAGE_TAG:?请先构建并推送生产 DSH 镜像 ac-dsh-warm:${DSH_IMAGE_TAG}}"
+    target="${REGISTRY%/}/ac-dsh-standard:${DSH_IMAGE_TAG}"
+    DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --network=none \
+      --file "$root/template/Standard.Dockerfile" --target standard \
+      --build-arg "BASE=$base" -t "$target" "$root/template"
+    docker push "$target"
+    printf '只读标准版 DSH 镜像已推送到 %s\n' "$target"
+    exit 0
+    ;;
+  "") [[ -z ${DSH_TOOLS_IMAGE:-} ]] || { echo '已配置工具镜像，请用 --production 或 --standard' >&2; exit 2; } ;;
+  *) echo 'usage: bash template/build.sh [--production|--standard]' >&2; exit 2 ;;
 esac
 target="${REGISTRY%/}/ac-dsh-warm:${DSH_IMAGE_TAG:?请提供 DSH 镜像标签}"
 test -s assets/dsh-linux-amd64.tgz

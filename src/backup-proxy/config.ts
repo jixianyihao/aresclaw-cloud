@@ -12,18 +12,28 @@ export function repositoryPrefix(env: NodeJS.ProcessEnv = process.env): string {
   return prefix
 }
 
-export function workspacePrefix(prefix: string, account: string): string {
-  return prefix + 'users/' + account + '/workspaces/' + account + '/'
+export function validWorkspaceId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/.test(id)
+}
+
+export function workspacePrefix(prefix: string, account: string, workspaceId = account): string {
+  return prefix + 'users/' + account + '/workspaces/' + workspaceId + '/'
 }
 
 /** Operations credentials are explicitly separate from each other and from the append-only proxy. */
-export function nativeRepository(purpose: 'GC' | 'DUMP', account: string, env: NodeJS.ProcessEnv = process.env) {
+export function nativeRepository(
+  purpose: 'GC' | 'DUMP',
+  account: string,
+  env: NodeJS.ProcessEnv = process.env,
+  workspaceId = account,
+) {
   const endpoint = required('S3_ENDPOINT', env)
   const bucket = required('S3_BUCKET', env)
-  if (!validUsername(account) || !/^https?:\/\/[^/?#@\\\s]+\/?$/.test(endpoint) || !/^[a-z0-9][a-z0-9.-]+$/.test(bucket)) {
+  if (!validUsername(account) || !validWorkspaceId(workspaceId) ||
+      !/^https?:\/\/[^/?#@\\\s]+\/?$/.test(endpoint) || !/^[a-z0-9][a-z0-9.-]+$/.test(bucket)) {
     throw Error('Invalid restic repository location')
   }
-  const root = workspacePrefix(repositoryPrefix(env), account)
+  const root = workspacePrefix(repositoryPrefix(env), account, workspaceId)
   const lookup = env.S3_FORCE_PATH_STYLE === 'false' ? 'dns' : 'path'
   const childEnv: NodeJS.ProcessEnv = {
     PATH: env.PATH, SSL_CERT_FILE: env.SSL_CERT_FILE,

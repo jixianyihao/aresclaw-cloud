@@ -37,6 +37,8 @@ def read_site(path, online):
     example = yaml.safe_load((HERE / "site.example.yaml").read_text(encoding="utf-8"))
     if isinstance(s, dict):
         s.setdefault("s3PresignEndpoint", "")
+        s.setdefault("workspaceDomain", "")
+        s.setdefault("cookieDomain", "")
     need(isinstance(s, dict) and s.keys() == example.keys(), "请按 site.example.yaml 核对配置项")
     for k, v in s.items():
         need(type(v) is type(example[k]) and (isinstance(v, bool) or k == "pullSecret"
@@ -45,6 +47,12 @@ def read_site(path, online):
         need(re.fullmatch(DNS, s[k]), "名称格式错误 " + k)
     for k in ("clusterDomain", "sandboxDomain", "publicHost", "resticHost", "postgresHost"):
         need(re.fullmatch(HOST, s[k]), "主机名格式错误 " + k)
+    if s["workspaceDomain"]:
+        need(re.fullmatch(HOST, s["workspaceDomain"]) and s["workspaceDomain"] != s["publicHost"],
+             "多项目子域名格式错误")
+    if s["cookieDomain"]:
+        need(s["workspaceDomain"] and re.fullmatch(rf"\.?{HOST}", s["cookieDomain"]),
+             "Cookie 域需配合 workspaceDomain 使用")
     need(s["publicHost"] != s["resticHost"], "请将网站和备份代理分开")
     need(s["interactiveTemplate"] != s["batchTemplate"], "双池模板不能相同")
     need(re.fullmatch(rf"{HOST}(?::[0-9]+)?(?:/[a-z0-9._-]+)+", s["registry"])

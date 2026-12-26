@@ -19,10 +19,14 @@ function objectKey(owner: string, id: string) {
 }
 
 /** SDK batch inputs exist before a run. Reserve a client-scoped namespace outside Web session IDs. */
-function transferKey(owner: string, id: string, sessionId?: string) {
+function transferKey(owner: string, id: string, sessionId?: string, workspaceId?: string) {
   requireField(/^[0-9a-f-]{36}$/.test(id))
   if (sessionId !== undefined) {
     requireField(validUsername(owner) && /^[a-zA-Z0-9_-]{1,128}$/.test(sessionId), 'invalid-session')
+    if (workspaceId && workspaceId !== owner) {
+      requireField(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(workspaceId), 'invalid-workspace')
+      return `users/${owner}/workspaces/${workspaceId}/artifacts/${sessionId}/${id}`
+    }
     return `users/${owner}/artifacts/${sessionId}/${id}`
   }
   const [, user] = owner.split(':')
@@ -35,7 +39,7 @@ export class Files {
   constructor(readonly storage: StorageBackend) {}
 
   /** No metadata is published for abandoned PUTs. A signed single-object HEAD lookup is sufficient. */
-  async presign(owner: string, body: Record<string, unknown>, web = false) {
+  async presign(owner: string, body: Record<string, unknown>, web = false, workspaceId?: string) {
     const storage = this.storage
     if (!(storage instanceof S3Storage) || !storage.supportsDirectTransfers) throw new ApiError(503, 'presign-unavailable')
     const { id, name, bytes, sha256 } = body
@@ -51,13 +55,13 @@ export class Files {
         if (bytes > MAX_FILE) throw new ApiError(413, 'file-too-large')
         requireField(typeof sha256 === 'string' && /^[0-9a-f]{64}$/.test(sha256), 'invalid-sha256')
         const entry = { id: randomUUID(), name, bytes, sha256 }
-        const key = transferKey(owner, entry.id, sessionId)
+        const key = transferKey(owner, entry.id, sessionId, workspaceId)
         const grant = await storage.presign({ key, bytes, sha256 }, 'PUT', name)
         if (!grant) throw new ApiError(503, 'presign-unavailable')
         return { ...entry, ...grant }
       }
       requireField(typeof id === 'string')
-      const { entry, key, etag } = await this.locate(owner, id, sessionId)
+      const { entry, key, etag } = await this.locate(owner, id, sessionId, workspaceId)
       const grant = await storage.presign({ key, bytes: entry.bytes, sha256: entry.sha256, etag }, 'GET', entry.name)
       if (!grant) throw new ApiError(503, 'presign-unavailable')
       return { ...entry, ...grant }
@@ -82,9 +86,9 @@ export class Files {
     return entry
   }
 
-  private async locate(owner: string, id: string, sessionId?: string) {
+  private async locate(owner: string, id: string, sessionId?: string, workspaceId?: string) {
     if (this.storage instanceof S3Storage) {
-      const key = transferKey(owner, id, sessionId)
+      const key = transferKey(owner, id, sessionId, workspaceId)
       const meta = await this.storage.uploadedArtifact(key)
       if (meta) {
         const { name, bytes, sha256, etag } = meta

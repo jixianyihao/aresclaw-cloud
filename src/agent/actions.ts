@@ -9,17 +9,24 @@ import {
 } from '../runtime/user-actions.js'
 import { sendJson } from '../server/portal-api.js'
 import type { SandboxScope } from './auth.js'
+import type { Database } from './db.js'
 import { ApiError, requireField } from './tasks.js'
 import type { Workspaces } from './workspaces.js'
+import type { GatewayCache } from '../storage/redis.js'
 
 export interface SandboxAccess {
-  pool: Pick<AccountSandboxPool, 'use' | 'getStatus' | 'controlSandbox'>
+  pool: Pick<AccountSandboxPool, 'use' | 'getStatus' | 'controlSandbox'> & {
+    getSharedStatus?: AccountSandboxPool['getSharedStatus']
+  }
   sandbox(handle: SandboxHandle): Sandbox
   workspaces?: Pick<Workspaces, 'get'>
+  db?: Database
+  cache?: GatewayCache
 }
 type Route = { scope: SandboxScope; resource: string; id?: string }
 type Job = { owner: string; state: 'running' | 'succeeded' | 'failed'; result?: CommandResult; error?: string }
 type Input = Record<string, unknown>
+const jobRetentionSec = 300
 
 export function sandboxRoute(pathname: string): Route | undefined {
   const route = pathname.match(/^\/v1\/agent\/sandbox(?:\/(wake|pause|destroy|files)|\/commands(?:\/([a-f0-9-]{36}))?)?$/)
@@ -40,6 +47,67 @@ export class SandboxActions {
         throw new ApiError(403, 'sandbox-mismatch')
       return run(this.access.sandbox(handle))
     }, true)
+  }
+
+  private async saveJob(id: string, account: string, job: Job, timeoutMs = 0): Promise<void> {
+    const { cache, db } = this.access
+    if (!cache && !db) return // Standalone mode keeps jobs in this process.
+    const ttlSec = Math.ceil(timeoutMs / 1000) + jobRetentionSec
+    const cached = await cache?.setString('cmd:' + id, JSON.stringify(job), ttlSec).catch(() => false)
+    if (db) {
+      const expires = Date.now() + ttlSec * 1000
+      const stored = await db.rows(
+        `INSERT INTO ac_sandbox_jobs(job_id,owner,account,state,result_json,error,expires_ms)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(job_id) DO UPDATE SET state=excluded.state,result_json=excluded.result_json,
+           error=excluded.error,expires_ms=excluded.expires_ms`,
+        id,
+        job.owner,
+        account,
+        job.state,
+        job.result ? JSON.stringify(job.result) : null,
+        job.error ?? null,
+        expires,
+      ).then(() => true, () => false)
+      if (stored) return
+    }
+    if (!cached) throw new ApiError(503, 'command-store-unavailable')
+  }
+
+  private async loadJob(id: string): Promise<Job | undefined> {
+    const local = this.jobs.get(id)
+    if (local) return local
+    let cached: Job | undefined
+    const raw = await this.access.cache?.getString('cmd:' + id).catch(() => null)
+    if (raw) {
+      try { cached = JSON.parse(raw) as Job } catch { /* Fall back to the database. */ }
+      // A failed cache update may leave 'running' behind after the DB recorded completion.
+      if (cached && cached.state !== 'running') return cached
+    }
+    if (this.access.db) {
+      const [row] = await this.access.db.rows<{
+        owner: string; state: Job['state']; result_json: string | null; error: string | null
+      }>('SELECT owner,state,result_json,error FROM ac_sandbox_jobs WHERE job_id=? AND expires_ms>db_now_ms()', id)
+        .catch(() => {
+          if (!cached) throw new ApiError(503, 'command-store-unavailable')
+          return []
+        })
+      if (row) {
+        return {
+          owner: row.owner,
+          state: row.state,
+          ...(row.result_json ? { result: JSON.parse(row.result_json) as CommandResult } : {}),
+          ...(row.error ? { error: row.error } : {}),
+        }
+      }
+    }
+    return cached
+  }
+
+  private async deleteJob(id: string): Promise<void> {
+    this.jobs.delete(id)
+    if (this.access.cache) await this.access.cache.delKey('cmd:' + id)
+    if (this.access.db) await this.access.db.rows('DELETE FROM ac_sandbox_jobs WHERE job_id=?', id).catch(() => {})
   }
 
   async serve(
@@ -67,7 +135,7 @@ export class SandboxActions {
     if (resource === 'commands') {
       if (!id && method === 'POST') return this.command(owner, account, await json(), res)
       if (!id || method !== 'GET') throw new ApiError(405, 'method-not-allowed')
-      const job = this.jobs.get(id)
+      const job = await this.loadJob(id)
       if (job?.owner !== owner) throw new ApiError(404, 'unknown-command')
       return sendJson(res, 200, { id, state: job.state, ...job.result, error: job.error })
     }
@@ -81,12 +149,17 @@ export class SandboxActions {
       throw new ApiError(405, 'method-not-allowed')
     }
     const status = pool.getStatus(account)
-    if (resource === 'status' && status.state === 'sleeping' && this.access.workspaces) {
-      const saved = await this.access.workspaces.get(account)
-      if (saved && (saved.ownerSub !== account || saved.workspaceId !== account))
-        throw new ApiError(403, 'sandbox-mismatch')
-      if (saved?.state === 'paused' && saved.sandboxId)
-        return sendJson(res, 200, { id: saved.sandboxId, state: 'paused' })
+    if (resource === 'status' && status.state === 'sleeping') {
+      if (this.access.workspaces) {
+        const saved = await this.access.workspaces.get(account)
+        if (saved && (saved.ownerSub !== account || saved.workspaceId !== account))
+          throw new ApiError(403, 'sandbox-mismatch')
+        if ((saved?.state === 'paused' || saved?.state === 'running') && saved.sandboxId)
+          return sendJson(res, 200, { id: saved.sandboxId, state: saved.state })
+      } else if (pool.getSharedStatus) {
+        const shared = await pool.getSharedStatus(account)
+        return sendJson(res, 200, { id: shared.id, state: shared.state })
+      }
     }
     sendJson(res, 200, { id: status.id, state: status.state })
   }
@@ -109,23 +182,30 @@ export class SandboxActions {
       const id = randomUUID()
       const job: Job = { owner, state: 'running' }
       const claimed = Promise.withResolvers<void>()
+      let started = false
       this.jobs.set(id, job)
-      // Return 202 only once the owner lease is routable. Keep the pin until the process exits.
-      void this.use(account, box => {
+      // Return 202 only once the sandbox is active and the job is visible across replicas.
+      void this.use(account, async box => {
+        await this.saveJob(id, account, job, timeoutMs)
+        started = true
         claimed.resolve()
         return execute(box)
       }).then(result => {
         job.result = result
         job.state = result.exitCode === 0 ? 'succeeded' : 'failed'
       }, err => {
-        claimed.reject(err)
+        if (!started) return claimed.reject(err)
         job.error = err instanceof ApiError ? err.message : 'command-failed'
         job.state = 'failed'
-      }).finally(() => setTimeout(() => this.jobs.delete(id), 300_000).unref())
+      }).then(async () => {
+        if (!started) return
+        await this.saveJob(id, account, job).catch(() => console.error('COMMAND_RESULT_STORE_FAILED', id))
+        setTimeout(() => { void this.deleteJob(id) }, jobRetentionSec * 1000).unref()
+      })
       try {
         await claimed.promise
       } catch (err) {
-        this.jobs.delete(id)
+        await this.deleteJob(id)
         throw err
       }
       return sendJson(res, 202, { id, state: job.state })
