@@ -5,6 +5,7 @@ import https from 'node:https'
 import { isIPv4 } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { OwnerBusy, type Database } from '../agent/db.js'
+import { ApiError } from '../agent/tasks.js'
 import { SecretBox } from '../auth/seal.js'
 import type { SessionStore } from '../auth/sessions.js'
 import type { AppConfig } from '../config.js'
@@ -15,7 +16,7 @@ const ROUTE_MS = 30_000
 type Route = { ip: string; holder: string; until: number }
 export type LocalRoute = 'local' | 'unowned' | { detached: string }
 type Hop = { user: string; holder: string; credential: string; kind: 'web' | 'agent'; time: number }
-type Target = { res: ServerResponse } | { socket: Duplex; head: Buffer }
+type Target = { res: ServerResponse; workspaceId?: string; body?: Record<string, unknown> } | { socket: Duplex; head: Buffer }
 type Options = { ip: string; service: string; port: number; origin: URL; tls: boolean; key: string }
 
 // Only the gateway endpoint and port come from deployment config. A workspace
@@ -98,18 +99,22 @@ export class GatewayFleet {
     }
   }
 
-  private async owner(user: string, incoming?: Pick<Hop, 'user' | 'holder'>): Promise<Route | Exclude<LocalRoute, 'local'>> {
+  private async owner(user: string, incoming?: Pick<Hop, 'user' | 'holder'>, workspaceId?: string): Promise<Route | Exclude<LocalRoute, 'local'>> {
     const now = Date.now()
-    const cached = this.cache.get(user)
-    if (!incoming && cached && cached.until > now) return cached
-    this.cache.delete(user)
+    // The web cache is keyed by account. SDK workspaces can move independently between turns.
+    if (workspaceId === undefined) {
+      const cached = this.cache.get(user)
+      if (!incoming && cached && cached.until > now) return cached
+      this.cache.delete(user)
+    }
     const [row] = await this.db.rows<{
       owner_sub: string; sandbox_state: string; sandbox_id: string | null; upstream_host: string | null
       lease_holder: string | null; holder: string | null; remaining: string | number | null
     }>(`SELECT w.owner_sub,w.sandbox_state,w.sandbox_id,w.upstream_host,w.lease_holder,e.holder,
               e.expires_ms-db_now_ms() AS remaining
        FROM workspaces w LEFT JOIN ac_environments e ON e.account=w.workspace_id
-       WHERE w.workspace_id=?`, user)
+       WHERE w.workspace_id=?`, workspaceId ?? user)
+    if (workspaceId !== undefined && (row?.owner_sub ?? workspaceId) !== user) throw new ApiError(403, 'workspace-forbidden')
     if (row && row.owner_sub !== user) throw new OwnerBusy()
     if (!row?.holder || Number(row.remaining) <= 0) {
       if (incoming) throw new OwnerBusy()
@@ -124,12 +129,12 @@ export class GatewayFleet {
     if (ip === this.options.ip) return route
     if (!(await this.resolve(this.options.service).catch((): string[] => [])).includes(ip)) throw new OwnerBusy()
     // Cache only remote destinations. Serving a local request always checks the current generation.
-    this.cache.set(user, route)
+    if (workspaceId === undefined) this.cache.set(user, route)
     return route
   }
 
   async route(req: IncomingMessage, target: Target, user: string, sessions?: SessionStore) {
-    const route = await this.owner(user, this.hops.get(req))
+    const route = await this.owner(user, this.hops.get(req), 'res' in target ? target.workspaceId : undefined)
     if (this.stopping) throw new OwnerBusy()
     if (typeof route === 'string' || 'detached' in route) return route
     if (route.until <= Date.now()) throw new OwnerBusy()
@@ -179,9 +184,16 @@ export class GatewayFleet {
   private forward(req: IncomingMessage, target: Target, ip: string, hop: string, invalidate: () => void) {
     const { origin, port, tls } = this.options
     const transport = tls ? https : http
+    const headers = requestHeaders(req, hop, origin.host, 'socket' in target)
+    // Selecting a workspace consumed the bounded JSON body. Preserve the original idempotency key.
+    const payload = 'res' in target && target.body ? Buffer.from(JSON.stringify(target.body)) : undefined
+    if (payload) {
+      headers['content-length'] = payload.length
+      if (req.headers['idempotency-key']) headers['idempotency-key'] = req.headers['idempotency-key']
+    }
     const peer = transport.request({
       hostname: ip, port, servername: origin.hostname, method: req.method, path: req.url,
-      headers: requestHeaders(req, hop, origin.host, 'socket' in target),
+      headers,
     })
     // Bound connection establishment without imposing a deadline on a live model stream.
     const timeout = setTimeout(() => peer.destroy(Error('peer-connect-timeout')), 3000)
@@ -216,7 +228,8 @@ export class GatewayFleet {
     })
     if ('res' in target) {
       target.res.once('close', () => { if (!target.res.writableFinished) peer.destroy() })
-      req.pipe(peer)
+      if (payload) peer.end(payload)
+      else req.pipe(peer)
       return
     }
     const { socket, head } = target

@@ -78,6 +78,7 @@ type WorkerOptions = {
   maxRunMs: number
   batchRuntime?: SandboxRuntime
   workspaces?: Pick<Workspaces, 'reserve'>
+  podIp?: string
   batchTtlMs?: number
 }
 
@@ -120,10 +121,7 @@ export class AgentWorker {
       WHERE state IN ('starting','running','waiting','cancelling') AND updated_ms < db_now_ms()-120000`)
     const room = concurrency - this.inFlight.size
     if (room <= 0) return
-    const rows = await tasks.db.rows<Run>(
-      `SELECT * FROM ac_runs WHERE state='queued' AND updated_ms<=db_now_ms() ORDER BY created_ms LIMIT ?`,
-      room,
-    )
+    const rows = await tasks.queued(room, this.opts.podIp)
     for (const row of rows) {
       if (this.closing || this.inFlight.size >= concurrency) break
       const work = this.claim(row)

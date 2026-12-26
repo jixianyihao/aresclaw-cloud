@@ -203,6 +203,7 @@ async function main(): Promise<void> {
     runtime,
     batchRuntime,
     workspaces,
+    podIp: fleet ? process.env.ARES_GATEWAY_POD_IP : undefined,
     account: (owner) => clients.account(owner),
     revoke: (id) => modelProxy?.revokeSandbox(id),
     concurrency: positive('ARES_RUN_CONCURRENCY', 4),

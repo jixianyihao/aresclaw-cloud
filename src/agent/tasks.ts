@@ -163,6 +163,24 @@ export function scheduleView(row: Schedule) {
 export class Tasks {
   constructor(readonly db: Database) {}
 
+  async queued(limit: number, podIp?: string) {
+    const ready = "SELECT * FROM ac_runs r WHERE state='queued' AND updated_ms<=db_now_ms()"
+    const order = ' ORDER BY created_ms LIMIT ?'
+    if (!podIp) return this.db.rows<Run>(ready + order, limit)
+
+    // Filter before LIMIT so a busy peer's queue cannot block this replica or batch jobs.
+    // The server stores owner as client:account. Older personal runs omit workspaceId.
+    const pg = this.db.dialect === 'pg'
+    const account = pg ? "split_part(r.owner, ':', 2)" : "substr(r.owner, instr(r.owner, ':')+1)"
+    const payload = pg ? 'r.payload::json' : 'r.payload'
+    return this.db.rows<Run>(ready + ` AND NOT EXISTS (
+      SELECT 1 FROM workspaces w JOIN ac_environments e ON e.account=w.workspace_id
+      WHERE ${payload}->>'mode'='personal' AND w.owner_sub=${account}
+        AND w.workspace_id=COALESCE(${payload}->>'workspaceId', ${account})
+        AND e.holder=w.lease_holder AND e.expires_ms>db_now_ms() AND w.upstream_host<>?
+    )` + order, podIp, limit)
+  }
+
   async enqueue(owner: string, ticket: string, input: Input, scheduleId: string | null = null, worker: string | null = null) {
     const payload = JSON.stringify(input)
     const inserted = await this.db.rows<Run>(

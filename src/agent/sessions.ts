@@ -5,7 +5,8 @@ import { createDshSession, rpc, type Active } from './native.js'
 import { ApiError, requireField, type Tasks } from './tasks.js'
 
 export type SessionPool = Pick<AccountSandboxPool, 'use' | 'sync'>
-type SessionContext = { pool?: SessionPool; account: string; owner: string; tasks: Tasks }
+export type RouteOwner = (account: string, workspaceId?: string, body?: Record<string, unknown>) => Promise<boolean>
+type SessionContext = { pool?: SessionPool; account: string; owner: string; tasks: Tasks; routeOwner?: RouteOwner }
 type SessionRef = { workspace_id: string; session_id: string }
 type DshSummary = {
   sessionId: string
@@ -80,7 +81,7 @@ function sessionRoute(method: string, url: URL) {
 }
 
 export async function sessionRequest(
-  { pool, account, owner, tasks }: SessionContext, method: string, url: URL, readBody: () => Promise<Record<string, unknown>>,
+  { pool, account, owner, tasks, routeOwner }: SessionContext, method: string, url: URL, readBody: () => Promise<Record<string, unknown>>,
 ) {
   const { sessionId, action, artifactId, create, restore, post, page } = sessionRoute(method, url)
   const input = post ? await readBody() : Object.fromEntries(url.searchParams)
@@ -96,6 +97,7 @@ export async function sessionRequest(
     if (!items.some(item => item.id === artifactId)) throw new ApiError(404, 'unknown-artifact')
     return { downloadId: artifactId }
   }
+  if (await routeOwner?.(account, workspaceId, post ? input : undefined)) return
   if (!pool) throw new ApiError(404, 'sessions-unavailable')
   try {
     // use() checks ownership and restores this workspace before any DSH call.

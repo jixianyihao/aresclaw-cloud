@@ -140,12 +140,13 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     // Machine credentials must never enter the Web reverse proxy or fall back to an auto-login.
     if (/^\/v1\/(agent|artifacts)(\/|$)/.test(pathname)) {
       if (!deps.agent) return sendJson(res,404,{error:'agent-api-disabled'})
-      if (fleet && /^\/v1\/agent\/sandbox(\/|$)/.test(pathname)) {
+      if (fleet && /^\/v1\/agent\/(?:sandbox|sessions|runs)(\/|$)/.test(pathname)) {
         if (!fleet.accept(req)) return sendJson(res, 403, { error: 'invalid-hop' })
-        return deps.agent.serve(req, res, url, pool, async account => {
+        return deps.agent.serve(req, res, url, pool, async (account, workspaceId, body) => {
           // AgentApi supplies this account only after it verifies the bearer and required scope.
-          const route = await fleet.route(req, { res }, account)
-          if (typeof route === 'object' && !await pool.recoverExisting(account, route.detached)) throw new OwnerBusy()
+          const route = await fleet.route(req, { res, workspaceId, body }, account)
+          // Session and streaming handlers use pool.use(), which also reattaches detached VMs.
+          if (!workspaceId && typeof route === 'object' && !await pool.recoverExisting(account, route.detached)) throw new OwnerBusy()
           return route === 'forwarded'
         })
       }

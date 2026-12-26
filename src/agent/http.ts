@@ -17,7 +17,7 @@ import {
   type Schedule,
 } from './tasks.js'
 import { MAX_FILE, type Files } from './files.js'
-import { sessionRequest, type SessionPool } from './sessions.js'
+import { sessionRequest, type RouteOwner, type SessionPool } from './sessions.js'
 import type { AgentWorker } from './worker.js'
 
 async function streamRun(
@@ -102,7 +102,7 @@ export class AgentApi {
 
   async serve(
     req: IncomingMessage, res: ServerResponse, url: URL, pool?: SessionPool,
-    routeOwner?: (account: string) => Promise<boolean>,
+    routeOwner?: RouteOwner,
   ) {
     try {
       const { pathname } = url
@@ -112,7 +112,8 @@ export class AgentApi {
       if (pathname === '/v1/agent/sessions' || pathname.startsWith('/v1/agent/sessions/')) {
         const account = this.clients.account(owner)
         if (!account) throw new ApiError(403, 'personal-access-denied')
-        const reply = await sessionRequest({ pool, account, owner, tasks: this.tasks }, verb ?? '', url, () => json(req))
+        const reply = await sessionRequest({ pool, account, owner, tasks: this.tasks, routeOwner }, verb ?? '', url, () => json(req))
+        if (!reply) return
         if (reply.downloadId !== undefined) return await this.download(res, owner, reply.downloadId)
         return sendJson(res, reply.status, reply.result)
       }
@@ -145,8 +146,12 @@ export class AgentApi {
       const [, resource, id, action] = path
       const runs = resource === 'runs'
       if (!id && verb === 'POST') {
-        const input = parseInput(await json(req), !!this.clients.account(owner), !runs)
+        const account = this.clients.account(owner)
+        const raw = await json(req)
+        const input = parseInput(raw, !!account, !runs)
         if (runs && req.headers.accept?.split(',').some(value => value.trim().split(';')[0] === 'text/event-stream')) {
+          // The streaming worker claims the run on insert. Route it before the first write.
+          if (input.mode === 'personal' && account && await routeOwner?.(account, input.workspaceId ?? account, raw)) return
           if (!this.worker) throw new ApiError(503, 'stream-unavailable')
           return await streamRun(res, this.worker, owner, ticket, input)
         }
