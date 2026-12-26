@@ -30,7 +30,7 @@ export class WorkspaceRun {
     if (this.row.backupEnabled) this.requireBackup()
     const { workspaceId, leaseEpoch } = this.row
     this.reservation ??= await this.store.reserve({
-      principalType: 'human', principalId: workspaceId, workspaceId, leaseEpoch, ttlMs: 420_000,
+      principalType: 'human', principalId: this.row.ownerSub, workspaceId, leaseEpoch, ttlMs: 420_000,
     })
   }
 

@@ -11,11 +11,48 @@ import {
   runView,
   scheduleView,
   type Tasks,
+  type Input,
   type Run,
   type Plan,
   type Schedule,
 } from './tasks.js'
 import { MAX_FILE, type Files } from './files.js'
+import { sessionRequest, type SessionPool } from './sessions.js'
+import type { AgentWorker } from './worker.js'
+
+async function streamRun(
+  res: ServerResponse, worker: AgentWorker, owner: string, ticket: string, input: Input,
+) {
+  const subscription = new AbortController()
+  res.once('close', () => subscription.abort())
+  let runId: unknown
+  const emit = (type: string, data: Record<string, unknown> = {}) => {
+    if (res.destroyed || res.writableEnded) return
+    if (!res.headersSent) {
+      runId = data.run_id
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store, no-transform',
+        'x-accel-buffering': 'no',
+      })
+    }
+    // A slow reader can reconnect to the durable result. Do not buffer an entire turn.
+    if (res.writableLength > 1024 * 1024) return void res.destroy()
+    res.write(`event: ${type}\ndata: ${JSON.stringify({ type, run_id: runId, ...data })}\n\n`)
+  }
+  const heartbeat = setInterval(() => {
+    if (res.headersSent && !res.destroyed && !res.writableNeedDrain) res.write(': keepalive\n\n')
+  }, 15_000)
+  try {
+    const row = await worker.stream(owner, ticket, input, { signal: subscription.signal, emit })
+    const end = row.state === 'succeeded' ? 'completed' :
+      ['failed', 'cancelled', 'unknown'].includes(row.state) ? row.state : 'existing'
+    emit('run.' + end, runView(row))
+    if (!res.destroyed) res.end()
+  } finally {
+    clearInterval(heartbeat)
+  }
+}
 
 async function body(req: IncomingMessage, max: number) {
   const chunks: Buffer[] = []
@@ -48,18 +85,37 @@ export class AgentApi {
     readonly tasks: Tasks,
     readonly files: Files,
     access?: SandboxAccess,
+    private readonly worker?: AgentWorker,
   ) {
     if (access) this.actions = new SandboxActions(access)
   }
 
+  private async download(res: ServerResponse, owner: string, id: string) {
+    const { entry, data } = await this.files.read(owner, id)
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': data.length,
+      'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(entry.name),
+    })
+    res.end(data)
+  }
+
   async serve(
-    req: IncomingMessage, res: ServerResponse, url: URL, routeOwner?: (account: string) => Promise<boolean>,
+    req: IncomingMessage, res: ServerResponse, url: URL, pool?: SessionPool,
+    routeOwner?: (account: string) => Promise<boolean>,
   ) {
     try {
       const { pathname } = url
       const route = sandboxRoute(pathname)
       const owner = await this.clients.authenticate(req.headers.authorization, route?.scope)
       const verb = req.method
+      if (pathname === '/v1/agent/sessions' || pathname.startsWith('/v1/agent/sessions/')) {
+        const account = this.clients.account(owner)
+        if (!account) throw new ApiError(403, 'personal-access-denied')
+        const reply = await sessionRequest({ pool, account, owner, tasks: this.tasks }, verb ?? '', url, () => json(req))
+        if (reply.downloadId !== undefined) return await this.download(res, owner, reply.downloadId)
+        return sendJson(res, reply.status, reply.result)
+      }
       if (route) {
         const account = this.clients.account(owner)
         if (!account) throw new ApiError(403, 'account-required')
@@ -81,16 +137,7 @@ export class AgentApi {
         return sendJson(res, 201, await this.files.save(owner, name, await body(req, MAX_FILE)))
       }
       const artifact = pathname.match(/^\/v1\/artifacts\/([0-9a-f-]{36})$/)
-      if (artifact && verb === 'GET') {
-        const { entry, data } = await this.files.read(owner, artifact[1]!)
-        res.writeHead(200, {
-          'content-type': 'application/octet-stream',
-          'content-length': data.length,
-          'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(entry.name),
-        })
-        res.end(data)
-        return
-      }
+      if (artifact && verb === 'GET') return await this.download(res, owner, artifact[1]!)
       const path = pathname.match(
         /^\/v1\/agent\/(runs|schedules)(?:\/([0-9a-f-]{36})(?:\/(cancel|pause|resume|run|runs))?)?$/,
       )
@@ -99,6 +146,10 @@ export class AgentApi {
       const runs = resource === 'runs'
       if (!id && verb === 'POST') {
         const input = parseInput(await json(req), !!this.clients.account(owner), !runs)
+        if (runs && req.headers.accept?.split(',').some(value => value.trim().split(';')[0] === 'text/event-stream')) {
+          if (!this.worker) throw new ApiError(503, 'stream-unavailable')
+          return await streamRun(res, this.worker, owner, ticket, input)
+        }
         if (runs) return sendJson(res, 202, runView(await this.tasks.enqueue(owner, ticket, input)))
         return sendJson(res, 201, scheduleView(await this.tasks.plan(owner, ticket, input as Plan)))
       }

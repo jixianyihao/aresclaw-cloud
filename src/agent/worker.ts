@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import type { AccountSandboxPool } from '../runtime/pool.js'
 import type { SandboxRuntime } from '../runtime/types.js'
-import { authenticateDsh, ensureWorkspaceBound } from '../proxy/dsh-client.js'
+import { authenticateDsh } from '../proxy/dsh-client.js'
 import { OwnerBusy } from './db.js'
+import { followSession, type RunFeed } from './follow.js'
 import { ApiError, Tasks, type Input, type Run } from './tasks.js'
-import { rpc, type Active } from './native.js'
+import { createDshSession, rpc, type Active } from './native.js'
 import type { Files } from './files.js'
 import type { Workspaces } from './workspaces.js'
 
@@ -83,7 +84,7 @@ type WorkerOptions = {
 export class AgentWorker {
   private timer?: NodeJS.Timeout
   private scanning?: Promise<void>
-  private readonly inFlight = new Set<Promise<void>>()
+  private readonly inFlight = new Set<Promise<unknown>>()
   private closing = false
   constructor(readonly opts: WorkerOptions) {}
 
@@ -124,7 +125,7 @@ export class AgentWorker {
       room,
     )
     for (const row of rows) {
-      if (this.closing) break
+      if (this.closing || this.inFlight.size >= concurrency) break
       const work = this.claim(row)
         .catch(() => console.error('RUN_UNCONFIRMED', row.id))
         .finally(() => this.inFlight.delete(work))
@@ -132,9 +133,23 @@ export class AgentWorker {
     }
   }
 
+  stream(owner: string, ticket: string, input: Input, feed: RunFeed) {
+    if (this.closing || this.inFlight.size >= this.opts.concurrency) throw new ApiError(503, 'worker-busy')
+    // Claim on insert so another replica cannot dispatch before this one subscribes.
+    const worker = randomUUID()
+    const { tasks } = this.opts
+    const work = tasks.enqueue(owner, ticket, input, null, worker).then(async row => {
+      if (row.worker !== worker) return row
+      feed.emit('run.started', { run_id: row.id, workspace_id: input.workspaceId, session_id: input.sessionId })
+      await this.executeRun(row, worker, feed)
+      return tasks.get(owner, row.id)
+    }).finally(() => this.inFlight.delete(work))
+    this.inFlight.add(work)
+    return work
+  }
+
   private async claim(row: Run) {
-    const { tasks, account, pool } = this.opts
-    const { db } = tasks
+    const { db } = this.opts.tasks
     // A timed-out attempt can be reclaimed in the same gateway process.
     const worker = randomUUID()
     const owned = await db.rows(
@@ -144,6 +159,13 @@ export class AgentWorker {
       row.id,
     )
     if (!owned.length) return
+    await this.executeRun(row, worker)
+  }
+
+  private async executeRun(row: Run, worker: string, feed?: RunFeed) {
+    const { tasks, account, pool } = this.opts
+    const { db } = tasks
+    let follow: Awaited<ReturnType<typeof followSession>>
     const input = JSON.parse(row.payload) as Input
     const user = account(row.owner)
     let dispatched = false
@@ -154,16 +176,11 @@ export class AgentWorker {
         .catch(() => console.error('RUN_HEARTBEAT_LOST', row.id))
     }, 15000)
     const execute = async (active: Active, runtime: SandboxRuntime, checkBatch?: () => void) => {
-      const sessionId =
-        input.sessionId ??
-        (
-          await rpc<{ sessionId: string }>(active, 'session/create', {
-            workspaceId: input.workspaceId ?? (await ensureWorkspaceBound(active.handle, active.dshCookie)),
-          })
-        ).sessionId
+      const sessionId = input.sessionId ?? (await createDshSession(active))
       const state = await rpc<SessionState>(active, 'session/state', { sessionId })
       if (state.running || state.queue?.length || state.pendingInput.length)
         throw new ApiError(409, 'session-busy')
+      if (feed) follow = await followSession(active, sessionId, row.id, feed)
       const claimed = await db.rows(
         `UPDATE ac_runs SET state='running',session_id=?,updated_ms=db_now_ms()
          WHERE id=? AND state='starting' AND worker=? RETURNING id`,
@@ -173,6 +190,7 @@ export class AgentWorker {
       )
       if (!claimed.length) throw new ApiError(409, 'cancelled')
       checkBatch?.()
+      feed?.emit('session.ready', { session_id: sessionId, workspace_id: input.workspaceId ?? user ?? undefined })
       dispatched = true
       const sent = await rpc<{ accepted: boolean }>(active, 'session/prompt', {
         sessionId,
@@ -202,13 +220,15 @@ export class AgentWorker {
             throw new ApiError(409, 'cancelled')
           checkBatch?.()
           const result = await turnResult(active, sessionId, row.id, state.cursor, status.state.cursor)
+          await follow?.drain()
           const artifacts = await this.opts.files.collect(row.owner, input.outputs, runtime, active.handle)
-          if (input.mode === 'personal' && user && !this.opts.workspaces) await pool.sync(user)
+          if (input.mode === 'personal' && user && !this.opts.workspaces) await pool.sync(user, 'manual', input.workspaceId)
           complete = true
           return { ...result, artifacts }
         }
         if (status.reason === 'input-required') {
           if (input.mode === 'batch') throw new ApiError(422, 'requires-human-input')
+          if (current.state !== 'waiting') feed?.emit('run.waiting', { session_id: sessionId })
           await db.rows(
             `UPDATE ac_runs SET state='waiting' WHERE id=? AND worker=? AND state='running'`,
             row.id,
@@ -224,11 +244,11 @@ export class AgentWorker {
         throw new ApiError(403, 'authorization-revoked')
       const result =
         input.mode === 'personal' && user
-          ? await pool.use(user, (active) => execute(active, this.opts.runtime), !row.schedule_id)
+          ? await pool.use(user, (active) => execute(active, this.opts.runtime), !row.schedule_id, input.workspaceId)
           : await this.batch(row, worker, input, execute)
       // Only the pool may decide whether to save or destroy a personal workspace.
       // Release this run's pin first so simultaneous turns still protect the VM.
-      if (input.mode === 'personal' && user && this.opts.workspaces) await pool.turnCompleted(user)
+      if (input.mode === 'personal' && user && this.opts.workspaces) await pool.turnCompleted(input.workspaceId ?? user)
       await db.rows(
         `UPDATE ac_runs SET state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'succeeded' END,
         output=CASE WHEN state='cancelling' THEN NULL ELSE ? END,error=NULL,worker=NULL,updated_ms=db_now_ms()
@@ -238,7 +258,7 @@ export class AgentWorker {
         worker,
       )
     } catch (err) {
-      if (!dispatched && err instanceof OwnerBusy) {
+      if (!feed && !dispatched && err instanceof OwnerBusy) {
         await db.rows(
           `UPDATE ac_runs SET worker=NULL,updated_ms=db_now_ms()+1500,
           state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'queued' END WHERE id=? AND worker=?`,
@@ -267,6 +287,7 @@ export class AgentWorker {
         worker,
       )
     } finally {
+      follow?.close()
       clearInterval(heartbeat)
     }
   }

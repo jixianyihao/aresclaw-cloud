@@ -7,7 +7,7 @@ import { it, type TestContext } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { openDatabase } from '../src/agent/db.js'
 import { Files } from '../src/agent/files.js'
-import { Tasks } from '../src/agent/tasks.js'
+import { parseInput, Tasks } from '../src/agent/tasks.js'
 import { AgentWorker } from '../src/agent/worker.js'
 import { Workspaces } from '../src/agent/workspaces.js'
 import { validUsername } from '../src/auth/accounts.js'
@@ -23,6 +23,7 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
   const stats = {
     create: 0, web: 0, destroy: 0, renew: 0, revoke: 0, detached: 0, prompts: 0,
     user: '', failCreate: false, failDelete: false, personal: [] as string[],
+    createdIn: [] as string[], prompted: [] as [string, string][],
   }
   const idle = Promise.withResolvers<void>()
   const waiting = Promise.withResolvers<void>()
@@ -61,12 +62,17 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
     switch (new URL(url).pathname) {
       case '/': return new Response(null, { status: 303, headers: { 'set-cookie': 'dsh=fixture' } })
       case '/api/workspace/create': return reply({ workspace: { id: 'ws' } })
-      case '/api/session/create': return reply({ sessionId: 'session' })
+      case '/api/session/create':
+        stats.createdIn.push(JSON.parse(String(opts.body)).payload.args.request.workspaceId)
+        return reply({ sessionId: 'session' })
       case '/api/session/state': return reply({ cursor: 0, running: false, pendingInput: [] })
-      case '/api/session/prompt':
+      case '/api/session/prompt': {
         stats.prompts++
-        requestId = JSON.parse(String(opts.body)).payload.args.request.requestId
+        const request = JSON.parse(String(opts.body)).payload.args.request
+        requestId = request.requestId
+        stats.prompted.push([new Headers(opts.headers).get('e2b-sandbox-id')!, request.sessionId])
         return reply({ accepted: true })
+      }
       case '/api/session/wait':
         waiting.resolve()
         await idle.promise
@@ -83,13 +89,14 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
   })
   const worker = new AgentWorker({
     pool: {
-      async use(user, action) {
+      async use(user, action, _keepWarm, workspaceId = user) {
         stats.personal.push('pin')
         try {
-          return await action({ handle: handle(user), dshCookie: 'dsh=fixture' })
+          const target = { ...handle(user), workspaceId, cubeSandboxId: 'cube-' + workspaceId }
+          return await action({ handle: target, dshCookie: 'dsh=fixture' })
         } finally { stats.personal.push('unpin') }
       },
-      async sync(user) { stats.personal.push('sync-' + user); return null },
+      async sync(user, _reason, workspaceId = user) { stats.personal.push('sync-' + workspaceId); return null },
       async turnCompleted(user) { stats.personal.push('turn-' + user) },
     },
     runtime: web, batchRuntime: separatePool ? batch : undefined,
@@ -103,10 +110,9 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
     await db.close()
     await rm(dir, { recursive: true, force: true })
   })
-  async function start(mode: 'batch' | 'personal' = 'batch') {
-    const run = await tasks.enqueue('client:alice', randomUUID(), {
-      mode, prompt: 'hello', inputs: [], outputs: [],
-    })
+  async function start(mode: 'batch' | 'personal' = 'batch', target: { workspace_id?: string; session_id?: string } = {}) {
+    const input = parseInput({ mode, prompt: 'hello', ...target }, true, false)
+    const run = await tasks.enqueue('client:alice', randomUUID(), input)
     await worker.tick()
     return run.id
   }
@@ -236,10 +242,27 @@ it('waits for a crashed pre-dispatch reservation to expire before retrying a bat
 })
 
 for (const policies of [true, false]) {
+  it(`routes new and continued DSH sessions to the specified sandbox (policies=${policies})`, async t => {
+    const { stats, start, result, idle } = await fixture(t, { policies })
+    idle.resolve()
+    const target = { workspace_id: 'ws-project-b' }
+    const created = await result(await start('personal', target))
+    assert.equal(created.state, 'succeeded')
+    assert.equal(created.session_id, 'session')
+    assert.deepEqual(stats.createdIn, ['ws']) // DSH's own workspace ID inside the chosen sandbox
+    const continued = await result(await start('personal', { ...target, session_id: created.session_id! }))
+    assert.equal(continued.state, 'succeeded')
+    assert.deepEqual(stats.createdIn, ['ws'])
+    assert.deepEqual(stats.prompted, [['cube-ws-project-b', 'session'], ['cube-ws-project-b', 'session']])
+    const turn = policies ? ['pin', 'unpin', 'turn-ws-project-b'] : ['pin', 'sync-ws-project-b', 'unpin']
+    assert.deepEqual(stats.personal, [...turn, ...turn])
+  })
+
   it(`applies the personal SDK completion policy exactly once (policies=${policies})`, async t => {
     const { db, stats, start, result, idle } = await fixture(t, { policies })
     idle.resolve()
     assert.equal((await result(await start('personal'))).state, 'succeeded')
+    assert.deepEqual(stats.prompted, [['cube-alice', 'session']])
     assert.deepEqual(stats.personal, policies ? ['pin', 'unpin', 'turn-alice'] : ['pin', 'sync-alice', 'unpin'])
     assert.equal(stats.create, 0)
     assert.deepEqual(await db.rows('SELECT * FROM sandbox_runs'), [])

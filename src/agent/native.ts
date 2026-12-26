@@ -1,10 +1,17 @@
-import { dshRpc } from '../proxy/dsh-client.js'
+import { dshRpc, ensureWorkspaceBound } from '../proxy/dsh-client.js'
 import type { SandboxHandle } from '../runtime/types.js'
 import type { Environments } from './db.js'
 
 export type Active = { handle: SandboxHandle; dshCookie: string }
 export function rpc<T>(active: Active, method: string, request: Record<string, unknown>, timeout = 12000) {
   return dshRpc<T>(active.handle, active.dshCookie, method, { request }, timeout)
+}
+
+export async function createDshSession(active: Active): Promise<string> {
+  // AresClaw selects the sandbox. DSH assigns its own ID to the directory inside it.
+  const workspaceId = await ensureWorkspaceBound(active.handle, active.dshCookie)
+  const { sessionId } = await rpc<{ sessionId: string }>(active, 'session/create', { workspaceId })
+  return sessionId
 }
 
 export class TaskBusy extends Error {

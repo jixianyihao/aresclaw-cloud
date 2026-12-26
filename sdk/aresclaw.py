@@ -3,13 +3,17 @@
 import json
 import time
 import uuid
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+def _session_path(session):
+    return "agent/sessions/" + quote(session["session_id"], safe="")
 
 
 class AresClaw:
@@ -22,8 +26,10 @@ class AresClaw:
         self._timeout = timeout
         self._http = build_opener(_NoRedirect())
 
-    def _request(self, method, path, data=None, key=None, binary=False):
+    def _open(self, method, path, data, key, *, stream=False):
         headers = {"Authorization": "Bearer " + self._token}
+        if stream:
+            headers["Accept"] = "text/event-stream"
         if method == "POST":
             headers["Idempotency-Key"] = key or str(uuid.uuid4())
         if isinstance(data, bytes):
@@ -32,11 +38,67 @@ class AresClaw:
             headers["Content-Type"] = "application/json"
             data = json.dumps(data).encode()
         req = Request(self.base + path, data=data, headers=headers, method=method)
-        with self._http.open(req, timeout=self._timeout) as res:
+        return self._http.open(req, timeout=self._timeout)
+
+    def _request(self, method, path, data=None, key=None, binary=False):
+        with self._open(method, path, data, key) as res:
             return res.read() if binary else json.load(res)
+
+    def create_session(self, workspace_id=None):
+        body = {} if workspace_id is None else {"workspace_id": workspace_id}
+        return self._request("POST", "agent/sessions", body)
+
+    def list_sessions(self, workspace_id=None):
+        query = "" if workspace_id is None else "?" + urlencode({"workspace_id": workspace_id})
+        return self._request("GET", "agent/sessions" + query)
+
+    def get_session(self, session):
+        query = urlencode({"workspace_id": session["workspace_id"]})
+        return self._request("GET", _session_path(session) + "?" + query)
+
+    def session_messages(self, session, *, before_seq=None, through_seq=None, max_messages=None):
+        page = {"workspace_id": session["workspace_id"], "before_seq": before_seq,
+                "through_seq": through_seq, "max_messages": max_messages}
+        query = urlencode({k: v for k, v in page.items() if v is not None})
+        return self._request("GET", _session_path(session) + "/messages?" + query)
+
+    def restore_session(self, session):
+        return self._request("POST", _session_path(session) + "/restore", {"workspace_id": session["workspace_id"]})
+
+    def list_artifacts(self, session):
+        query = urlencode({"workspace_id": session["workspace_id"]})
+        return self._request("GET", _session_path(session) + "/artifacts?" + query)
+
+    def download_artifact(self, session, artifact_id):
+        query = urlencode({"workspace_id": session["workspace_id"]})
+        path = _session_path(session) + "/artifacts/" + str(uuid.UUID(artifact_id))
+        return self._request("GET", path + "?" + query, binary=True)
+
+    def continue_session(self, session, prompt, *, key=None, outputs=None):
+        return self.submit(prompt, key=key, mode="personal", workspace_id=session["workspace_id"],
+                           session_id=session["session_id"], outputs=[] if outputs is None else outputs)
 
     def submit(self, prompt, *, key=None, **fields):
         return self._request("POST", "agent/runs", {"prompt": prompt, **fields}, key)
+
+    def stream(self, prompt, *, key=None, **fields):
+        """Yield live events. Closing the generator disconnects without cancelling the task."""
+        job = {"prompt": prompt, **fields}
+        with self._open("POST", "agent/runs", job, key, stream=True) as res:
+            if res.headers.get_content_type() != "text/event-stream":
+                raise ValueError("Expected an AresClaw event stream")
+            data = []
+            for raw in res:
+                line = raw.rstrip(b"\r\n")
+                if line.startswith(b"data:"):
+                    data.append(line[5:])
+                elif not line and data:
+                    event = json.loads(b"\n".join(data))
+                    data.clear()
+                    yield event
+                    if event["type"] in ("run.completed", "run.failed", "run.cancelled", "run.unknown", "run.existing"):
+                        return
+        raise ConnectionError("AresClaw stream closed before the final event")
 
     def run(self, run_id):
         return self._request("GET", "agent/runs/" + str(uuid.UUID(run_id)))

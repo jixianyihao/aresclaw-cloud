@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { CronExpressionParser } from 'cron-parser'
 import type { Database } from './db.js'
+import type { Artifact } from './files.js'
 
 export class ApiError extends Error {
   constructor(
@@ -22,6 +23,7 @@ export type Input = {
 export type Plan = Input & { cron?: string; timezone: string; at?: string }
 export type Run = {
   id: string
+  worker: string | null
   owner: string
   ticket: string
   state: string
@@ -82,7 +84,6 @@ export function parseInput(raw: Record<string, unknown>, personal: boolean, plan
       id === undefined || (mode === 'personal' && typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(id)),
     )
   }
-  requireField(!(sessionId && workspaceId), 'choose-session-or-workspace')
   const outputs = stringList(raw.outputs, /./u)
   requireField(outputs.every(validFilename), 'invalid-filename')
   const inputs = stringList(raw.input_artifact_ids, /^[a-f0-9-]{36}$/)
@@ -162,15 +163,17 @@ export function scheduleView(row: Schedule) {
 export class Tasks {
   constructor(readonly db: Database) {}
 
-  async enqueue(owner: string, ticket: string, input: Input, scheduleId: string | null = null) {
+  async enqueue(owner: string, ticket: string, input: Input, scheduleId: string | null = null, worker: string | null = null) {
     const payload = JSON.stringify(input)
     const inserted = await this.db.rows<Run>(
-      `INSERT INTO ac_runs(id,owner,ticket,payload,state,schedule_id,created_ms,updated_ms)
-       VALUES(?,?,?,?,'queued',?,db_now_ms(),db_now_ms()) ON CONFLICT(owner,ticket) DO NOTHING RETURNING *`,
+      `INSERT INTO ac_runs(id,owner,ticket,payload,state,worker,schedule_id,created_ms,updated_ms)
+       VALUES(?,?,?,?,?,?,?,db_now_ms(),db_now_ms()) ON CONFLICT(owner,ticket) DO NOTHING RETURNING *`,
       randomUUID(),
       owner,
       ticket,
       payload,
+      worker ? 'starting' : 'queued',
+      worker,
       scheduleId,
     )
     return (
@@ -256,6 +259,23 @@ export class Tasks {
     const [row] = await this.db.rows<Run>('SELECT * FROM ac_runs WHERE owner=? AND id=?', owner, id)
     if (!row) throw new ApiError(404, 'unknown-run')
     return row
+  }
+
+  async sessionArtifacts(owner: string, account: string, ref: { workspace_id: string; session_id: string }) {
+    // A first turn gets its session ID from DSH after enqueue. Older runs omit the default workspace.
+    // Both databases store JSON as text. Project only the manifest, never the conversation.
+    const cast = this.db.dialect === 'pg' ? '::json' : ''
+    const rows = await this.db.rows<{ id: string; created_ms: string | number; artifacts: string | null }>(
+      `SELECT id, created_ms, output${cast}->>'artifacts' AS artifacts
+       FROM ac_runs WHERE owner=? AND session_id=? AND state='succeeded' AND output IS NOT NULL
+         AND payload${cast}->>'mode'='personal' AND COALESCE(payload${cast}->>'workspaceId', ?)=?
+       ORDER BY created_ms DESC, id DESC`,
+      owner, ref.session_id, account, ref.workspace_id,
+    )
+    return rows.flatMap(row => {
+      const entries = JSON.parse(row.artifacts ?? '[]') as Artifact[]
+      return entries.map(entry => ({ ...entry, run_id: row.id, created_at: Number(row.created_ms) }))
+    })
   }
 
   async cancel(owner: string, id: string) {

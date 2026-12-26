@@ -1292,6 +1292,502 @@
         "x-use-case": "上次同步的文件 · 无需唤醒"
       }
     },
+    "/v1/agent/sessions": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "createAgentSession",
+        "summary": "在指定沙盒创建 DSH 会话",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 workspace_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionTarget"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "会话已创建",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRef"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "413": {
+            "$ref": "#/components/responses/AgentSessionError413"
+          },
+          "415": {
+            "$ref": "#/components/responses/AgentSessionError415"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
+        "x-use-case": "会话管理"
+      },
+      "get": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "listAgentSessions",
+        "summary": "查询指定沙盒的会话列表",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。只返回该工作区中的 DSH 会话。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "getAgentSession",
+        "summary": "查询 DSH 会话状态",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。按原 ID 读取会话的运行状态和待处理输入。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionDetails"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}/messages": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "getAgentSessionMessages",
+        "summary": "分页读取 DSH 历史消息",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。默认读取最近一页。向前翻页时使用上次响应的 next_before_seq 和首个响应的 cursor。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          },
+          {
+            "name": "before_seq",
+            "in": "query",
+            "description": "只读该序号之前的记录。",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "through_seq",
+            "in": "query",
+            "description": "固定到首个响应的 cursor，避免翻页时混入新消息。",
+            "schema": {
+              "type": "integer",
+              "minimum": -1
+            }
+          },
+          {
+            "name": "max_messages",
+            "in": "query",
+            "description": "每页消息数。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionHistory"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}/artifacts": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 任务输入与结果文件"
+        ],
+        "operationId": "listAgentSessionArtifacts",
+        "summary": "查询 DSH 会话产物",
+        "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。仅列出成功的 personal 任务通过 outputs 保存的文件。按任务创建时间倒序排列，保留各轮同名文件。没有匹配的产物时返回空列表。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "会话产物列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionArtifacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/任务输入与结果文件/会话产物",
+        "x-use-case": "会话产物"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}/artifacts/{artifactId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 任务输入与结果文件"
+        ],
+        "operationId": "downloadAgentSessionArtifact",
+        "summary": "下载 DSH 会话产物",
+        "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。下载指定产物，服务端校验 SHA-256 后返回附件。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "会话产物列表中的 id"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "二进制文件",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "附件及 UTF-8 文件名"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "description": "产物不存在或不属于当前客户端、账号、工作区和会话",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "503": {
+            "description": "数据缺失或校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "artifact-incomplete"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/任务输入与结果文件/会话产物",
+        "x-use-case": "会话产物"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}/restore": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 执行任务"
+        ],
+        "operationId": "restoreAgentSession",
+        "summary": "恢复原 DSH 会话",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。返回原会话状态和最近一页历史，不复制会话或重发消息。续聊时将 workspace_id 和 session_id 一并传入 POST /v1/agent/runs。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionTarget"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoredSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "413": {
+            "$ref": "#/components/responses/AgentSessionError413"
+          },
+          "415": {
+            "$ref": "#/components/responses/AgentSessionError415"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
     "/v1/agent/runs": {
       "post": {
         "tags": [
@@ -1299,7 +1795,7 @@
         ],
         "operationId": "createRun",
         "summary": "提交一次任务，获取 run_id",
-        "description": "prompt 必填。batch 使用独立环境，personal 需要绑定网站账号。返回 202 后按 run_id 查询。\n\n异步提交，记录 run_id 后查询结果。personal 可以复用会话，batch 在隔离环境执行。仅在 batch 模式使用输入制品。",
+        "description": "prompt 必填。personal 需要绑定网站账号，可复用会话。batch 使用独立环境，仅该模式接受输入制品。默认返回 202 JSON，可按 run_id 查询结果。\n\n设置 Accept: text/event-stream 可在本次请求中接收 SSE。用同一幂等键重试相同请求时，run.existing 只返回任务快照，不重复执行或重放事件。",
         "security": [
           {
             "AgentToken": []
@@ -1356,6 +1852,17 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "每个 SSE 事件的 data 是包含 type 和 run_id 的 JSON，event 与 type 相同。可收到 run.started、session.ready、text.delta、tool.started、tool.completed、run.waiting 和 stream.interrupted。终态事件 run.completed、run.failed、run.cancelled 或 run.unknown 包含现有 Run 字段。幂等重试时返回 run.existing。",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "event: run.started\ndata: {\"type\":\"run.started\",\"run_id\":\"10000000-0000-4000-8000-000000000001\"}\n\n"
+              }
+            }
+          },
           "202": {
             "description": "任务已受理",
             "content": {
@@ -3404,6 +3911,144 @@
         "description": "发起 OIDC 登录的浏览器自动携带，仅限回调使用。"
       }
     },
+    "parameters": {
+      "SessionWorkspace": {
+        "name": "workspace_id",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+        },
+        "description": "AresClaw 工作区 ID。省略时使用绑定账号的默认沙盒。"
+      },
+      "AgentSessionId": {
+        "name": "sessionId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_.:-]{1,128}$"
+        },
+        "description": "目标沙盒中的 DSH 原生会话 ID。"
+      }
+    },
+    "responses": {
+      "AgentSessionError400": {
+        "description": "请求参数不合法",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "AgentSessionError401": {
+        "description": "缺少或无效的客户端凭据",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "bearer-required"
+            }
+          }
+        }
+      },
+      "AgentSessionError403": {
+        "description": "客户端未绑定账号或未获工作区访问权限",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "AgentSessionError404": {
+        "description": "工作区或会话不存在",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "AgentSessionError405": {
+        "description": "方法不支持",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "method-not-allowed"
+            }
+          }
+        }
+      },
+      "AgentSessionError413": {
+        "description": "JSON 超出 128 KiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "too-large"
+            }
+          }
+        }
+      },
+      "AgentSessionError415": {
+        "description": "请使用 application/json",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "expected-json"
+            }
+          }
+        }
+      },
+      "AgentSessionError500": {
+        "description": "服务器内部错误",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "internal-error"
+            }
+          }
+        }
+      },
+      "AgentSessionError502": {
+        "description": "DSH 会话服务请求失败",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "AgentSessionError503": {
+        "description": "沙盒暂时不可用",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
     "schemas": {
       "Error": {
         "type": "object",
@@ -3850,6 +4495,233 @@
           "pass"
         ]
       },
+      "SessionTarget": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$",
+            "description": "AresClaw 工作区 ID。省略时使用绑定账号的默认沙盒。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SessionRef": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+          },
+          "session_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.:-]{1,128}$"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "session_id"
+        ]
+      },
+      "AgentSessionArtifacts": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionRef"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Artifact"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "run_id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^[0-9a-f-]{36}$"
+                        },
+                        "created_at": {
+                          "type": "integer",
+                          "format": "int64",
+                          "description": "任务创建时间，Unix 时间戳，单位为毫秒"
+                        }
+                      },
+                      "required": [
+                        "run_id",
+                        "created_at"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "required": [
+              "items"
+            ]
+          }
+        ]
+      },
+      "AgentSessionList": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/SessionRef"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    },
+                    "updated_at": {
+                      "type": "number"
+                    },
+                    "running": {
+                      "type": "boolean"
+                    },
+                    "agent_available": {
+                      "type": "boolean"
+                    },
+                    "blank": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "updated_at",
+                    "running",
+                    "agent_available",
+                    "blank"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "required": [
+          "workspace_id",
+          "items"
+        ]
+      },
+      "AgentSessionDetails": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionRef"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "object",
+                "properties": {
+                  "cursor": {
+                    "type": "integer"
+                  },
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "running": {
+                    "type": "boolean"
+                  },
+                  "queue": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    },
+                    "nullable": true
+                  },
+                  "pendingInput": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cursor",
+                  "active",
+                  "running",
+                  "queue",
+                  "pendingInput"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ]
+          }
+        ]
+      },
+      "AgentSessionHistory": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionRef"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "integer",
+                "minimum": -1,
+                "description": "本次读取的历史截止序号。翻页时原样传给 through_seq。"
+              },
+              "has_more": {
+                "type": "boolean"
+              },
+              "next_before_seq": {
+                "type": "integer",
+                "nullable": true,
+                "minimum": 0,
+                "description": "向前翻页时传给 before_seq。无更早记录时为 null。"
+              },
+              "records": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                },
+                "description": "按时间正序排列的 DSH 原生历史事件记录。"
+              }
+            },
+            "required": [
+              "cursor",
+              "has_more",
+              "next_before_seq",
+              "records"
+            ]
+          }
+        ]
+      },
+      "RestoredSession": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AgentSessionDetails"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "history": {
+                "$ref": "#/components/schemas/AgentSessionHistory"
+              }
+            },
+            "required": [
+              "history"
+            ]
+          }
+        ]
+      },
       "RunRequest": {
         "type": "object",
         "properties": {
@@ -3871,12 +4743,12 @@
           "session_id": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
-            "description": "personal 模式下续聊，与 workspace_id 互斥。"
+            "description": "personal 模式下在目标沙盒续聊。省略时创建会话。"
           },
           "workspace_id": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
-            "description": "personal 模式下在指定工作区开启会话。"
+            "description": "personal 模式下用 AresClaw 工作区 ID 选择沙盒。续聊时与 session_id 一起传，省略则使用账号默认沙盒。"
           },
           "outputs": {
             "type": "array",
@@ -3906,12 +4778,6 @@
         "additionalProperties": false,
         "not": {
           "anyOf": [
-            {
-              "required": [
-                "workspace_id",
-                "session_id"
-              ]
-            },
             {
               "required": [
                 "mode"
@@ -3984,12 +4850,12 @@
           "session_id": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
-            "description": "personal 模式下续聊，与 workspace_id 互斥。"
+            "description": "personal 模式下在目标沙盒续聊。省略时创建会话。"
           },
           "workspace_id": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_.:-]{1,128}$",
-            "description": "personal 模式下在指定工作区开启会话。"
+            "description": "personal 模式下用 AresClaw 工作区 ID 选择沙盒。续聊时与 session_id 一起传，省略则使用账号默认沙盒。"
           },
           "outputs": {
             "type": "array",
@@ -4034,12 +4900,6 @@
         "additionalProperties": false,
         "not": {
           "anyOf": [
-            {
-              "required": [
-                "workspace_id",
-                "session_id"
-              ]
-            },
             {
               "required": [
                 "mode"

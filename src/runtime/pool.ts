@@ -1,6 +1,8 @@
 import type { Restic } from '../storage/restic.js'
 import { TaskBusy, hasNativeWork, nextAlarm, type NativePolicy } from '../agent/native.js'
 import { OwnerBusy, type Ownership } from '../agent/db.js'
+import { ApiError } from '../agent/tasks.js'
+import { validUsername } from '../auth/accounts.js'
 import { createHash } from 'node:crypto'
 import type { Workspaces } from '../agent/workspaces.js'
 import { isEmptyWorkspace, loadUserState } from '../storage/user-state.js'
@@ -340,27 +342,36 @@ export class AccountSandboxPool {
     await this.sleep(user, 'sleep', { id: expectedId, action })
   }
 
+  // Only a user's default workspace may be created implicitly. Other IDs must already belong to them.
+  private async assertOwnedWorkspace(account: string, workspaceId: string) {
+    if (!validUsername(workspaceId)) throw new ApiError(400, 'invalid-workspace')
+    const row = await this.workspaces?.get(workspaceId)
+    if ((row?.ownerSub ?? workspaceId) !== account) throw new ApiError(403, 'workspace-forbidden')
+  }
+
   /** Pin first, including during a cold start and the final checkpoint. */
   async use<T>(
-    user: string,
+    account: string,
     action: (active: { handle: SandboxHandle; dshCookie: string }) => Promise<T>,
     keepWarm = false,
+    workspaceId = account,
   ): Promise<T> {
-    this.pins.set(user, (this.pins.get(user) ?? 0) + 1)
+    this.pins.set(workspaceId, (this.pins.get(workspaceId) ?? 0) + 1)
     try {
-      const active = await this.wake(user)
+      await this.assertOwnedWorkspace(account, workspaceId)
+      const active = await this.wake(workspaceId)
       try {
         return await action(active)
       } finally {
-        const entry = this.entries.get(user)
-        if (keepWarm && entry?.handle === active.handle && !this.getUserSessionState(user).activeCount) {
+        const entry = this.entries.get(workspaceId)
+        if (keepWarm && entry?.handle === active.handle && !this.getUserSessionState(account).activeCount) {
           entry.protectUntil = Math.max(entry.protectUntil, this.clock() + this.idleTimeoutMs)
         }
       }
     } finally {
-      const count = (this.pins.get(user) ?? 1) - 1
-      if (count) this.pins.set(user, count)
-      else this.pins.delete(user)
+      const count = (this.pins.get(workspaceId) ?? 1) - 1
+      if (count) this.pins.set(workspaceId, count)
+      else this.pins.delete(workspaceId)
     }
   }
 
@@ -670,10 +681,11 @@ export class AccountSandboxPool {
     return manifest
   }
 
-  async sync(user: string, reason: SyncReason = 'manual'): Promise<UserManifest | null> {
-    return this.withUserLock(user, async () => {
-      const entry = this.entries.get(user)
-      if (!entry) return this.storage.getJson<UserManifest>(userManifestKey(user))
+  async sync(user: string, reason: SyncReason = 'manual', workspaceId = user): Promise<UserManifest | null> {
+    if (workspaceId !== user) await this.assertOwnedWorkspace(user, workspaceId)
+    return this.withUserLock(workspaceId, async () => {
+      const entry = this.entries.get(workspaceId)
+      if (!entry) return this.storage.getJson<UserManifest>(userManifestKey(workspaceId))
       if (entry.pendingDestroy) return entry.pendingDestroy.manifest
       if (entry.paused) return entry.paused.manifest
       try {
@@ -683,7 +695,7 @@ export class AccountSandboxPool {
         entry.syncError = msg
         entry.syncFailures++
         entry.retryAfter = this.clock() + Math.min(30_000, 2_000 * 2 ** Math.min(entry.syncFailures, 4))
-        this.emit(user, 'sync-error', msg.slice(0, 200))
+        this.emit(workspaceId, 'sync-error', msg.slice(0, 200))
         throw err
       }
     })
@@ -879,26 +891,30 @@ export class AccountSandboxPool {
     if (!policy || this.scanning) return
     this.scanning = true
     try {
-      const due = await policy.environments.due(policy.earlyMs, policy.batchSize)
+      const alarms = await policy.environments.due(policy.earlyMs, policy.batchSize)
+      const due = new Map(alarms.map(({ account, next_ms }) => [account, Number(next_ms)]))
       // A paused VM retains its account lease, so it cannot appear in the unowned PG queue.
       for (const [account, entry] of this.entries) {
         const alarm = entry.paused?.manifest.nextWakeAt
-        if (alarm != null && alarm <= this.clock() + policy.earlyMs && !this.busyUsers.has(account)) {
-          due.push({ account, next_ms: alarm })
+        if (alarm != null && alarm <= this.clock() + policy.earlyMs && !due.has(account)) {
+          due.set(account, alarm)
         }
       }
       await Promise.all(
-        due.map(async ({ account, next_ms }) => {
-          if (!policy.enabled(account)) return policy.environments.retryLater(account)
+        Array.from(due, async ([workspaceId, alarm]) => {
+          // The old alarm remains due until the next checkpoint. Never extend the same wake on each scan.
+          if (this.busyUsers.has(workspaceId) || this.entries.get(workspaceId)?.state === 'running') return
+          const account = (await this.workspaces?.get(workspaceId))?.ownerSub ?? workspaceId
+          if (!policy.enabled(account)) return policy.environments.retryLater(workspaceId)
           try {
             await this.use(account, async () => {
-              const entry = this.entries.get(account)!
-              entry.protectUntil = Math.max(entry.protectUntil, Math.max(this.clock(), Number(next_ms)) + 3000)
-            })
+              const entry = this.entries.get(workspaceId)!
+              entry.protectUntil = Math.max(entry.protectUntil, Math.max(this.clock(), alarm) + 3000)
+            }, false, workspaceId)
           } catch (err) {
             if (!(err instanceof OwnerBusy)) {
-              await policy.environments.retryLater(account)
-              this.emit(account, 'error', 'scheduled-wake-failed')
+              await policy.environments.retryLater(workspaceId)
+              this.emit(workspaceId, 'error', 'scheduled-wake-failed')
             }
           }
         }),

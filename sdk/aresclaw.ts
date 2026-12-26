@@ -8,6 +8,40 @@ export type Job = {
   outputs?: string[]
 }
 export type Schedule = Job & ({ at: string } | { cron: string; timezone?: string })
+export type SessionRef = { workspace_id: string; session_id: string }
+export type Artifact = { id: string; name: string; bytes: number; sha256: string }
+export type SessionArtifact = Artifact & { run_id: string; created_at: number }
+export type SessionSummary = SessionRef & {
+  title?: string
+  updated_at: number
+  running: boolean
+  agent_available: boolean
+  blank: boolean
+}
+export type SessionDetails = SessionRef & {
+  state: { cursor: number; active: boolean; running: boolean; queue: unknown[] | null; pendingInput: unknown[] }
+}
+export type SessionHistory = SessionRef & {
+  cursor: number
+  has_more: boolean
+  next_before_seq: number | null
+  records: { type: 'event'; event: { seq: number; time: number; type: string; data: unknown } }[]
+}
+type Page = { before_seq?: number; through_seq?: number; max_messages?: number }
+
+function sessionPath(session: SessionRef) {
+  return 'agent/sessions/' + encodeURIComponent(session.session_id)
+}
+
+function sessionQuery(workspaceId?: string, page: Page = {}) {
+  const query = new URLSearchParams()
+  if (workspaceId !== undefined) query.set('workspace_id', workspaceId)
+  for (const [name, value] of Object.entries(page)) {
+    if (value !== undefined) query.set(name, String(value))
+  }
+  return query.size ? '?' + query : ''
+}
+
 export type Run = {
   run_id: string
   session_id: string | null
@@ -15,8 +49,19 @@ export type Run = {
     'queued' | 'starting' | 'running' | 'waiting' | 'succeeded' | 'cancelling' | 'cancelled' | 'failed' | 'unknown'
   text?: string
   error: string | null
-  artifacts?: { id: string; name: string; bytes: number; sha256: string }[]
+  artifacts?: Artifact[]
 }
+
+const streamEnd = ['run.completed', 'run.failed', 'run.cancelled', 'run.unknown', 'run.existing'] as const
+export type StreamEvent = { run_id: string; workspace_id?: string; session_id?: string | null } & (
+  | { type: 'run.started' | 'run.waiting' }
+  | { type: 'session.ready'; session_id: string }
+  | { type: 'text.delta'; text: string }
+  | { type: 'tool.started' | 'tool.completed'; name?: string; call_id?: string }
+  | { type: 'stream.interrupted'; error: string }
+  | (Run & { type: (typeof streamEnd)[number] })
+)
+
 export class AresClaw {
   constructor(
     private readonly origin: string,
@@ -29,28 +74,91 @@ export class AresClaw {
     )
       throw Error('Use HTTPS or a loopback URL')
   }
-  private async call<T>(path: string, method = 'GET', data?: unknown, key?: string): Promise<T> {
+  private async request(
+    path: string,
+    method: string,
+    data: unknown,
+    { key, stream, signal }: { key?: string; stream?: boolean; signal?: AbortSignal },
+  ) {
     const binary = data instanceof Uint8Array
     const response = await fetch(new URL('/v1/' + path, this.origin), {
       method,
       redirect: 'error',
-      signal: AbortSignal.timeout(30000),
+      signal: stream ? signal : AbortSignal.timeout(30000),
       headers: {
         authorization: 'Bearer ' + this.token,
+        ...(stream ? { accept: 'text/event-stream' } : {}),
         'content-type': binary ? 'application/octet-stream' : 'application/json',
         ...(method === 'POST' ? { 'idempotency-key': key ?? crypto.randomUUID() } : {}),
       },
       body: binary ? Buffer.from(data) : JSON.stringify(data),
     })
     if (!response.ok) throw Error('AresClaw HTTP ' + response.status + ' ' + (await response.text()).slice(0, 256))
+    return response
+  }
+  private async call<T>(path: string, method = 'GET', data?: unknown, key?: string): Promise<T> {
+    const response = await this.request(path, method, data, { key })
     return (
       response.headers.get('content-type')?.startsWith('application/octet-stream')
         ? Buffer.from(await response.arrayBuffer())
         : await response.json()
     ) as T
   }
+  createSession(workspaceId?: string) {
+    return this.call<SessionRef>('agent/sessions', 'POST', { workspace_id: workspaceId })
+  }
+  listSessions(workspaceId?: string) {
+    return this.call<{ workspace_id: string; items: SessionSummary[] }>('agent/sessions' + sessionQuery(workspaceId))
+  }
+  getSession(session: SessionRef) {
+    return this.call<SessionDetails>(sessionPath(session) + sessionQuery(session.workspace_id))
+  }
+  sessionMessages(session: SessionRef, page?: Page) {
+    return this.call<SessionHistory>(sessionPath(session) + '/messages' + sessionQuery(session.workspace_id, page))
+  }
+  restoreSession(session: SessionRef) {
+    return this.call<SessionDetails & { history: SessionHistory }>(sessionPath(session) + '/restore', 'POST', {
+      workspace_id: session.workspace_id,
+    })
+  }
+  listArtifacts(session: SessionRef) {
+    return this.call<SessionRef & { items: SessionArtifact[] }>(
+      sessionPath(session) + '/artifacts' + sessionQuery(session.workspace_id),
+    )
+  }
+  downloadArtifact(session: SessionRef, artifactId: string) {
+    const path = sessionPath(session) + '/artifacts/' + encodeURIComponent(artifactId)
+    return this.call<Buffer>(path + sessionQuery(session.workspace_id))
+  }
+  continueSession(
+    { workspace_id, session_id }: SessionRef, prompt: string, options?: string | { key?: string; outputs?: string[] },
+  ) {
+    const { key, outputs } = typeof options === 'string' ? { key: options } : options ?? {}
+    return this.submit({ mode: 'personal', workspace_id, session_id, prompt, outputs }, key)
+  }
   submit(job: Job, key?: string) {
     return this.call<Run>('agent/runs', 'POST', job, key)
+  }
+  /** Stopping the iterator closes the subscription. Use run(run_id) to check the task later. */
+  async *stream(job: Job, key?: string, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    const res = await this.request('agent/runs', 'POST', job, { key, stream: true, signal })
+    if (!res.body || !/^text\/event-stream(?:;|$)/i.test(res.headers.get('content-type') ?? '')) {
+      await res.body?.cancel()
+      throw Error('Expected an AresClaw event stream')
+    }
+    let pending = ''
+    for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+      const frames = (pending + chunk).split(/\r?\n\r?\n/)
+      pending = frames.pop()!
+      for (const frame of frames) {
+        const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5))
+        if (!data.length) continue
+        const event: StreamEvent = JSON.parse(data.join('\n'))
+        yield event
+        if (streamEnd.some(type => type === event.type)) return
+      }
+    }
+    throw Error('AresClaw stream closed before the final event')
   }
   run(id: string) {
     return this.call<Run>('agent/runs/' + encodeURIComponent(id))

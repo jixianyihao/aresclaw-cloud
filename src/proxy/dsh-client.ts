@@ -9,6 +9,12 @@ export interface DshRpcError {
 
 export class DshSessionExpired extends Error {}
 
+export class DshRpcFailure extends Error {
+  constructor(method: string, readonly code: string) {
+    super(`DSH RPC ${method} failed: ${code}`)
+  }
+}
+
 export async function authenticateDsh(handle: SandboxHandle, launchPath: string, accessToken?: string): Promise<string> {
   const url = handle.serviceUrl.replace(/\/+$/, '') + launchPath
   const headers = serviceHeaders(handle)
@@ -83,7 +89,7 @@ export async function dshRpc<T = unknown>(
     result?: { ok?: boolean; value?: T; error?: DshRpcError }
   }
   if (!envelope.result?.ok) {
-    throw new Error(`DSH RPC ${method} failed: ${envelope.result?.error?.code ?? 'unknown'}`)
+    throw new DshRpcFailure(method, envelope.result?.error?.code ?? 'unknown')
   }
   return envelope.result.value as T
 }

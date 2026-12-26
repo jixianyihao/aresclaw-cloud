@@ -268,7 +268,6 @@ async function main(): Promise<void> {
   )
   const tasks = new Tasks(database)
   const files = new Files(storage)
-  const agent = new AgentApi(clients, tasks, files)
   const worker = new AgentWorker({
     tasks,
     files,
@@ -281,6 +280,7 @@ async function main(): Promise<void> {
     maxRunMs: 30000,
   })
   worker.start(200)
+  const agent = new AgentApi(clients, tasks, files, undefined, worker)
   const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -493,6 +493,17 @@ async function main(): Promise<void> {
     console.log('STEP_6_OFFLINE_PORTAL_APIS_OK')
 
     // 8. Wake sandbox #2 -> verify restored report.txt, .check, and native DSH session list.
+    const personal = new AresClaw(origin, personalToken)
+    const ref = { workspace_id: 'demo1', session_id: sessionId }
+    const callsBeforeRestore = mockLlm.stats.calls
+    const restored = await personal.restoreSession(ref)
+    assert.equal(restored.session_id, sessionId)
+    assert.equal(restored.history.cursor, restored.state.cursor)
+    assert.ok(JSON.stringify(restored.history.records).includes('DONE_WITH_REAL_SHELL'))
+    assert.equal(mockLlm.stats.calls, callsBeforeRestore)
+    assert.ok((await personal.listSessions('demo1')).items.some(item => item.session_id === sessionId))
+    console.log('SDK_SESSION_COLD_RESTORE_OK')
+
     const wake2Res = await req('/_ac/api/wake', { method: 'POST', headers: { origin } })
     assert.equal(wake2Res.status, 200)
     const wake2 = (await wake2Res.json()) as { sandboxId: string }
@@ -529,7 +540,7 @@ async function main(): Promise<void> {
     }
     const key = randomUUID()
     const submit = () =>
-      sdk(personalToken, 'agent/runs', { prompt: 'What is the current status?', session_id: sessionId }, key)
+      sdk(personalToken, 'agent/runs', { prompt: 'What is the current status?', session_id: sessionId, outputs: ['report.txt'] }, key)
     const requests = await Promise.all(Array.from({ length: 8 }, submit))
     assert.equal(requests[0].code, 202)
     assert.equal(new Set(requests.map((r) => r.value.run_id)).size, 1)
@@ -539,6 +550,26 @@ async function main(): Promise<void> {
     assert.equal(pool.getActive('demo1')?.handle.id, wake2.sandboxId)
     assert.equal((await sdk(batchToken, 'agent/runs/' + followup.run_id)).code, 404)
     assert.equal((await sdk(batchToken, 'agent/runs', { mode: 'personal', prompt: 'invalid' })).code, 403)
+    const fresh = await personal.createSession('demo1')
+    assert.notEqual(fresh.session_id, sessionId)
+    assert.equal((await personal.getSession(fresh)).state.running, false)
+    const last = await personal.sessionMessages(ref, { max_messages: 1 })
+    assert.ok(last.has_more && last.next_before_seq != null)
+    const older = await personal.sessionMessages(ref, { through_seq: last.cursor, before_seq: last.next_before_seq })
+    assert.ok(older.records.length && older.records.every(r => r.event.seq < last.next_before_seq!))
+    console.log('SDK_SESSION_CREATE_AND_HISTORY_OK')
+    const streamKey = randomUUID()
+    const streamJob = { ...ref, prompt: 'What is the current status?', outputs: ['report.txt'] }
+    const events = await Array.fromAsync(personal.stream(streamJob, streamKey))
+    console.log('SDK_STREAM_EVENTS', events.map(e => e.type))
+    assert.equal(events[0]?.type, 'run.started')
+    assert.equal(events.at(-1)?.type, 'run.completed')
+    assert.ok(events.some(e => e.type === 'text.delta' && e.text.length > 0))
+    assert.ok(!events.some(e => e.type === 'stream.interrupted'))
+    const retry = await Array.fromAsync(personal.stream(streamJob, streamKey))
+    assert.equal(retry.length, 1)
+    assert.equal(retry[0].run_id, events[0].run_id)
+    console.log('SDK_STREAM_AND_RETRY_OK')
     console.log('SDK_PERSONAL_IDEMPOTENCY_ISOLATION_OK')
 
     const client = new AresClaw(origin, batchToken)
@@ -596,6 +627,16 @@ async function main(): Promise<void> {
     }
     assert.equal(pool.getStatus('demo1').state, 'sleeping')
     assert.equal(sessions.getUserState('demo1').activeCount, 0)
+    await assert.rejects(fs.access(active2.handle.workDir), { code: 'ENOENT' })
+    const { items } = await personal.listArtifacts(ref)
+    assert.deepEqual(items.map(item => item.run_id), [events[0].run_id, followup.run_id])
+    assert.equal(items[1]!.id, followup.artifacts[0].id)
+    for (const item of items) {
+      assert.equal(item.name, 'report.txt')
+      assert.equal((await personal.downloadArtifact(ref, item.id)).toString().trim(), MARKER)
+    }
+    assert.equal(pool.getStatus('demo1').state, 'sleeping')
+    console.log('SDK_SESSION_ARTIFACTS_AFTER_DESTROY_OK')
     pool.startTicker(250)
     let delivered = false
     for (let i = 0; i < 135; i++) {

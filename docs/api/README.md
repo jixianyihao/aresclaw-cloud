@@ -8,7 +8,7 @@
 | 入口 | 常用功能 | 如何调用 |
 | --- | --- | --- |
 | **网站功能** | [登录与沙盒](#s1-1) · [发消息与选模型](#s1-2) · [会话记录与导出](#s1-3) · [文件与工作区](#s1-4) · [网页定时任务](#s1-5) | 登录网站后沿用 Cookie |
-| **外部系统接入** | [执行任务](#s2-1) · [任务输入与结果文件](#s2-2) · [定时计划](#s2-3) | 使用单独的 Bearer 令牌 |
+| **外部系统接入** | [会话与历史](#sdk-sessions) · [执行任务](#s2-1) · [任务输入与结果文件](#s2-2) · [定时计划](#s2-3) | 使用单独的 Bearer 令牌 |
 | **开发与维护** | [智能体与工具](#s3-1) · [终端与后台进程](#s3-2) · [模型服务与设置](#s3-3) · [账号与设备](#s3-4) · [插件管理](#s3-5) · [客户端与桌面](#s3-6) · [健康检查与网页资源](#s3-7) | 按功能查看权限及运行条件 |
 
 ## 常用调用顺序
@@ -230,10 +230,57 @@
 
 业务客户端使用独立的 Bearer 令牌。网站登录和 DSH 插件的凭据不用于这些操作。
 
+<a id="sdk-sessions"></a>
+### DSH 会话与历史
+
+仅限绑定账号的客户端。用 AresClaw 的 `workspace_id` 选沙盒，省略时使用该账号的默认沙盒。POST 在 JSON 中传，GET 在查询参数中传。查询也会按需唤醒目标沙盒。
+
+| 操作 | 接口 | 说明 |
+|---|---|---|
+| 创建 | `POST /v1/agent/sessions` | 请求体为 `{"workspace_id":"ws-..."}` 或 `{}`。返回 `workspace_id` 和 `session_id`，请一起保存 |
+| 列表 | `GET /v1/agent/sessions` | 只返回所选沙盒的会话 |
+| 详情 | `GET /v1/agent/sessions/{sessionId}` | 查询运行状态、队列和待处理输入 |
+| 历史 | `GET /v1/agent/sessions/{sessionId}/messages` | `records` 是按时间正序排列的 DSH 原生事件，默认读取最近 50 条消息 |
+| 恢复 | `POST /v1/agent/sessions/{sessionId}/restore` | 请求体同创建。返回原会话状态和最近一页历史，不会再次提交消息 |
+| 续聊 | `POST /v1/agent/runs` | 同时传两项 ID 和新的 `prompt`，按 `run_id` 取结果 |
+
+翻看更早的历史时，将第一页的 `cursor` 固定传给 `through_seq`，将上一页的 `next_before_seq` 传给 `before_seq`，直到 `has_more=false`。可用 `max_messages` 调整每页消息数。
+
+沙盒销毁后只能恢复已按工作区策略保存的会话。目标沙盒找不到会话时返回 404，不会切换到其他沙盒或创建替代会话。
+
+```typescript
+const session = await client.createSession(workspaceId)
+const first = await client.continueSession(session, '列出项目文件')
+await client.wait(first.run_id)
+const restored = await client.restoreSession(session)
+const next = await client.continueSession(restored, '继续分析其中的测试文件')
+```
+
+Python SDK 对应方法为 `create_session`、`list_sessions`、`get_session`、`session_messages`、`restore_session` 和 `continue_session`。创建结果或列表中的单条记录可直接作为会话参数。
+
 <a id="s2-1"></a>
 ### 执行任务
 
 用 prompt 提交任务，保存 run_id，按这个 ID 查询进度和最终回答。
+
+**实时输出**
+
+同一个 `POST /v1/agent/runs` 加 `Accept: text/event-stream` 即返回 SSE。普通提交仍返回 202 JSON。续聊时传目标工作区和会话，网关只订阅该沙盒的 DSH 原生 WebSocket。
+
+```typescript
+const session = { workspace_id: workspaceId, session_id: sessionId }
+for await (const event of client.stream({ ...session, prompt: '继续分析' })) {
+  if (event.type === 'text.delta') process.stdout.write(event.text)
+}
+```
+
+```python
+for event in client.stream("继续分析", workspace_id=workspace_id, session_id=session_id):
+    if event["type"] == "text.delta":
+        print(event["text"], end="", flush=True)
+```
+
+保存 `run.started` 的 `run_id`。工具事件为 `tool.started` 和 `tool.completed`，完成时 `run.completed.text` 是完整回答，避免重复拼接。断开订阅不会取消任务。若中途断流，可按 `run_id` 查询最终结果。用相同幂等键和请求体重试只返回已有任务快照，不补发历史增量。
 
 **提交与查询**
 
@@ -247,9 +294,36 @@
 <a id="s2-2"></a>
 ### 任务输入与结果文件
 
-上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。
+**按 DSH 会话保存和下载产物**
 
-**上传与下载**
+在普通提交、流式提交或续聊时，用 `outputs` 指定要保留的工作区根目录文件名。每次最多 20 个，合计不超过 16 MiB。任务成功后，网关已将这些文件保存到沙盒外。同名文件按轮次保留，每份都有独立的 `id` 和来源 `run_id`。未声明的工作区文件不会自动成为会话产物。
+
+| 操作 | 接口 | 说明 |
+| --- | --- | --- |
+| 列出会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts?workspace_id=...` | `items` 按任务创建时间倒序排列，包含 `id`、`name`、`bytes`、`sha256`、`run_id` 和 `created_at`（毫秒） |
+| 下载指定版本 | `GET /v1/agent/sessions/{sessionId}/artifacts/{artifactId}?workspace_id=...` | 返回文件字节，文件不存在或不属于该会话时返回 404 |
+
+两项操作都使用原 SDK 客户端及其绑定账号，省略 `workspace_id` 时使用默认工作区。只查询已成功的个人任务，沙盒销毁后仍可调用，无需先恢复会话。保存好创建会话时返回的两个 ID 即可。
+
+```typescript
+const run = await client.continueSession(session, '把分析写到 report.txt', { outputs: ['report.txt'] })
+await client.wait(run.run_id)
+const { items } = await client.listArtifacts(session)
+const report = items.find(item => item.run_id === run.run_id && item.name === 'report.txt')
+if (report) await client.downloadArtifact(session, report.id)
+```
+
+```python
+run = client.continue_session(session, "把分析写到 report.txt", outputs=["report.txt"])
+client.wait(run["run_id"])
+for item in client.list_artifacts(session)["items"]:
+    if item["run_id"] == run["run_id"] and item["name"] == "report.txt":
+        data = client.download_artifact(session, item["id"])
+```
+
+**批处理输入与按 ID 下载**
+
+上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
@@ -654,7 +728,8 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 
 - 请求头使用 `Authorization: Bearer <token>`，在 Postman 填 `agentToken`。支持服务端登记的 PAT 或映射到已登记主体且带 `aresclaw.run` 权限的 JWT。
 - 提交任务后按 `run_id` 查询。成功后读取 `text`、`artifacts`。`waiting` 需要人工处理，`unknown` 表示执行结果待确认。客户端应先确认执行情况，避免重复提交。
-- `personal` 仅限绑定账号的客户端。可指定 `session_id` 或 `workspace_id`。`batch` 支持 `input_artifact_ids`。输入文件总计最多 16 MiB，文件名去重时忽略大小写。输入和输出列表各最多 20 项。
+- `personal` 仅限绑定账号的客户端。用 `workspace_id` 指定 AresClaw 工作区，省略时进入账号默认沙盒。新建会话只传 `workspace_id`，续聊时再带上该沙盒的 `session_id`。
+- `batch` 支持 `input_artifact_ids`。输入文件总计最多 16 MiB，文件名去重时忽略大小写。输入和输出列表各最多 20 项。
 - `POST /v1/artifacts?name=example.txt` 直接发送文件字节。下载使用返回的 `id`。集合会保存新建的 `runId`、`scheduleId` 和 `artifactId`。归档下载使用 `archivePath`，归档会话详情使用 `archiveSessionId`。
 - 创建任务、创建计划、立即执行计划可启用 `Idempotency-Key` 请求头。同一次重试使用相同的键，新业务请求生成新键。任务和计划按服务端配置分配沙盒。当前接口不接受 `code`、`template` 或 `model` 参数。
 
@@ -671,7 +746,7 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 
 导入 [完整 OpenAPI](aresclaw-all.openapi.json) 或 [Postman 集合](aresclaw-gateway.postman_collection.json)。也可单独导入 [网关部分](aresclaw-gateway.openapi.json) 或 [DSH 部分](dsh.openapi.json)。请按需逐条发送请求，集合含删除、休眠和运行模型等操作。
 
-网关 `0.1.0` 包含 36 个 HTTP 操作。DSH `0.3.0-rc.3` 默认模板声明 180 个 HTTP 操作，共 216 个 HTTP 操作。另有 24 个 WebSocket 逻辑流。
+网关 OpenAPI 包含 41 个 HTTP 操作。DSH `0.3.0-rc.3` 默认模板声明 180 个 HTTP 操作，共 221 个 HTTP 操作。另有 24 个 WebSocket 逻辑流。
 
 - 网关路由依据 `src/server/app.ts`、`src/server/portal-api.ts`、`src/server/web-assets.ts`、`src/agent/http.ts` 与 `src/agent/tasks.ts`。登录与代理逻辑见 `src/auth/web-oauth.ts`、`src/runtime/pool.ts` 及 `src/proxy/dsh-client.ts`。
 - [DSH 方法目录](dsh-catalog.json) 按默认 Linux Web 模板静态分类。可选插件、桌面专用和未启用的方法不计入默认清单。企业插件和实际权限会影响可用方法及模型。

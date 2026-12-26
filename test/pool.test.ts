@@ -133,9 +133,20 @@ describe('AccountSandboxPool', () => {
     now += 19_000
     await pool.tick()
     assert.equal(pool.getActive('u')?.handle, first.handle)
+    // A repeated scan can still return the previous alarm until DSH's next checkpoint.
+    const stale = t.mock.method(environments, 'due', async () => [{ account: 'u', next_ms: now - 1000 }])
     state.alarm = 0
+    state.busy = true
     now += 10_000
-    await pool.sleep('u')
+    await pool.tick()
+    assert.equal(pool.getStatus('u').state, 'running', 'DSH is still executing the scheduled turn')
+    state.busy = false
+    now += 250
+    await pool.tick()
+    assert.equal(pool.getStatus('u').state, 'paused')
+    stale.mock.restore()
+    await pool.tick()
+    assert.equal(pool.getStatus('u').state, 'paused', 'the completed alarm must not wake the sandbox again')
     outcome = 'lost'
     assert.notEqual((await pool.wake('u')).handle.id, first.handle.id)
     assert.equal(imports, 2)

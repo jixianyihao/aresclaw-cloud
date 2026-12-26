@@ -210,7 +210,7 @@ async function main(): Promise<void> {
     maxRunMs: positive('ARES_MAX_RUN_MS', 3600000),
   })
   const cube = runtime instanceof CubeSandboxRuntime ? runtime : undefined
-  const agent = new AgentApi(clients, tasks, files, cube ? { pool, workspaces, sandbox: handle => cube.userSandbox(handle) } : undefined)
+  const agent = new AgentApi(clients, tasks, files, cube ? { pool, workspaces, sandbox: handle => cube.userSandbox(handle) } : undefined, worker)
   worker.start()
   const server = createAresClawServer({ config, accounts, sessions, storage, pool, agent, oauth, fleet })
   await new Promise<void>((resolve) => {
