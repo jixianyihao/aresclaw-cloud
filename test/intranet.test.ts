@@ -6,8 +6,17 @@ import { SecretBox } from '../src/auth/seal.js'
 import { BusinessTemplates } from '../src/agent/templates.js'
 import { loadConfig } from '../src/config.js'
 import { tmpdir } from 'node:os'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+
+const templateDir = new URL('../deploy/intranet/template/', import.meta.url)
+it('keeps the native DSH Web event stream enabled in the intranet template', {
+  skip: !existsSync(templateDir) && 'Gateway-only builds omit the intranet template',
+}, async () => {
+  const patch = await readFile(new URL('overlay/aresclaw/web.patch.yml', templateDir), 'utf8')
+  assert.doesNotMatch(patch, /id: api-remotes\s+disabled: true/)
+})
 
 it('intranet DSH mode ignores host model settings and preserves explicit network targets', () => {
   const before = process.env

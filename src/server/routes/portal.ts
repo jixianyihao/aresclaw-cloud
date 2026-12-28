@@ -101,6 +101,7 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
 
     reply.hijack()
     try {
+      if (ctx.serveWebAsset(req.raw, reply.raw)) return
       if (await handlePresign(req.raw, reply.raw, url, session.user, storage, {
         sandboxId,
         expectedOrigin,

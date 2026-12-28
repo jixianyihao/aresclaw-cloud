@@ -39,8 +39,7 @@
   disabled: true
 - id: remote-connection
   disabled: true
-- id: api-remotes
-  disabled: true
+# Keep api-remotes enabled. The Web client uses it for the native $events stream.
 
 # 3. Dev HMR, recommendation cards, and Cordis self-hacking UI
 - id: hmr
