@@ -13,12 +13,9 @@
 按 [从 Git 构建](../FROM-GIT.md) 准备独立的 kit 目录，进入 kit 运行。使用 Linux x86_64、Python 3.9+、PyYAML、已校验的 Helm 3.19.0 归档 `assets/helm-linux-amd64.tar.gz` 和 CubeSandbox v0.9.1-rc1 原版 `cube/chart/`。从仓库直接运行时，可用 `--kit /path/to/kit` 指向这两个制品。部署脚本、镜像标签表、迁移文件须来自同一 Git 版本。
 
 ```bash
-python3 production/test_production.py
-python3 production/deploy.py check
 site="$HOME/ares-production.yaml"
 if [ ! -e "$site" ]; then cp production/site.example.yaml "$site"; fi
-# 按内网现场编辑该文件，不存入密钥或外部仓库。
-# 后续 kubectl 使用同一目标。可从站点 YAML 读取，避免误用开发命名空间。
+# 填写站点配置后，从同一文件读取 kubectl 的目标集群与命名空间。站点文件不含密钥，仅保存在内网。
 CONTEXT=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["context"])' "$site")
 NS=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["namespace"])' "$site")
 python3 production/deploy.py check --site "$site"
@@ -57,7 +54,7 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 | Secret `ac-gateway-redis` | 网关连接同组 Redis 的 `password`、`sentinel-password`。清单将两个键标为可选，`apps` 不会检查它们。服务端需要认证时必须提供，不能用 `ac-cube-input` 代替 |
 | Secret `cube-api-key` | `key` 由 CubeAPI 和网关引用 |
 | Secret `ac-pg-migrator` | `password` 为业务表所有者 aresclaw 的密码，迁移 Job 使用 |
-| Secret `ac-gateway-db`、`ac-restic-db` | 各自的 `url` 为 PostgreSQL URI，主机和端口与站点一致，路径 `/aresclaw?sslmode=verify-full`。密码需 URL 编码。网关当前启动时仍会尝试建表和索引，使用业务表所有者。代理用独立受限角色 |
+| Secret `ac-gateway-db`、`ac-restic-db` | 各自的 `url` 为 PostgreSQL URI，主机和端口与站点一致，路径 `/aresclaw?sslmode=verify-full`。密码需 URL 编码。网关启动时检查并创建所需表和索引，使用业务表所有者。代理使用独立受限角色 |
 | Secret `ac-gateway-state` | `key` 为三副本共用的随机 32 字节，64 位十六进制，保留原值并备份。已有加密状态时严禁临时重建 |
 | Secret `ac-web-users` | `accounts` 沿用现有 ARES_ACCOUNTS 格式和账号，使用 scrypt 校验值 |
 | Secret `ac-web-oauth` | `oauth: true` 时需要 `issuer`、`client-id`、`client-secret`、`users`，可选 `scope` 含 openid。`users` 为含 issuer、sub、user 的 JSON 对象数组，显式映射到已有账号。回调路径 `/_ac/oauth/callback`。网关在建立 DSH 登录态时把 access_token 作为 `w3-sso` Cookie 交给插件。密码登录不提供该 Cookie |
@@ -69,7 +66,7 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 | Secret `ac-web-upstream-ca` | `ca.crt` 用于 Ingress 校验网关证书，按控制器要求配置验证链。如控制器要求提供客户端证书，另备对应 tls.crt 和 tls.key |
 | ConfigMap `caConfigMap` | 内网 CA 时指定现有对象，键 `ca.crt`，仅存受信 CA 合集。供 Node、PG 迁移、TemplateCenter、Master、Ops 使用。留空时迁移单独使用 ConfigMap `ac-pg-ca` 的 `ca.crt`。计算机和沙盒镜像也需信任实际 CA |
 
-跨副本 OAuth 使用 HTTPS 和共享的 `ARES_STATE_KEY`。网关限制 OAuth 的 `Set-Cookie` 长度为 4096 字符，登录最长 8 小时。用真实 IdP 核实令牌长度，并验证换副本后刷新、登出和拒绝旧 Cookie。
+跨副本 OAuth 使用 HTTPS 和共享的 `ARES_STATE_KEY`。OAuth 的 `Set-Cookie` 长度上限为 4096 字符，登录有效期最长为 8 小时。
 
 当前 Chart 的控制库、Sentinel 和 S3 工件配置需要明文值。发布端通过标准输入交给 Helm，保留上游 Secret 模板与自动生成的内部令牌。**Helm release 历史 Secret 也包含这些值**。严格限制读取权限，不要输出 helm get values、helm get manifest 或启用 shell 调试。网关和代理通过 Secret 引用取值，线上凭据不会写进离线预览稿。
 
@@ -115,9 +112,9 @@ python3 production/deploy.py status --site "$site"
 
 需要定期清理备份时单独部署 [GC CronJob](../backup-proxy/gc-cronjob.yaml)。按现场填写镜像、S3 和 CA，准备独立的 `ac-restic-gc` Secret，含 `database-url`、`access-key`、`secret-key`，复用 `ac-restic-repository` 的仓库密码。默认仅预览。确认保留策略和恢复演练后再启用清理。
 
-`status` 只读核对副本、镜像、LB 分配、Service、PDB、Ingress 和预期策略。还要在站点入口验证 `/_ac/health` 与 `/_ac/ready`，从计算节点验证 `https://<resticHost>/healthz`。实际演练跨副本登录、WebSocket 101 和重连、原沙盒接管、备份恢复、旧 epoch、未授权访问拒绝、双池隔离。核对端到端时延和 RPO。离线通过或 Pod Ready 均不能代替 [现场验收](../acceptance/README.md)。
+`status` 只读显示副本、镜像、LB 分配、Service、PDB、Ingress 和策略状态。网关的健康与就绪端点分别为 `/_ac/health` 和 `/_ac/ready`。计算节点通过 `https://<resticHost>/healthz` 访问备份代理的健康端点。
 
-示例 `sdkClients: false` 不注入业务客户端。启用后 `runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。验证时按运行中的任务数统计。清单没有配置 `ARES_ADMIN_TOKEN`，需要治理管理接口时单独配置其认证。
+站点示例默认关闭 SDK 客户端（`sdkClients: false`）。启用后，`runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。治理管理接口需单独配置 `ARES_ADMIN_TOKEN`。
 
 ## 五、升级与回退
 

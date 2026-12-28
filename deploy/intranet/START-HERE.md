@@ -5,11 +5,11 @@
 | 环境 | 网关与控制面数据 | 沙盒与持久化 | 入口 |
 | --- | --- | --- | --- |
 | 单节点开发 | 单网关，集群内 PostgreSQL 15、Redis、MinIO。Redis 供 Cube 使用 | 默认沙盒，支持原生暂停和恢复。网关将工作目录和 DSH 状态分别打包到 S3 | 本文第 1 至 5 节 |
-| 生产 | 网关 3 副本、备份代理 2 副本，外置 PostgreSQL 15、Redis Sentinel、HTTPS S3 | 多沙盒、业务模板、Restic 来宾备份、DSH 会话归档、交互与 SDK 批处理分池 | [生产部署](production/README.md) 和 [现场验收](acceptance/README.md) |
+| 生产 | 网关 3 副本、备份代理 2 副本，外置 PostgreSQL 15、Redis Sentinel、HTTPS S3 | 多沙盒、业务模板、Restic 来宾备份、DSH 会话归档、交互与 SDK 批处理分池 | [生产部署](production/README.md) |
 
 **从 Git 拉取并在内网编译**　先按 [从 Git 构建](FROM-GIT.md) 准备部署目录和镜像。开发环境回到第 1 节完成现场检查，镜像已发布可跳过第 2 节。生产环境按独立部署入口继续。
 
-**已有离线包**　从解压后的根目录执行，先运行 `sha256sum -c SHA256SUMS --quiet`，再复制 `cp site.env.example site.env`。按 [离线重建](source/README.md) 核对源码、缓存和镜像是否属于同一版本。旧离线包不能代表当前 Git 提交，锁文件发生变化后需重建 npm 缓存。
+**已有离线包**　从解压后的根目录运行 `sha256sum -c SHA256SUMS --quiet`，再复制 `cp site.env.example site.env`。源码、缓存和镜像须来自同一版本。锁文件变化时按[离线重建](source/README.md)更新 npm 缓存。
 
 两条路径使用 [两个逻辑库](sql/README.md)，无需预先导入 SQL 快照。内网模型和业务插件由 [DSH 模板](template/README.md) 提供。
 
@@ -101,4 +101,4 @@ kubectl --context "$CONTEXT" -n "$NS" port-forward --address 127.0.0.1 svc/ac-ga
 2. 同一命名空间的 `ac-web-oauth` 需要 `issuer`、`client-id`、`client-secret`、`users` 四个键。可选 `scope` 默认 `openid`。`users` 为 JSON 数组，按 `issuer` 和 `sub` 显式映射到已有站点账号 `user`。
 3. 在 DSH 模板安装接收 `w3-sso` 的认证插件。网关建立或重建 DSH 登录态时通过 `Cookie: w3-sso=<access_token>` 传入令牌，之后使用 DSH 会话 Cookie。更新 Secret 后滚动重启网关。
 
-网页 OAuth 与业务系统 `/v1` 认证分开配置。开发脚本没有配置 SDK 客户端。若需验证多沙盒、三副本接管或来宾增量备份，按 [生产部署](production/README.md) 准备对应环境。
+网页 OAuth 与业务系统 `/v1` 认证分开配置。单节点开发清单未配置 SDK 客户端。多沙盒、三副本接管和来宾增量备份的配置见[生产部署](production/README.md)。

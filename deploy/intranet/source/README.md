@@ -39,7 +39,7 @@ bash source/rebuild.sh "$src" all
 
 ## 更新 npm 缓存
 
-**根目录或 `template/` 任一锁文件变更，都要重新生成 `npm-linux-x64.tgz`。旧包的校验通过只说明归档本身完整，不能保证包含新版本所需的依赖。**
+`npm-linux-x64.tgz` 需要覆盖仓库根目录与 `template/` 的全部锁定依赖。任一锁文件变化时都需重新生成缓存。
 
 先在内网 npm 环境执行项目和 `template/` 的 `npm ci`，再从一个或多个 npm 缓存根目录（含 `_cacache`）生成新归档。若 `tools/bin/node` 尚未解压，先按 [从 Git 构建第 3 节](../FROM-GIT.md) 准备。
 

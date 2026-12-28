@@ -1,12 +1,12 @@
 # 沙盒、业务模板与用户数据
 
-本文说明启用 `ARES_WORKSPACE_POLICIES=1` 的 CubeSandbox 交互式部署。参见[架构与实现](implementation.md)、[可编辑的生命周期与路由图](sandbox-lifecycle-fsm.drawio)和[接口手册](api/README.md)。
+适用于开启 `ARES_WORKSPACE_POLICIES=1` 的 CubeSandbox 交互式部署。相关文档有[网关架构](implementation.md)、[生命周期与路由图](sandbox-lifecycle-fsm.drawio)和[接口手册](api/README.md)。
 
 ## 一个用户可以有多个沙盒
 
 **一个工作区（`workspace_id`）就是一个可反复打开的逻辑沙盒。** 门户中的“项目”和代码中的 `createProject` 也指这个对象。每个工作区独立选择业务模板，拥有自己的文件、会话、运行状态和备份。运行时，每个工作区绑定一台独立的 CubeSandbox 实例，项目文件在 `/workspace/project`。
 
-例如，同一账号可以同时打开标准沙盒 A 和开发者沙盒 B。只在 B 安装的个人 Skill 随 B 备份和恢复。暂停 A 不会暂停 B。销毁 B 的计算实例后再打开 B，网关会创建新实例并按 B 的备份恢复。
+同一账号的标准沙盒和开发者沙盒可以同时运行。暂停、销毁实例和从备份恢复都只影响选中的沙盒。
 
 | 标识 | 由谁使用 | 何时变化 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@
 
 `business_templates.cube_template_id` 指向实际 Cube 模板。网关按业务代码选模板，`enabled` 控制能否解析，`visible` 控制门户列表。显式绑定可以使用隐藏模板。
 
-下表给出[代码内置默认值](../src/agent/templates.ts)。没有启用且可见的记录时，列表会回退到这两个内置选项。若数据库表存在，按代码创建时仍须找到对应的启用记录。部署时应核对实际模板及其能力。
+门户没有可展示的模板时，列表显示以下[内置选项](../src/agent/templates.ts)。使用业务模板表时，按编码创建沙盒需要对应的启用记录。
 
 | 默认行为 | `standard` 标准受管 | `developer` 研发自定义 |
 | --- | --- | --- |
@@ -50,8 +50,8 @@
 | 暂停 | 检查在途任务和即将触发的定时任务，按策略同步，调用 Cube 原生暂停。确认后标记 `paused` 并释放运行配额 |
 | 唤醒 | 重新预占配额，使用原生 `connect` 恢复原实例与 DSH 进程。连接超时不能作为实例已丢失的依据 |
 | 销毁运行中的实例 | 停止 DSH 以写完会话，按策略做最后一次同步，确认销毁后将工作区置为 `terminated`。同步失败时中止销毁 |
-| 暂停到期 | 只有启用了文件备份、有 `last_snapshot_id` 且达到有效保留期，才自动清理暂停实例。没有文件备份的暂停实例丢失时保留记录并报错，避免创建空实例冒充恢复 |
-| 新建或重建 | 占用恢复名额，进入 `restoring`。按模板分配实例，恢复已有归档，启动 DSH，确认运行后写回 `running`。首次启动没有旧快照可拉取 |
+| 暂停到期 | 只有启用了文件备份、有 `last_snapshot_id` 且达到有效保留期，才自动清理暂停实例。缺少文件备份且暂停实例丢失时，网关保留记录并返回错误 |
+| 新建或重建 | 占用恢复名额，进入 `restoring`。按模板分配实例，恢复已有归档，启动 DSH，确认运行后写回 `running`。首次启动跳过归档恢复 |
 | 删除逻辑沙盒 | 只允许删除本人已终止的非默认工作区。历史 `sandbox_runs` 的外键可能阻止删除。该接口不会清空 S3 归档 |
 
 `workspaces.sandbox_state` 还允许 `pausing`。常规暂停路径会在 Cube 侧等待确认，再把数据库状态更新为 `paused`。网关内部的 `waking`、`syncing` 以及管理平台的汇总状态使用独立枚举。
@@ -83,7 +83,7 @@
 | Restic 仓库 | 代理前缀下的 `users/{u}/workspaces/{w}/`。默认工作区也保留 `workspaces/{u}/` 这一段 |
 | 网关归档根目录 | 具名工作区为 `users/{u}/workspaces/{w}/`，默认工作区沿用 `users/{u}/` |
 | 归档清单与索引 | 网关根目录下的 `manifest.json` 和 `revs/{version}/index.json`。使用 Restic 时索引中的文件列表可能为空 |
-| 会话与配置 | 网关根目录下的 `sessions/{sessionId}/{version}.tar.zst` 和 `profile/{version}.tar.zst`。附件使用 `sessions/_attachments/`。已有清单引用的旧版账号级配置仍可读取 |
+| 会话与配置 | 网关根目录下的 `sessions/{sessionId}/{version}.tar.zst` 和 `profile/{version}.tar.zst`。附件使用 `sessions/_attachments/`。网关也能读取清单引用的账号级配置 |
 | 产物 | 网页会话预签名对象位于网关根目录的 `artifacts/{sessionId}/{id}`。SDK 任务产物使用调用方独立路径，按已成功执行的 `ac_runs.output` 关联工作区和会话 |
 
 [沙盒内的备份程序](../guest/ac-backupd)对项目目录和 `/home/user/.dsh-cloud` 做增量快照。首次自动检查等待 45 秒加 0 至 29 秒错峰，后续每轮结束后等待 45 秒。项目常见构建目录会跳过，项目 Skill 内的依赖例外。工作区单文件超过 100 MiB 会被跳过，启用文件备份时检测到此类遗漏会阻止暂停或销毁。备份范围及部署要求见[备份代理说明](../deploy/intranet/backup-proxy/README.md)。

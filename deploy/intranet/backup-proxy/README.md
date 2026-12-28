@@ -31,7 +31,7 @@
 
 项目单文件超过 **100 MiB** 会被跳过。检查 `CUBE_BACKUP_SKIPPED_LARGE_FILES`，发现不完整文件备份时网关会拒绝暂停或销毁运行实例并报 `workspace-backup-incomplete-large-files`。运行中同步成功不代表超限文件已保存。`ARES_MAX_ARCHIVE_BYTES` 另行限制网关归档大小，调整它不会提高项目单文件上限。将大文件另行保存并核对后再回收。
 
-模板中要更新 `ac-backupd` 与 [restic.exclude](../template/restic.exclude)。助手检查两个根目录内的嵌套挂载，遇到挂载时停止备份。Cube OverlayFS 上普通文件和父目录的设备号可能不同，使用 `--one-file-system` 会漏掉文件。验收时需要校验内容、属主和权限，不能只检查目录或快照是否存在。
+模板使用 `ac-backupd` 和配套的 [restic.exclude](../template/restic.exclude)。助手发现两个备份根目录内存在嵌套挂载时停止备份。Cube OverlayFS 上普通文件和父目录的设备号可能不同，使用 `--one-file-system` 会漏掉文件。
 
 ## 连接与权限
 
@@ -76,7 +76,7 @@ docker build -f backup-proxy/Dockerfile --target gc \
 
 ### 不启动沙盒导出单个文件
 
-现有 `dump.js` 命令只接收账号和文件路径，适用于与账号同名的默认沙盒。运维任务绑定的 `DUMP_WORKSPACE` 必须等于该账号，程序还会在 PG 核对归属。命令行不支持选择其他逻辑沙盒。在含 Restic 的 GC 镜像中使用时，将入口覆盖为 `node`。
+`dump.js` 接收账号和文件路径，仅支持与账号同名的默认沙盒。`DUMP_WORKSPACE` 必须等于账号名，程序在 PG 核对归属。在含 Restic 的 GC 镜像中使用时，将入口覆盖为 `node`。
 
 ```bash
 umask 077

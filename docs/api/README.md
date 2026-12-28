@@ -828,5 +828,5 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 
 - 网关接口来自 [Fastify 路由](../../src/server/routes)、[门户 API](../../src/server/portal-api.ts) 和 [业务客户端 API](../../src/agent/http.ts)。管理接口需要单独授权。模板选择通过门户提供，`/v1/agent/runs` 和计划不接受 `code`、`template` 或 `model`。
 - [DSH 方法目录](dsh-catalog.json) 是默认 Linux Web 模板的静态快照。插件、运行平台、账号与权限会影响实际可用方法。模型提供商、CubeAPI 和 envd 不在此目录内。
-- 更新时维护两份独立 OpenAPI 和 Postman 请求示例。新分组、原生 DSH 示例和导航流程在 `index.html` 的 `data` 中维护。网关条目按 OpenAPI 自动生成。调整说明时编辑本文件自动目录标记以外的部分。
-- 从仓库根目录运行 `python scripts/refresh-gateway-api.py` 刷新离线文件，提交前用 `python scripts/refresh-gateway-api.py --check` 检查导出是否同步。脚本不连接线上环境。
+- 离线目录从两份 OpenAPI、Postman 请求示例和 `index.html` 的 `data` 生成。手册的自动目录区随导出同步更新。
+- 在仓库根目录运行 `python scripts/refresh-gateway-api.py` 刷新导出，追加 `--check` 可只读检查一致性。两种操作均无需连接线上服务。

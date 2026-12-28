@@ -1,14 +1,14 @@
 # 网关架构与运行机制
 
-本文按一次用户请求说明如何判断沙盒的状态。标识、业务模板、配额和存储路径见[业务模型](business-domain-model.md)。接口的鉴权和参数见[接口目录](api/README.md)。
+网关负责认证、路由和沙盒生命周期。CubeSandbox 管理微虚机，DSH 在沙盒内处理对话和工具调用。沙盒标识、模板和数据归属见[业务模型](business-domain-model.md)，请求参数见[接口手册](api/README.md)。
 
 ## 运行模式
 
 | `ARES_MODE` | 执行位置 | 适用范围 |
 | --- | --- | --- |
-| `local`（默认） | 开发机进程，使用本地 Bridge | 调试门户、DSH 和任务 API。默认使用 SQLite 和本地文件，不能验证微虚机隔离 |
+| `local`（默认） | 开发机进程，使用本地 Bridge | 门户、DSH 和任务 API 在本机运行，默认使用 SQLite 和本地文件，无微虚机隔离 |
 | `cubesandbox` | 网关通过 Cube API 分配 VM，经 CubeProxy 访问 envd 和 DSH | [内网部署](../deploy/intranet/FROM-GIT.md)。多沙盒策略需要 `ARES_WORKSPACE_POLICIES=1` 和 `ARES_STATE_KEY` |
-| `aliyun-e2b` | 阿里云 E2B 适配器 | 已有 E2B 环境的兼容运行方式，使用独立云端模板和出网配置 |
+| `aliyun-e2b` | 阿里云 E2B 适配器 | 使用独立的云端模板、凭据和出网配置 |
 
 三种模式都要配置账号来源。只有本机开发模式可回退到内置开发账号。`ARES_DATABASE_URL` 选择 PostgreSQL，`ARES_STORAGE_MODE=s3` 选择对象存储。仅切换运行时不会自动启用它们。具体默认值由 [config.ts](../src/config.ts) 和 [启动入口](../src/index.ts) 决定。
 
@@ -77,9 +77,16 @@ sequenceDiagram
 | 原生暂停与连接 | 确认实例身份并连接原 VM，通常沿用原 DSH 进程。暂停本身不能替代持久备份 |
 | 销毁后重建 | 根据业务策略和最近成功快照恢复。未同步的修改、运行中进程、临时目录和系统级安装没有恢复保证 |
 
-**有两条 Restic 路径。** 开启工作区策略并配置 `ARES_RESTIC_PROXY_URL` 时，来宾的 `ac-backupd` 直接备份项目与 DSH 目录，代理核验账号、工作区和代次并发布快照 ID。关闭工作区策略时，才可用 `ARES_RESTIC_BIN` 启用旧式网关侧归档。网关的会话索引、配置分片和 SDK 产物仍有各自的存储流程。[备份手册](../deploy/intranet/backup-proxy/README.md)列出了目录、权限、导出和恢复要求。
+### Restic 备份
 
-## 排查顺序
+| 启用条件 | 备份方式 |
+| --- | --- |
+| 开启工作区策略，配置 `ARES_RESTIC_PROXY_URL` | 来宾的 `ac-backupd` 备份项目与 DSH 目录，代理核验账号、工作区和写入代次并发布快照 ID |
+| 关闭工作区策略，配置 `ARES_RESTIC_BIN` | 网关执行 Restic 归档 |
+
+网关单独保存会话索引、配置分片和 SDK 产物。目录、权限、导出和恢复要求见[备份手册](../deploy/intranet/backup-proxy/README.md)。
+
+## 常见故障
 
 | 现象 | 先查什么 |
 | --- | --- |
@@ -90,12 +97,12 @@ sequenceDiagram
 | 恢复后找不到文件 | 对照逻辑沙盒、`backup_enabled`、`last_snapshot_id` 及备份排除项。门户的 tar 下载接口不能读取 Restic 仓库。默认沙盒可用[单文件导出](../deploy/intranet/backup-proxy/README.md)核对快照，其他沙盒需核对相应仓库 |
 | 主题或插件无法修改 | 先查模板的 `profile_persist`、`allow_skill_install` 和来宾配置目录权限。标准模板保护受管配置，需要个人设置时使用可写的开发者模板 |
 
-### 计时和静态资源
+## 耗时指标与静态资源
 
-`GET /_ac/api/state?ws=<workspace_id>` 返回当前副本记录的事件。`dsh-ready` 用于新建，`sandbox-resumed` 用于恢复。`elapsedMs` 各字段均为毫秒，按实际路径出现。`create` 或 `standby` 表示分配，`import` 表示导入或快照恢复，`dshWait` 表示等待 DSH 就绪，`connect` 和 `dshProbe` 常见于唤醒。`total` 只覆盖网关后端流程。测端到端体验时，单独记录浏览器可输入、发送、首字、完整回复的时间点。
+`GET /_ac/api/state?ws=<workspace_id>` 返回当前副本记录的事件。`dsh-ready` 用于新建，`sandbox-resumed` 用于恢复。`elapsedMs` 各字段均为毫秒，按实际路径出现。`create` 或 `standby` 表示分配，`import` 表示导入或快照恢复，`dshWait` 表示等待 DSH 就绪，`connect` 和 `dshProbe` 常见于唤醒。`total` 仅表示网关处理耗时，不含浏览器渲染和模型回复耗时。
 
-`ARES_WEB_ASSETS` 可指向由 [prepare-web-assets.mjs](../scripts/prepare-web-assets.mjs) 采集的同模板静态资源。该脚本需要编译产物和已配置的云环境，会创建临时实例。切换默认模板后重新采集，核对 `assets.json` 中的模板标识与每个文件的 SHA-256。网关能直接响应路径匹配的已缓存资源。门户的 `/_ac/api/*` 路由会先处理清单请求，当前 `GET /_ac/api/web-assets` 返回 404，不能用它判断缓存是否生效。
+`ARES_WEB_ASSETS` 可指向由 [prepare-web-assets.mjs](../scripts/prepare-web-assets.mjs) 采集的同模板静态资源。该脚本需要编译产物和已配置的云环境，会创建临时实例。切换默认模板后重新采集，核对 `assets.json` 中的模板标识与每个文件的 SHA-256。网关能直接响应路径匹配的已缓存资源。`GET /_ac/api/web-assets` 由门户路由处理，返回 404。缓存命中情况以实际静态资源请求为准。
 
-## 阿里云 E2B 兼容环境
+## 阿里云 E2B 配置
 
-先运行 `node template/aliyun.mjs --check` 检查构建输入。创建模板需要阿里云 CLI 和 `SANDBOX_TEAM_ID`，命令为 `node template/aliyun.mjs`。在运行环境设置 `ARES_MODE=aliyun-e2b`、`E2B_API_KEY`、`E2B_TEMPLATE` 及账号、模型配置。`npm run build` 之后可用 `npm run verify:aliyun` 做云端验证，会消耗云资源。Cube 的工作区策略和来宾备份代理不适用于此模式。
+先运行 `node template/aliyun.mjs --check` 检查构建输入。创建模板需要阿里云 CLI 和 `SANDBOX_TEAM_ID`，命令为 `node template/aliyun.mjs`。在运行环境设置 `ARES_MODE=aliyun-e2b`、`E2B_API_KEY`、`E2B_TEMPLATE` 及账号、模型配置。Cube 的工作区策略和来宾备份代理不适用于此模式。

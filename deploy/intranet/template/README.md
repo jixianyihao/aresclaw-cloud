@@ -11,7 +11,7 @@
 | 标准受管交互 | `--standard`，基于同标签生产镜像 | `ac-dsh-standard` | `--pool standard` → `dsh-standard` |
 | SDK 批处理 | 复用 `--production` 镜像 | `ac-dsh-warm` | `--pool sdk-batch` → `dsh-sdk` |
 
-**三个注册选项对应两个计算池。** `interactive` 和 `standard` 可使用相同交互节点，`sdk-batch` 应使用独立节点。基础版和生产版共用镜像名，构建时用不同的 `DSH_IMAGE_TAG`，避免覆盖。基础版没有安装 `ac-backupd`，不能用来验证 Restic 工作区恢复。
+`interactive` 和 `standard` 可使用同一组交互节点，`sdk-batch` 使用独立节点。基础版和生产版共用镜像名，构建时用不同的 `DSH_IMAGE_TAG`，避免覆盖。基础版不含 `ac-backupd`，不支持来宾侧 Restic 备份与恢复。
 
 Cube 注册只生成镜像模板和别名。网关按 [业务模板表](../sql/README.md) 的 `code` 查找 `cube_template_id`，并分别读取 `profile_persist`、`allow_skill_install`、`workspace_backup`、`session_persist` 等策略。使用标准模板时将 `standard` 指向 `dsh-standard`，关闭个人配置和自装 Skill。需要保留自装 Skill 和个人配置时将 `developer` 指向 `dsh-interactive`，开启相应字段。两者可同时开启文件与会话备份。只改表中开关不能给只读镜像增加写权限。
 
@@ -92,11 +92,11 @@ bash template/register.sh --pool interactive --redo --node interactive-3
 bash template/register.sh --pool standard --redo --node interactive-3
 ```
 
-确认别名、模板 ID 和副本均已就绪后再启用业务映射。若网关设置 `CUBE_WARM_STANDBY=1`，日志 `CUBE_STANDBY_READY` 表示已预热一个未分配实例。预热成功仍需验证用户首次启动和恢复。注册失败时在 CubeOps 按任务 ID 检查镜像拉取、CA、制品桶、KVM、XFS 和节点连通性。
+确认别名、模板 ID 和副本均已就绪后再启用业务映射。开启 `CUBE_WARM_STANDBY=1` 时，日志 `CUBE_STANDBY_READY` 表示已预热一个未分配实例。注册失败时在 CubeOps 按任务 ID 检查镜像拉取、CA、制品桶、KVM、XFS 和节点连通性。
 
 ## 版本切换与回退
 
-使用新的镜像标签和别名。别名由 1 到 64 个小写字母、数字或连字符组成，以字母或数字开头，禁用 `tpl-`、`snap-` 前缀。生产候选别名以对应正式别名加连字符开头。在隔离沙盒中验证插件、配置、续聊和[恢复](../acceptance/README.md)，保留覆盖相同节点的旧版副本。
+使用新的镜像标签和别名。别名由 1 到 64 个小写字母、数字或连字符组成，以字母或数字开头，禁用 `tpl-`、`snap-` 前缀。生产候选别名以对应正式别名加连字符开头。切换前确认插件、配置与[备份恢复](../backup-proxy/README.md)兼容，保留覆盖相同节点的旧版副本以便回退。
 
 ```bash
 export SITE_ENV=./prod.env

@@ -7,7 +7,7 @@
 | 单节点开发 | [安装说明](START-HERE.md)。使用 `site.env`、`k8s/deploy.py` 和普通 DSH 模板 |
 | 生产多副本 | [生产部署](production/README.md)。使用 `production/deploy.py` 和独立站点 YAML。构建与模板注册脚本仍从 `site.env` 读镜像和集群信息 |
 
-## 1　拉取源码并检查
+## 1　拉取源码并编译网关
 
 以下命令在 Linux x86_64 glibc、Bash、Node 24 的环境运行。可在用户级 npm 配置中指定内网源。仓库包含网关和部署脚本，DSH 是 `template/package-lock.json` 锁定的 npm 依赖。推荐保留外部仓库为只读上游，以下远端命令用于全新克隆。
 
@@ -18,7 +18,6 @@ git remote rename origin upstream
 git remote set-url --push upstream DISABLED
 npm ci --no-audit --no-fund
 npm run typecheck
-npm test
 npm run build
 ```
 
@@ -70,7 +69,9 @@ tools/bin/node source/make-cache.mjs "$repo" assets/npm-linux-x64.tgz "$(npm con
 bash source/rebuild.sh "$repo" all
 ```
 
-后续只改网关时在 `kit` 目录执行 `bash source/rebuild.sh source/aresclaw-cloud gateway`。根目录或 `template/` 的锁文件变化后都需重新生成缓存，避免旧版离线归档缺少依赖。单节点开发按 [安装说明第 1 节](START-HERE.md) 编辑 `site.env` 并完成预检。生产环境先为 `site.env` 填写 `REGISTRY`、`GATEWAY_TAG`、`DSH_IMAGE_TAG`、`CONTEXT` 和 `NS`，与生产站点 YAML 核对。按 [插件说明](template/README.md) 编辑构建目录下的 overlay 或指定已有模板。
+单独构建网关时，在 `kit` 目录执行 `bash source/rebuild.sh source/aresclaw-cloud gateway`。根目录或 `template/` 的锁文件变化后需重新生成缓存。
+
+单节点开发按[安装说明第 1 节](START-HERE.md)配置 `site.env`。生产环境的 `REGISTRY`、`GATEWAY_TAG`、`DSH_IMAGE_TAG`、`CONTEXT` 和 `NS` 需与站点 YAML 一致。按[插件说明](template/README.md)配置构建目录下的 overlay 或指定已有模板。
 
 ## 4　在线拉取基础镜像，推送至内网
 

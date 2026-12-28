@@ -16,7 +16,7 @@ AresClaw 在企业内网提供 DSH 网页和任务 API。员工在门户管理�
 
 ## 本机开发
 
-使用 Node.js 24 和 npm，在仓库根目录执行。运行本地 DSH 需要另装 `template` 的依赖。
+本机开发使用 Node.js 24 和 npm。在仓库根目录安装网关和 DSH 依赖，编译并启动服务。
 
 ```sh
 npm ci
@@ -26,7 +26,7 @@ npm ci --prefix template --ignore-scripts
 ARES_USE_HOST_DSH_CREDENTIALS=0 npm run dev
 ```
 
-Windows x64 可在 PowerShell 中执行以下命令。[准备脚本](scripts/setup-windows.ps1)安装项目依赖和本地 Node，编译并测试。
+Windows x64 可用 [PowerShell 脚本](scripts/setup-windows.ps1)准备本地 Node、项目依赖和编译产物。
 
 ```powershell
 .\scripts\setup-windows.ps1
@@ -36,4 +36,4 @@ npm.cmd run dev
 
 访问 [本机门户](http://127.0.0.1:4318/_ac/)。仅在 `local` 模式且没有配置账号来源时，默认开发账号为 `demo1`，密码为 `dev-demo1`，可用 `ARES_DEV_PASS_DEMO1` 覆盖。上述命令关闭读取宿主机 DSH 凭据，真实推理需要另行配置。
 
-本地进程直接使用开发机资源，数据默认写入 `.data/`。需要验证 KVM、跨副本路由和 Restic 恢复时，使用 [K8s + CubeSandbox 开发环境](deploy/cubesandbox/README.md)。保留的阿里云 E2B 适配器有独立的模板和鉴权方式，见[运行模式](docs/implementation.md)。
+`local` 模式直接使用开发机资源，数据默认写入 `.data/`。微虚机部署见 [K8s + CubeSandbox](deploy/cubesandbox/README.md)，多副本网关与 Restic 备份见[生产部署](deploy/intranet/production/README.md)，阿里云 E2B 配置见[运行模式](docs/implementation.md)。

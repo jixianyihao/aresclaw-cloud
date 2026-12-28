@@ -18,16 +18,18 @@
 
 迁移器在同一事务里申请 PG 咨询锁、校验已有版本的 SHA-256、执行缺少的版本并登记 `ac_schema_migrations`。失败时整体回滚。新变更在 [迁移目录](migrations/) 末尾追加连续的三位编号和小写文件名，已发布文件保留原样。启动时网关会检查部分表和索引，不能替代迁移。
 
-| 版本 | 数据及用途 |
-| --- | --- |
-| [001](migrations/001_gateway.sql) | 环境转换锁、任务、调度、沙盒凭据、业务模板 |
-| [002](migrations/002_gateway_state.sql) | `ac_web_sessions` 密码登录状态和 `ac_paused_sandboxes` 加密恢复记录。后者也用于登记运行中实例 |
-| [003](migrations/003_workspaces.sql) | `workspaces` 逻辑沙盒、`sandbox_runs` 实例占用、`tenant_quotas` 主体配额 |
-| [004](migrations/004_stateless_gateway.sql) | `cluster_id`、`ac_sandbox_jobs`、`ac_oauth_state` |
-| [005](migrations/005_sandbox_profiles.sql) | 业务模板策略、沙盒的 `profile_code` 和 `cube_sandbox_id` |
-| [006](migrations/006_user_governance_and_metrics.sql) | 分级策略、用户覆盖项、账号汇总、项目统计和策略审计。仅初始化策略等级，未创建业务模板 |
+若 `business_templates` 已有业务数据但缺少 `code` 列，迁移前由管理员执行 `ALTER TABLE public.business_templates ADD COLUMN IF NOT EXISTS code text;`，并为每条记录分配非空且唯一的业务编码。
 
-老库的 `business_templates` 若缺少 `code` 且已有业务行，先由管理员执行 `ALTER TABLE public.business_templates ADD COLUMN IF NOT EXISTS code text;`，按真实业务为每条记录分配非空且唯一的编码。迁移不会猜测编码。
+## 业务库表速查
+
+| 用途 | 表与关键字段 | 定义 |
+| --- | --- | --- |
+| 沙盒与模板 | `workspaces` 保存逻辑沙盒、`profile_code`、`cluster_id` 和 `cube_sandbox_id`。`business_templates` 保存模板绑定和策略 | [沙盒](migrations/003_workspaces.sql) · [模板](migrations/001_gateway.sql) · [策略字段](migrations/005_sandbox_profiles.sql) · [集群](migrations/004_stateless_gateway.sql) |
+| 实例接管与并发 | `ac_paused_sandboxes` 保存运行和暂停实例的加密绑定。`ac_environments` 管理状态变更租约，`ac_sandbox_keys` 保存沙盒凭据 | [实例绑定](migrations/002_gateway_state.sql) · [租约和凭据](migrations/001_gateway.sql) |
+| 运行配额 | `sandbox_runs` 记录资源占用，`tenant_quotas` 限制账号或应用的并发和资源总量 | [配额](migrations/003_workspaces.sql) |
+| 登录 | `ac_web_sessions` 保存密码登录状态，`ac_oauth_state` 管理 OAuth 刷新和撤销 | [密码登录](migrations/002_gateway_state.sql) · [OAuth](migrations/004_stateless_gateway.sql) |
+| SDK 任务 | `ac_runs` 保存执行结果，`ac_schedules` 保存计划，`ac_sandbox_jobs` 保存沙盒异步操作状态 | [任务与计划](migrations/001_gateway.sql) · [沙盒操作](migrations/004_stateless_gateway.sql) |
+| 用户治理 | `policy_tiers`、`user_policies` 和 `policy_audit_logs` 保存策略等级、用户覆盖项和审计。`user_sandboxes` 与 `user_projects` 分别按账号和项目统计 | [治理与统计](migrations/006_user_governance_and_metrics.sql) |
 
 在业务库核对迁移结果。开发环境可使用 `kubectl --context "$CONTEXT" -n "$NS" exec -it ac-pg-0 -c postgres -- psql -X -U aresclaw -d aresclaw` 进入 psql。
 
@@ -40,7 +42,7 @@ FROM business_templates ORDER BY code;
 
 ## 绑定业务模板
 
-`business_templates.code` 是业务方选择的稳定编码，`cube_template_id` 是 Cube 里已注册的 ID 或别名。首次启用多沙盒时先在 Cube 检查别名和可用节点，再在业务库插入绑定。下面的示例假定已按 [模板说明](../template/README.md) 注册受管和开发者镜像。仅启用其中一类时按现场调整，避免登记尚未可用的模板。
+`business_templates.code` 是业务方选择的稳定编码，`cube_template_id` 引用 Cube 中已注册的 ID 或别名。迁移只初始化策略等级，业务模板需单独登记。以下示例适用于已按[模板说明](../template/README.md)注册受管和开发者镜像的环境。只登记已有可用节点的模板。
 
 ```sql
 INSERT INTO business_templates
