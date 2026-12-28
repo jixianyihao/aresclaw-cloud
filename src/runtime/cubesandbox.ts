@@ -57,8 +57,16 @@ export class CubeSandboxRuntime implements SandboxRuntime {
   stopStandby(): Promise<void> { return this.standbyPool.stop() }
   standbyStats() { return this.standbyPool.stats() }
 
-  private guestEnv(): Record<string, string> {
-    return this.cfg.pluginMode ? {} : { RES_OPTIONS: 'attempts:0' }
+  private guestEnv(handle?: SandboxHandle, secret?: string): Record<string, string> {
+    if (this.cfg.pluginMode) return {}
+    // Only the configured local owner may receive the credential. Standby VMs have no owner.
+    const direct = this.cfg.directMinimax
+    if (direct && handle?.user === direct.user) {
+      return { MINIMAX_CN_BASE_URL: 'https://api.minimaxi.com/anthropic', MINIMAX_CN_API_KEY: direct.apiKey }
+    }
+    const proxyEnv = handle && this.proxy && this.cfg.modelProxyUrl
+      ? this.modelEnv(handle, this.cfg.modelProxyUrl, secret) : {}
+    return { RES_OPTIONS: 'attempts:0', ...proxyEnv }
   }
 
   userSandbox(handle: SandboxHandle): Sandbox {
@@ -163,18 +171,15 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         if (info.sandboxId !== handle.cubeSandboxId || !info.templateId) throw Error('Unconfirmed CubeSandbox template')
         handle.meta = { cubeTemplate: info.templateId }
       }
-      const envs = this.guestEnv()
-      if (this.proxy && !this.cfg.pluginMode && this.cfg.modelProxyUrl) {
-        const secret = this.resumeStore ? (await this.keys?.getActive(handle.id))?.envd_token : undefined
-        Object.assign(envs, this.modelEnv(handle, this.cfg.modelProxyUrl, secret))
-        if (envs.MINIMAX_CN_BASE_URL) {
-          const patch = readFileSync(join(this.guestDir, 'web.patch.yml'), 'utf8')
-            .replace('provider: deepseek-official', 'provider: minimax-cn')
-            .replace('model: deepseek-v4-flash', 'model: MiniMax-M4')
-          await box.files.write('/tmp/ares-web.patch.yml', patch, { user: 'user' })
-        }
-        handle.startupMs.configure = Date.now() - allocated
+      const secret = this.cfg.modelProxyUrl && this.resumeStore ? (await this.keys?.getActive(handle.id))?.envd_token : undefined
+      const envs = this.guestEnv(handle, secret)
+      if (envs.MINIMAX_CN_BASE_URL) {
+        const patch = readFileSync(join(this.guestDir, 'web.patch.yml'), 'utf8')
+          .replace('provider: deepseek-official', 'provider: minimax-cn')
+          .replace('model: deepseek-v4-flash', 'model: MiniMax-M4')
+        await box.files.write('/tmp/ares-web.patch.yml', patch, { user: 'user' })
       }
+      if (envs.MINIMAX_CN_BASE_URL || envs.DEEPSEEK_BASE_URL) handle.startupMs.configure = Date.now() - allocated
       this.control.attach(handle, box, envs)
       this.active.set(handle, { box, close })
       return handle
@@ -274,10 +279,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         httpVersion: '1.1', retries: 0, requestTimeoutMs: 60_000,
       })
       const handle = this.buildHandle(bindingKey, record, user)
-      const envs = this.guestEnv()
-      if (this.proxy && !this.cfg.pluginMode && this.cfg.modelProxyUrl) {
-        Object.assign(envs, this.modelEnv(handle, this.cfg.modelProxyUrl, key.envd_token))
-      }
+      const envs = this.guestEnv(handle, key.envd_token)
       this.control.attachExisting(handle, box, record.dshPid, record.launchPath, envs)
       this.active.set(handle, { box, close: relay.close })
       return handle
@@ -335,10 +337,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       if (box.sandboxId !== record.cubeId) throw Error('Wrong CubeSandbox returned by connect')
       relay.attach({ sandboxId: record.cubeId, trafficAccessToken: record.traffic }, key.envd_token)
       const handle = this.buildHandle(bindingKey, record, user)
-      const envs = this.guestEnv()
-      if (this.proxy && !this.cfg.pluginMode && this.cfg.modelProxyUrl) {
-        Object.assign(envs, this.modelEnv(handle, this.cfg.modelProxyUrl, key.envd_token))
-      }
+      const envs = this.guestEnv(handle, key.envd_token)
       await this.control.rejoin(handle, box, record.dshPid, record.launchPath, envs)
       handle.startupMs = { connect: Date.now() - start }
       this.active.set(handle, { box, close: relay.close })

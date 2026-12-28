@@ -29,7 +29,7 @@ async function fixture(t: TestContext, seeded = true) {
   const env = new Environments(db, 420000)
   const state = { connects: 0, lists: 0, creates: 0, inits: 0, deletes: 0, pauses: 0, starts: 0, stops: 0,
     vm: seeded ? 'paused' : 'missing', renewals: 0, error: 0, dshPid, login: '', lastSession: '',
-    logins: 0, expireCookie: false, now: 1000, pages: 0, listError: false, omit: false, detailError: false }
+    logins: 0, expireCookie: false, now: 1000, pages: 0, listError: false, omit: false, detailError: false, patch: '' }
   const server = http.createServer((req,res) => {
     req.resume()
     res.setHeader('content-type','application/json')
@@ -85,6 +85,10 @@ async function fixture(t: TestContext, seeded = true) {
         envdToken = JSON.parse(body).accessToken
         res.writeHead(204).end()
       })
+    }
+    if (req.url?.startsWith('/files?') && req.method === 'POST') {
+      req.on('data', chunk => { state.patch += chunk })
+      return req.on('end', () => res.end(JSON.stringify([{ path: '/tmp/ares-web.patch.yml' }])))
     }
     if (req.url === '/api/workspace/create')
       return res.end(JSON.stringify({result:{ok:true,value:{workspace:{id:'ws'}}}}))
@@ -179,6 +183,26 @@ it('resumes an existing pause with a v1 manifest and sealed binding, then writes
   assert.equal(state.creates + state.deletes, 0)
   assert.equal(state.connects, 2)
   await second.shutdownAll()
+})
+
+it('configures M4 on creation only for the direct owner, without putting the key in the patch or handle', async t => {
+  const { cfg, state, user } = await fixture(t, false)
+  const directMinimax = { user, apiKey: 'direct-key-fixture' }
+  const runtime = new CubeSandboxRuntime({ ...cfg, pluginMode: false, directMinimax }, 360000, path.resolve('guest'))
+  const attach = t.mock.method(runtime.control, 'attach')
+  const owner = await runtime.create(user, { sandboxId: 'ws-owner' })
+  t.after(() => runtime.detach(owner))
+  assert.deepEqual(attach.mock.calls[0]!.arguments[2], {
+    MINIMAX_CN_BASE_URL: 'https://api.minimaxi.com/anthropic', MINIMAX_CN_API_KEY: directMinimax.apiKey,
+  })
+  assert.match(state.patch, /model: MiniMax-M4/)
+  assert.doesNotMatch(state.patch, /id: api-remotes\s+disabled: true/)
+  assert.doesNotMatch(state.patch + JSON.stringify(owner), /direct-key-fixture/)
+  state.patch = ''
+  const other = await runtime.create('other', {})
+  t.after(() => runtime.detach(other))
+  assert.equal(attach.mock.calls[1]!.arguments[2].MINIMAX_CN_API_KEY, undefined)
+  assert.equal(state.patch, '')
 })
 
 it('takes over a fresh live VM before its first archive, including when storage is down', async t => {

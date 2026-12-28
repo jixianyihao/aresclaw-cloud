@@ -38,6 +38,7 @@ export interface CubeConfig {
   template: string
   pluginMode?: boolean
   modelProxyUrl?: string
+  directMinimax?: { user: string; apiKey: string }
   allowOut?: string[]
 }
 
@@ -168,6 +169,10 @@ export function loadConfig(): AppConfig {
     if (!/^[a-z0-9.-]+$/i.test(domain)) throw Error('Invalid CubeSandbox domain')
     const pluginMode = process.env.ARES_DSH_PLUGIN_MODE === '1'
     const rawModelProxy = !pluginMode ? process.env.ARES_CUBE_MODEL_PROXY_URL?.trim() : undefined
+    const directUser = !pluginMode && process.env.ARES_CUBE_MINIMAX_DIRECT_USER?.trim()
+    const directKey = process.env.MINIMAX_CN_API_KEY?.trim()
+    if (directUser && rawModelProxy) throw Error('Direct MiniMax and ARES_CUBE_MODEL_PROXY_URL are mutually exclusive')
+    if (directUser && !directKey) throw Error('Direct MiniMax requires MINIMAX_CN_API_KEY')
     cube = {
       apiKey, domain,
       apiUrl: origin(process.env.CUBE_API_URL || 'http://ac-cube-api:3000'),
@@ -175,6 +180,7 @@ export function loadConfig(): AppConfig {
       template: process.env.CUBE_TEMPLATE || 'ac-dsh-web',
       pluginMode,
       ...(rawModelProxy ? { modelProxyUrl: origin(rawModelProxy) } : {}),
+      ...(directUser && directKey ? { directMinimax: { user: directUser, apiKey: directKey } } : {}),
       allowOut: (process.env.CUBE_ALLOW_OUT ?? '').split(',').map(v => v.trim()).filter(Boolean),
     }
   }
@@ -231,7 +237,7 @@ export function loadConfig(): AppConfig {
     upstreamModelBaseUrl: cube?.pluginMode ? undefined : process.env.DEEPSEEK_BASE_URL || (process.env.DEEPSEEK_API_KEY ? 'https://api.deepseek.com/anthropic' : undefined),
     upstreamModelApiKey: cube?.pluginMode ? undefined : process.env.DEEPSEEK_API_KEY || undefined,
     upstreamMinimaxBaseUrl: cube?.pluginMode ? undefined : process.env.MINIMAX_CN_BASE_URL || 'https://api.minimaxi.com/anthropic',
-    upstreamMinimaxApiKey: cube?.pluginMode ? undefined : process.env.MINIMAX_CN_API_KEY || process.env.MINIMAX_API_KEY || undefined,
+    upstreamMinimaxApiKey: cube?.pluginMode || cube?.directMinimax ? undefined : process.env.MINIMAX_CN_API_KEY || process.env.MINIMAX_API_KEY || undefined,
     useHostDshCredentials: mode === 'local' && process.env.ARES_USE_HOST_DSH_CREDENTIALS !== '0',
     sessionTtlMs: readInt('ARES_SESSION_TTL_MS', 12 * 3600 * 1000),
     cookieSecure,

@@ -132,6 +132,7 @@ async function main(): Promise<void> {
       if (providers.deepseek) modelProxyUrl = modelProxy.providerUrl('deepseek')
       if (providers['minimax-cn']) minimaxProxyUrl = modelProxy.providerUrl('minimax-cn')
     }
+    if (config.cube?.directMinimax) configuredProviders.push('minimax-cn')
     const templates = config.cube
       ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
           process.env.ARES_ACCOUNT_TEMPLATES)
@@ -209,7 +210,7 @@ async function main(): Promise<void> {
   const files = new Files(storage)
   const batchTemplate = process.env.E2B_BATCH_TEMPLATE
   const batchRuntime = batch && config.cube
-    ? new CubeSandboxRuntime({ ...config.cube, template: batch }, 300_000, config.guestDir, modelProxy,
+    ? new CubeSandboxRuntime({ ...config.cube, template: batch, directMinimax: undefined }, 300_000, config.guestDir, modelProxy,
         sandboxKeys, undefined, undefined, config.maxWorkspaceArchiveBytes)
     : batchTemplate && config.e2b
       ? new AliyunE2BRuntime({
