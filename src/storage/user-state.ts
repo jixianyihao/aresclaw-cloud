@@ -19,6 +19,20 @@ export interface SavedUserState {
   sessions: SessionSummary[]
 }
 
+// Workspace-scoped template options. Older deployments without profiles keep both trees.
+interface StateScope {
+  workspaceId?: string
+  profilePersist?: boolean
+  allowSkillInstall?: boolean
+}
+
+function keepPersonalPath(path: string, scope: StateScope) {
+  const root = path.split('/', 1)[0]
+  if (root === 'profiles') return scope.profilePersist !== false
+  if (root === 'skills' || root === 'agent-skills') return scope.allowSkillInstall !== false
+  return true
+}
+
 const segment = /^[a-zA-Z0-9_-]{1,128}$/
 const wsSegment = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/
 
@@ -35,10 +49,9 @@ export function userStateKey(user: string, version: string, sessionId?: string, 
       (sessionId !== undefined && !segment.test(sessionId))) {
     throw new Error('Invalid user state object path')
   }
-  if (!sessionId) return `users/${user}/profile/${version}.tar.zst`
-  return ws
-    ? `users/${user}/workspaces/${ws}/sessions/${sessionId}/${version}.tar.zst`
-    : `users/${user}/sessions/${sessionId}/${version}.tar.zst`
+  const root = ws ? `users/${user}/workspaces/${ws}` : `users/${user}`
+  const part = sessionId ? `sessions/${sessionId}` : 'profile'
+  return `${root}/${part}/${version}.tar.zst`
 }
 
 function ownsPart(user: string, ref: BlobRef, id?: string, workspaceId?: string) {
@@ -107,7 +120,7 @@ export async function reusableStateParts(
 // undefined = profile, null = discarded transient or derived state. DSH_HOME
 // stores shared content-addressed attachments outside individual session dirs.
 function partFor(path: string): string | undefined | null {
-  if (path === 'profiles' || path.startsWith('profiles/')) return undefined
+  if (/^(profiles|skills|agent-skills)(\/|$)/.test(path)) return undefined
   if (path === '.credentials.yaml' || /^storages\/session_projcache(?:\/|$)/.test(path)) return null
   if (/^attachments(?:\/|$)/.test(path)) return '_attachments'
   if (!/(?:^|\/)sessions(?:\/|$)/.test(path)) return undefined
@@ -138,17 +151,15 @@ function pack(records: Buffer[]) {
 /** Bridge-compatible path. Keep original tar metadata instead of extracting user files on the gateway. */
 export async function saveUserState(
   storage: StorageBackend, user: string, version: string, archive: Buffer, sessionPersist: boolean,
-  previous?: UserManifest | null, profilePersist = true, workspaceId?: string,
+  previous?: UserManifest | null, scope: StateScope = {},
 ): Promise<SavedUserState> {
+  const { workspaceId } = scope
   const profile: Buffer[] = []
   const parts = new Map<string, { records: Buffer[]; entries: TarEntry[] }>()
   parseTarEntries(decompressZstdAllFrames(archive), sessionPersist, (entry, record) => {
     const id = partFor(entry.path)
     if (id === undefined) {
-      // Standard profile (profilePersist=false) never persists personal profiles/ or custom skills.
-      if (profilePersist || !(entry.path === 'profiles' || entry.path.startsWith('profiles/'))) {
-        profile.push(record)
-      }
+      if (keepPersonalPath(entry.path, scope)) profile.push(record)
     } else if (sessionPersist && id !== null) {
       const part = parts.get(id) ?? { records: [], entries: [] }
       part.records.push(record)
@@ -183,8 +194,9 @@ async function verified(storage: StorageBackend, ref: BlobRef): Promise<Buffer> 
 
 export async function loadUserState(
   storage: StorageBackend, manifest: UserManifest, sessionPersist: boolean,
-  profilePersist = true, workspaceId?: string,
+  scope: StateScope = {},
 ): Promise<Buffer> {
+  const { workspaceId } = scope
   const { user, dshStateBlob, sessionBlobs } = manifest
   const records: Buffer[] = []
   const persist = sessionPersist && manifest.sessionPersist !== false
@@ -193,11 +205,11 @@ export async function loadUserState(
       throw new Error('Unexpected DSH state archive owner')
     }
     const legacy = await verified(storage, dshStateBlob)
-    if (persist && profilePersist) return legacy
+    if (persist && scope.profilePersist !== false && scope.allowSkillInstall !== false) return legacy
     parseTarEntries(decompressZstdAllFrames(legacy), false, (entry, record) => {
       const id = partFor(entry.path)
       if (id === undefined) {
-        if (profilePersist || !(entry.path === 'profiles' || entry.path.startsWith('profiles/'))) records.push(record)
+        if (keepPersonalPath(entry.path, scope)) records.push(record)
       } else if (persist && id !== null) {
         records.push(record)
       }
@@ -206,12 +218,14 @@ export async function loadUserState(
   }
 
   const read = async (ref: BlobRef, id?: string) => {
-    if (!ownsPart(user, ref, id, workspaceId)) throw new Error('Unexpected DSH state archive owner or path')
+    // Existing manifests may point to an immutable profile under the original per-user prefix.
+    const legacyProfile = !id && workspaceId && workspaceId !== user && ownsPart(user, ref)
+    if (!legacyProfile && !ownsPart(user, ref, id, workspaceId)) throw new Error('Unexpected DSH state archive owner or path')
     const archive = await verified(storage, ref)
     const part: Buffer[] = []
     parseTarEntries(decompressZstdAllFrames(archive), false, (entry, record) => {
       if (partFor(entry.path) !== id) throw new Error('Unexpected DSH state archive entry')
-      if (!profilePersist && id === undefined && (entry.path === 'profiles' || entry.path.startsWith('profiles/'))) return
+      if (id === undefined && !keepPersonalPath(entry.path, scope)) return
       part.push(record)
     })
     return part

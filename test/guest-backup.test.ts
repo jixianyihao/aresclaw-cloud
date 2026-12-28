@@ -80,6 +80,8 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
     res.writeHead(200, { 'content-type': 'application/json' }).end('{}')
     if (data.action === 'restore') {
       assert.equal(data.sessionPersist, false)
+      assert.equal(data.profilePersist, true)
+      assert.equal(data.allowSkillInstall, false)
       assert.equal(data.snapshotId, snapshotId)
     }
     if (data.action === 'snapshot' && !fail) {
@@ -101,7 +103,7 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   const h = { ...handle, serviceUrl: env.CUBE_PROXY_URL }
   const service = new GuestBackup({ getActive: async () => key }, env)
   await service.init(h, 42)
-  await service.restore(h, '42', snapshotId, false)
+  await service.restore({ ...h, profilePersist: true, allowSkillInstall: false }, '42', snapshotId, false)
   await service.start(h, 42n)
   const pendingSnapshot = service.snapshot(h, 42)
   await Promise.race([started.promise, pendingSnapshot])
@@ -158,6 +160,12 @@ with tempfile.TemporaryDirectory() as tmp:
     home.mkdir()
     g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=root / "exclude",
              start_daemon=lambda: None, user_directory=lambda p: None, private_directory=lambda p: None)
+    mounts = root / "mountinfo"
+    g["MOUNTINFO"] = mounts
+    for tree in (work, home):
+        mounts.write_bytes(b"42 41 0:42 / " + os.fsencode(tree) + b"/nested rw - tmpfs tmpfs rw\n")
+        rejects(g["check_backup_mounts"])
+    mounts.write_bytes(b"42 41 0:42 / " + os.fsencode(work) + b"-other rw - tmpfs tmpfs rw\n")
     if os.name == "nt":
         g.update(lock=lambda *args: nullcontext())
     else:
@@ -167,10 +175,10 @@ with tempfile.TemporaryDirectory() as tmp:
         (work / "dist").mkdir()
         (work / "big").replace(work / "dist" / "big")
         (work / "link").symlink_to(work / "dist", target_is_directory=True)
-        assert not list(g["large_files"](time.monotonic() + 1))
+        assert g["workspace_exclusions"](time.monotonic() + 1) == ([str(work / "dist")], [])
         (work / "dist" / "big").replace(work / "big")
-        assert list(g["large_files"](time.monotonic() + 1)) == [str(work / "big")]
-    g.update(large_files=lambda deadline: [str(work / "large-file")])
+        assert g["workspace_exclusions"](time.monotonic() + 1)[1] == [str(work / "big")]
+    g.update(workspace_exclusions=lambda deadline: ([], [str(work / "large-file")]))
     with patch("subprocess.run") as cli:
         control(request("init"))
         cmd = cli.call_args.args[0]
@@ -181,14 +189,24 @@ with tempfile.TemporaryDirectory() as tmp:
         assert cli.call_count == 1
         control(request("refresh"))
         assert not g["state"]().get("repository")
-        control(request("start"))
+        control(dict(request("start"), profilePersist=False, allowSkillInstall=False))
         control(request("refresh", "5"))
+        assert g["state"]()["profilePersist"] is False and g["state"]()["allowSkillInstall"] is False
+        g["save"](dict(epoch="5", expired=True, profilePersist=True, allowSkillInstall=False))
+        control(request("refresh", "5"))
+        assert g["state"]()["profilePersist"] is True and g["state"]()["allowSkillInstall"] is False
+        assert "skills" in g["excluded"](g["state"]()) and "agent-skills" in g["excluded"](g["state"]())
+        assert "profiles" not in g["excluded"](g["state"]())
+        skills_only = g["excluded"](dict(sessionPersist=True, profilePersist=False, allowSkillInstall=True))
+        assert "profiles" in skills_only and "skills" not in skills_only and "agent-skills" not in skills_only
+        rejects(lambda: control(dict(request("refresh", "5"), allowSkillInstall="yes")))
         rejects(lambda: control({"action": "stop", "epoch": "4"}))
         assert g["state"]()["epoch"] == "5"
         cli.return_value.stdout = json.dumps(dict(message_type="summary", snapshot_id=snapshot)).encode()
         result = control(request("snapshot", "5"))
         assert result == {"snapshotId": snapshot, "skippedLargeFiles": 1}
         cmd = cli.call_args.args[0]
+        assert "--one-file-system" not in cmd  # Cube overlayfs reports different st_dev for files.
         assert "--exclude-larger-than" in cmd and "100M" in cmd and "--host" in cmd
         assert str(home / "sessions") in cmd and str(home / ".credentials.yaml") in cmd
         assert str(home / "attachments") in cmd
@@ -198,7 +216,7 @@ with tempfile.TemporaryDirectory() as tmp:
         control(request("snapshot", "5"))
         cmd = cli.call_args.args[0]
         assert "--exclude-larger-than" not in cmd and "profiles" not in str(cmd)
-        assert any("large-file" in word for word in cmd)
+        assert cmd.count("--exclude-file") == 2
         control({"action": "stop", "epoch": "5"})
         control(request("refresh", "5"))
         assert g["state"]() == {"epoch": "5", "stopped": True}
@@ -207,6 +225,43 @@ with tempfile.TemporaryDirectory() as tmp:
         rejects(lambda: control(request("snapshot", "5")))
         rejects(lambda: control(dict(request("start", "6"), repository="http://invalid")))
         assert "fake-password" not in (root / "state").read_text()
+
+if os.name == "posix":
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        work, home = root / "project", root / "dsh"
+        home.mkdir()
+        work.mkdir()
+        for name in ("sessions", "attachments", "profiles"):
+            (home / name).mkdir()
+        managed = home / "profiles" / "package.json"
+        managed.write_text("template")
+        managed.parent.chmod(0o555)
+        def populate(config, args, deadline):
+            stage = Path(args[args.index("--target") + 1])
+            target = stage / home.relative_to("/")
+            (stage / work.relative_to("/")).mkdir(parents=True)
+            for name in ("sessions", "attachments", "profiles", "skills", "agent-skills"):
+                (target / name).mkdir(parents=True)
+                (target / name / "data").write_text("backed up")
+            (target / "settings.json").write_text("dark")
+            if config.get("link"):
+                (target / "storages").symlink_to(root, target_is_directory=True)
+        g.update(WORK=work, DSH=home, restic=populate)
+        request_restore = dict(profilePersist=False, sessionPersist=True, snapshotId=snapshot)
+        stage = tempfile.TemporaryDirectory
+        with patch("tempfile.TemporaryDirectory", side_effect=lambda **kw: stage(dir=tmp)):
+            rejects(lambda: g["restore"](dict(request_restore, link=True), 0))
+            (work / "existing").touch()
+            rejects(lambda: g["restore"](request_restore, 0))
+            (work / "existing").unlink()
+            g["restore"](request_restore, 0)
+        assert managed.read_text() == "template" and list(managed.parent.iterdir()) == [managed]
+        managed.parent.chmod(0o700)
+        assert (home / "settings.json").read_text() == "dark"
+        assert (home / "sessions" / "data").read_text() == "backed up"
+        assert (home / "attachments" / "data").read_text() == "backed up"
+        assert not (home / "skills").exists() and not (home / "agent-skills").exists()
 
 # Optional offline CLI check on Linux. It never contacts a configured service.
 if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
@@ -225,11 +280,16 @@ if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
         plugin = home / "profiles" / "web" / "node_modules" / "plugin"
         plugin.parent.mkdir(parents=True)
         plugin.write_text("preserved")
+        skills = [work / ".agents/skills/demo/node_modules/library", work / "nested/.dsh/skills/demo/dist/run",
+                  home / "agent-skills/demo/SKILL.md", home / "skills/demo/SKILL.md"]
+        for skill in skills:
+            skill.parent.mkdir(parents=True)
+            skill.write_text("installed")
         (home / ".credentials.yaml").write_text("private")
         (home / "sessions").mkdir()
         (home / "sessions" / "conversation").write_text("private")
         rules = root / "exclude"
-        rules.write_text(str(work / "**/node_modules") + "\n")
+        rules.write_text(Path("deploy/intranet/template/restic.exclude").read_text())
         g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=rules,
                  private_directory=lambda p: p.mkdir(mode=0o700, exist_ok=True))
         g["ENV"]["PATH"] = str(binary.parent) + ":" + g["ENV"]["PATH"]
@@ -252,7 +312,22 @@ if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
         assert (work / "code.txt").read_text() == "before"
         assert not (work / "node_modules").exists() and not (work / "large[1]").exists()
         assert plugin.read_text() == "preserved"
+        assert all(skill.read_text() == "installed" for skill in skills)
         assert not (home / ".credentials.yaml").exists() and not (home / "sessions").exists()
+        work.rename(root / "restored-work")
+        home.rename(root / "restored-home")
+        work.mkdir()
+        for name in ("sessions", "attachments", "profiles"):
+            (home / name).mkdir(parents=True)
+        managed = home / "profiles/package.json"
+        managed.write_text("template")
+        managed.parent.chmod(0o555)
+        with patch("tempfile.TemporaryDirectory", side_effect=lambda **kw: stage(dir=tmp)):
+            g["restore"](dict(config, profilePersist=False, snapshotId=result["snapshotId"]), deadline)
+        assert managed.read_text() == "template" and not plugin.exists()
+        managed.parent.chmod(0o700)
+        assert (work / "code.txt").read_text() == "before"
+        assert not (home / "skills").exists() and not (home / "agent-skills").exists()
 `], { encoding: 'utf8', timeout: process.env.ARES_TEST_RESTIC_BIN ? 60_000 : 10_000 })
   if (result.error && 'code' in result.error && result.error.code === 'ENOENT') return t.skip('No local Python 3')
   assert.equal(result.status, 0, result.stderr)

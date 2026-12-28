@@ -1,5 +1,2 @@
-/workspace/project/**/node_modules
-/workspace/project/**/.venv
-/workspace/project/**/__pycache__
-/workspace/project/**/target
-/workspace/project/**/dist
+# ac-backupd excludes generated dependency and build directories during its scan.
+# Avoid broad rules such as **/dist here. Installed Skills can depend on these files.

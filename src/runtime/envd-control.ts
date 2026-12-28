@@ -12,6 +12,34 @@ const DSH = '/opt/dsh/node_modules/.bin/dsh'
 const guest = { user: 'user', cwd: '/workspace/project' } as const
 const cleanEnv = '/usr/bin/setpriv --no-new-privs /usr/bin/env -i HOME=/home/user PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8'
 
+// Keep the original DSH lookup path while storing user Skills inside the archived
+// DSH_HOME. Older VMs reach this on their next checkpoint without restarting DSH.
+function prepareAgentSkills(handle: SandboxHandle) {
+  if (!handle.user || handle.provider !== 'cubesandbox' || handle.allowSkillInstall === false) return ''
+  return `
+skills=/home/user/.agents/skills
+saved=/home/user/.dsh-cloud/agent-skills
+test ! -L /home/user/.agents
+test ! -L /home/user/.dsh-cloud
+test ! -L "$saved"
+if [ -L "$skills" ]; then
+  test "$(readlink "$skills")" = "$saved"
+  test -d "$saved"
+else
+  mkdir -p /home/user/.agents
+  if [ -e "$skills" ]; then
+    test -d "$skills"
+    if [ -d "$saved" ]; then
+      rmdir "$skills" # Only an empty template directory may be replaced.
+    else
+      mv -T "$skills" "$saved"
+    fi
+  fi
+  mkdir -p "$saved"
+  ln -sT "$saved" "$skills"
+fi`
+}
+
 interface Ready {
   ready: true
   dshPid: number
@@ -95,6 +123,7 @@ export class EnvdControl implements GuestControl {
     const cmd = [
       'set -eu',
       'umask 077',
+      prepareAgentSkills(handle),
       `ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true)`,
       `if [ -z "$ip" ]; then ip=$(${NODE} -e 'console.log(Object.values(require("os").networkInterfaces()).flat().find(x => x.family==="IPv4" && !x.internal)?.address || "")'); fi`,
       'test -n "$ip"',
@@ -174,9 +203,11 @@ ARES_STOP`, { ...guest, timeoutMs: 15_000 })
   }
 
   // Send a short-lived program through envd. No resident archive process or user code in its arguments.
-  private async execute(handle: SandboxHandle, action: string): Promise<string> {
+  private async execute(handle: SandboxHandle, action: string, prepare = ''): Promise<string> {
     const { sandbox } = this.instance(handle)
-    const cmd = `umask 077
+    const cmd = `set -eu
+umask 077
+${prepare}
 exec ${cleanEnv} ${NODE} --use-system-ca --input-type=module - <<'ARES_ARCHIVE'
 ${this.archiveModule}
 ${action}
@@ -191,7 +222,8 @@ ARES_ARCHIVE`
 
   async fingerprint(handle: SandboxHandle) {
     const result = await this.execute(handle,
-      "console.log(JSON.stringify(await fingerprint('/workspace/project', '/home/user/.dsh-cloud')))")
+      "console.log(JSON.stringify(await fingerprint('/workspace/project', '/home/user/.dsh-cloud')))",
+      prepareAgentSkills(handle))
     const value = JSON.parse(result)
     if (!/^[a-f0-9]{64}$/.test(value.fingerprint) || !Number.isSafeInteger(value.workEntries) ||
         !Number.isSafeInteger(value.dshEntries)) throw new Error('Invalid archive fingerprint')
@@ -244,10 +276,11 @@ ARES_ARCHIVE`
     this.checkSize(target, data.length)
     const file = '/tmp/ares-restore-' + randomBytes(16).toString('hex')
     const dir = target === 'workspace' ? handle.workDir : handle.dshHome
+    const preserveProfiles = target === 'dsh-state' && handle.profilePersist === false
     try {
       await instance.sandbox.files.write(file, new Uint8Array(data), { user: guest.user, requestTimeoutMs: 60_000 })
       await this.execute(handle,
-        `await importTarZstd(fs.createReadStream('${file}'), '${dir}', ${clean}, ${this.maxArchiveBytes})`)
+        `await importTarZstd(fs.createReadStream('${file}'), '${dir}', ${clean}, ${this.maxArchiveBytes}, { preserveProfiles: ${preserveProfiles} })`)
     } finally {
       await instance.sandbox.files.remove(file, { user: guest.user }).catch(() => {})
     }

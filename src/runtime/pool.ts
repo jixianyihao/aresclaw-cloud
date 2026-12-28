@@ -43,6 +43,13 @@ export function userManifestKey(user: string, workspaceId?: string): string {
   return `users/${user}/manifest.json`
 }
 
+function applyProfile(handle: SandboxHandle, profile?: SandboxProfile) {
+  if (!profile) return
+  handle.profileCode = profile.code
+  handle.profilePersist = profile.profilePersist
+  handle.allowSkillInstall = profile.allowSkillInstall
+}
+
 /**
  * Core sandbox lifecycle state machine (open / sync / pause / stop / destroy).
  * Delegates hot-route caching & DSH cookie handshakes to `SandboxRouteCoordinator`,
@@ -553,10 +560,7 @@ export class AccountSandboxPool {
     const handle = await this.runtime.attachRunning(workspaceId, opts.expectedId ?? row?.sandboxId ?? undefined, user)
     if (!handle) return null
     const profile = await this.resolveProfile(user, row?.profileCode)
-    if (profile) {
-      handle.profileCode = profile.code
-      handle.profilePersist = profile.profilePersist
-    }
+    applyProfile(handle, profile)
     let run: WorkspaceRun | undefined
     if (this.workspaces && owner && row) {
       const claimed = await this.workspaces.claim(workspaceId, owner.holder, undefined, {
@@ -707,10 +711,7 @@ export class AccountSandboxPool {
     if (!this.runtime.attachRunning || (this.workspaces && preRow?.state !== 'running')) return null
     const attached = await this.runtime.attachRunning(workspaceId, expectedRunningId ?? preRow?.sandboxId ?? undefined, user)
     if (!attached) return null
-    if (profile) {
-      attached.profileCode = profile.code
-      attached.profilePersist = profile.profilePersist
-    }
+    applyProfile(attached, profile)
     const launch = await this.control.startDshAndWait(attached)
     let attachedRun: WorkspaceRun | undefined
     if (this.workspaces && owner && preRow) {
@@ -843,10 +844,7 @@ export class AccountSandboxPool {
       ...(workspaceId !== user ? { workspaceId } : {}),
     }).catch(releaseOnFailure)
 
-    if (profile) {
-      handle.profileCode = profile.code
-      handle.profilePersist = profile.profilePersist
-    }
+    applyProfile(handle, profile)
     if (workspaceId !== user) handle.workspaceId = workspaceId
     const elapsed: Record<string, number> = { ...handle.startupMs }
     if (!running) elapsed.manifest = manifestRead - began
@@ -886,26 +884,7 @@ export class AccountSandboxPool {
     }
 
     try {
-      const restored = await run?.restore(handle)
-      const profilePersist = profile ? profile.profilePersist : true
-      if (manifest) {
-        if (run?.row.backupEnabled && manifest.guestSnapshot && !restored)
-          throw Error('workspace-snapshot-unavailable')
-        const importWorkspace = !restored && (!run || run.row.backupEnabled) && !isEmptyWorkspace(manifest.workspaceBlob)
-        const [wsBuf, dshBuf] = await Promise.all([
-          importWorkspace ? this.readWorkspace(manifest, user) : null,
-          loadUserState(this.storage, manifest, run?.row.sessionPersist ?? true, profilePersist, workspaceId),
-        ])
-        const verified = this.clock()
-        elapsed.readAndVerify = verified - connected
-        const imports = await Promise.allSettled([
-          wsBuf ? this.control.importArchive(handle, 'workspace', wsBuf, true) : undefined,
-          this.control.importArchive(handle, 'dsh-state', dshBuf, true),
-        ])
-        for (const result of imports) if (result.status === 'rejected') throw result.reason
-        elapsed.import = this.clock() - verified
-        this.emit(workspaceId, 'state-restored', `rev=${manifest.revision}`)
-      }
+      Object.assign(elapsed, await this.restoreState(entry, manifest))
 
       await owner?.check()
       const starting = this.clock()
@@ -948,6 +927,35 @@ export class AccountSandboxPool {
       this.onSandboxDestroyed?.(handle)
       throw err
     }
+  }
+
+  private async restoreState(entry: ActiveEntry, manifest: UserManifest | null) {
+    const { handle, run, workspaceId } = entry
+    const started = this.clock()
+    const restored = await run?.restore(handle)
+    const row = run?.row
+    // Restic already restored both trees. Only a live checkpoint tied to this
+    // snapshot can have newer DSH data. Never overwrite a newer guest snapshot.
+    if (restored && (row?.lastSnapshotId !== manifest?.guestSnapshot ||
+        (manifest?.reason !== 'periodic' && manifest?.reason !== 'manual'))) {
+      this.emit(workspaceId, 'state-restored', 'restic')
+      return { import: this.clock() - started }
+    }
+    if (!manifest) return {}
+    if (row?.backupEnabled && manifest.guestSnapshot && !restored) throw Error('workspace-snapshot-unavailable')
+    const importFiles = !restored && row?.backupEnabled !== false && !isEmptyWorkspace(manifest.workspaceBlob)
+    const [files, state] = await Promise.all([
+      importFiles ? this.readWorkspace(manifest, handle.user) : null,
+      loadUserState(this.storage, manifest, row?.sessionPersist ?? true, handle),
+    ])
+    const verified = this.clock()
+    const imports = await Promise.allSettled([
+      files ? this.control.importArchive(handle, 'workspace', files, true) : undefined,
+      this.control.importArchive(handle, 'dsh-state', state, true),
+    ])
+    for (const result of imports) if (result.status === 'rejected') throw result.reason
+    this.emit(workspaceId, 'state-restored', `rev=${manifest.revision}`)
+    return { readAndVerify: verified - started, import: this.clock() - verified }
   }
 
   // ---- Sync, Pause & Destroy ----
@@ -993,6 +1001,10 @@ export class AccountSandboxPool {
     const guestSnapshot = await entry.run?.snapshot(entry.handle, reason === 'periodic')
     if (entry.run && fp.oversizedFiles?.length) {
       entry.run.skippedLargeFiles = Math.max(entry.run.skippedLargeFiles, fp.oversizedFiles.length)
+    }
+    // A paused VM can expire later without another sync. Keep the live copy on incomplete backup.
+    if (mode !== 'live' && entry.run?.row.backupEnabled && entry.run.skippedLargeFiles > 0) {
+      throw Error('workspace-backup-incomplete-large-files')
     }
     const updatedAt = this.clock()
     const profilePersist = entry.profile ? entry.profile.profilePersist : (entry.handle.profilePersist ?? true)

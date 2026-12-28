@@ -122,7 +122,7 @@ export class GuestBackup {
     epoch: Epoch,
     sessionPersist = true,
     snapshotId?: string,
-    profilePersist = handle.profilePersist ?? true,
+    profilePersist = handle.profilePersist,
   ) {
     const workspaceId = handle.workspaceId ?? handle.user
     const key = await this.keys.getActive(handle.id)
@@ -148,7 +148,8 @@ export class GuestBackup {
       repository,
       password,
       sessionPersist,
-      ...(profilePersist === false ? { profilePersist: false } : {}),
+      profilePersist,
+      allowSkillInstall: handle.allowSkillInstall,
       ...(jitterSec !== undefined ? { jitterSec } : {}),
       snapshotId,
     })

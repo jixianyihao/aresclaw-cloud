@@ -98,6 +98,36 @@ it('keeps disabled sessions out of storage, summaries and legacy restores, and f
   assert.deepEqual(await loadUserState(storage, legacy, false), profile)
 })
 
+it('isolates personal settings and Skills by sandbox, including restores from the old profile prefix', async t => {
+  const { storage, home } = await fixture(t)
+  const skills = ['skills/a/SKILL.md', 'agent-skills/b/SKILL.md']
+  for (const file of [...skills, 'cordis.patch.yml']) {
+    await mkdir(dirname(join(home, file)), { recursive: true })
+    await writeFile(join(home, file), file)
+  }
+  const archive = await packDirToTarZst(home)
+  const developer = { workspaceId: 'ws-dev', profilePersist: true, allowSkillInstall: true }
+  const managed = { ...developer, profilePersist: false, allowSkillInstall: false }
+  const saved = await saveUserState(storage, 'u', 'one', archive, true, null, developer)
+  assert.equal(saved.dshStateBlob.key, 'users/u/workspaces/ws-dev/profile/one.tar.zst')
+  const manifest: UserManifest = {
+    ...saved, schemaVersion: 1, user: 'u', revision: 1, updatedAt: 1, reason: 'manual',
+    workspaceBlob: emptyWorkspaceRef(), indexBlob: saved.dshStateBlob,
+  }
+  const restored = await loadUserState(storage, manifest, true, developer)
+  for (const file of skills) assert.equal(extractFileFromTarZst(restored, file)?.toString(), file)
+  await assert.rejects(loadUserState(storage, manifest, true, { workspaceId: 'ws-other' }), /owner or path/)
+  const prior = await storage.put('users/u/profile/one.tar.zst', (await storage.get(saved.dshStateBlob.key))!)
+  assert.deepEqual(await loadUserState(storage, { ...manifest, dshStateBlob: prior }, true, developer), restored)
+  const limited = await saveUserState(storage, 'u', 'two', archive, true, null, managed)
+  const filtered = await loadUserState(storage, manifest, true, managed)
+  for (const data of [filtered, (await storage.get(limited.dshStateBlob.key))!]) {
+    for (const file of [...skills, plugin, '.credentials.yaml']) assert.equal(extractFileFromTarZst(data, file), null)
+    assert.ok(extractFileFromTarZst(data, 'cordis.patch.yml'))
+  }
+  assert.ok(extractFileFromTarZst(filtered, journal))
+})
+
 it('guest export produces the same part boundaries and excludes large workspace files and caches', async t => {
   const { root, home, work } = await fixture(t)
   for (const enabled of [false, true]) {

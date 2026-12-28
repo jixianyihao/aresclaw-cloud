@@ -19,9 +19,12 @@ CACHE = Path("/tmp/restic-cache")
 WORK = Path("/workspace/project")
 DSH = Path("/home/user/.dsh-cloud")
 EXCLUDES = Path("/etc/aresclaw/restic.exclude")
+MOUNTINFO = Path("/proc/self/mountinfo")
 HELPER = "/usr/local/bin/ac-backupd"
 ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "GOMAXPROCS": "2"}
 IGNORE = {"node_modules", ".venv", "__pycache__", "target", "dist"}
+PROJECT_SKILL = re.compile(r"/\.(?:agents|dsh)/skills(?:/|$)")
+PROFILE_FLAGS = ("profilePersist", "allowSkillInstall")
 SNAPSHOT = re.compile("[0-9a-f]{64}")
 INTERVAL = 45
 FLUSH_SECONDS = 3.8
@@ -83,8 +86,9 @@ def validate(request):
     if request["action"] == "stop":
         return
     check(request["password"] and type(request["sessionPersist"]) is bool)
-    if "profilePersist" in request:
-        check(type(request["profilePersist"]) is bool)
+    for field in PROFILE_FLAGS:
+        if field in request:
+            check(type(request[field]) is bool)
     if "jitterSec" in request:
         check(type(request["jitterSec"]) is int and 0 <= request["jitterSec"] <= 60)
     url = request["repository"]
@@ -115,6 +119,8 @@ def excluded(config):
         paths.extend(["sessions", "attachments"])
     if config.get("profilePersist", True) is False:
         paths.append("profiles")
+    if not config.get("allowSkillInstall", config.get("profilePersist", True)):
+        paths.extend(["skills", "agent-skills"])
     return paths
 
 
@@ -123,9 +129,9 @@ def restore(config, deadline):
     check(SNAPSHOT.fullmatch(snapshot))
     for root in (WORK, DSH):
         user_directory(root)
-        check(not any(root.iterdir()))
-    # Restore before DSH or any user code starts. Do not merge into a live tree
-    # or let a stored symlink direct writes into the existing guest filesystem.
+    check(not any(WORK.iterdir()))
+    # Standard images already contain a read-only profile and empty data directories.
+    # Stage the entire restore away from those directories before exposing any files.
     with tempfile.TemporaryDirectory(dir="/", prefix=".ac-restore-") as tmp:
         restic(config, ["restore", snapshot, "--target", tmp, "--include", str(WORK),
                         "--include", str(DSH)], deadline)
@@ -135,44 +141,83 @@ def restore(config, deadline):
             directory.chmod(0o700)
         for i, path in enumerate(excluded(config)):
             item = staged[1] / path
-            check(item.parent.resolve().is_relative_to(staged[1]))
+            check(item.parent.resolve() == item.parent)
             if item.is_symlink() or item.exists():
                 item.rename(Path(tmp) / ("discard-" + str(i)))
-        for directory, target in zip(staged, (WORK, DSH)):
-            directory.replace(target)  # only succeeds if the destination is empty
+        entries = list(staged[1].iterdir())
+        for item in entries:
+            target = DSH / item.name
+            check(not target.is_symlink() and not item.is_symlink())
+            if target.exists():
+                check(item.name in ("sessions", "attachments", "storages"))
+                user_directory(target)
+                check(not any(target.iterdir()))
+        staged[0].replace(WORK)
+        for item in entries:
+            item.replace(DSH / item.name)
 
 
-def large_files(deadline):
-    # fwalk never follows user symlinks. Ignore dependency trees before stat.
+def workspace_exclusions(deadline):
+    # Use the existing scan to skip build trees, except dependencies shipped by Skills.
+    ignored, large = [], []
     for folder, dirs, files, fd in os.fwalk(WORK, follow_symlinks=False):
         remaining(deadline)
-        dirs[:] = [name for name in dirs if name not in IGNORE]
+        if not PROJECT_SKILL.search(folder):
+            ignored.extend(os.path.join(folder, name) for name in dirs if name in IGNORE)
+            dirs[:] = [name for name in dirs if name not in IGNORE]
         for name in files:
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
             if stat.S_ISREG(info.st_mode) and info.st_size > 100 * 1024 * 1024:
-                yield os.path.join(folder, name)
+                large.append(os.path.join(folder, name))
+    return ignored, large
+
+
+def backup_paths(config, args, paths, deadline):
+    # Large projects can exceed argv limits. Restic expands environment variables
+    # and strips whitespace in pattern files, so pass exceptional names literally.
+    if not paths:
+        return restic(config, [*args, str(WORK), str(DSH)], deadline)
+    with tempfile.NamedTemporaryFile(dir=RUN, mode="w", encoding="utf-8", errors="surrogateescape") as rules:
+        for path in paths:
+            pattern = re.sub(r"([\\*?\[])", r"\\\1", path)
+            if "$" in path or "\n" in path or "\r" in path or path.rstrip() != path:
+                args.extend(["--exclude", pattern])
+            else:
+                rules.write(pattern + "\n")
+        rules.flush()
+        return restic(config, [*args, "--exclude-file", rules.name, str(WORK), str(DSH)], deadline)
+
+
+def check_backup_mounts():
+    # On Cube overlayfs st_dev differs between directories and regular files.
+    # Restic --one-file-system would silently save only the directory tree.
+    # Check actual mount points instead. Both fixed roots have no escaped bytes.
+    prefixes = tuple(os.fsencode(root) + b"/" for root in (WORK, DSH))
+    with MOUNTINFO.open("rb") as mounts:
+        for line in mounts:
+            check(not line.split(b" ", 5)[4].startswith(prefixes))
 
 
 def backup(config, deadline, forced):
     for root in (WORK, DSH):
         user_directory(root)
-    args = ["backup", "--host", "workspace", "--one-file-system", "--no-scan", "--exclude-file", str(EXCLUDES)]
+    check_backup_mounts()
+    args = ["backup", "--host", "workspace", "--no-scan", "--exclude-file", str(EXCLUDES)]
     if not forced:
         args.append("--skip-if-unchanged")
-    for path in excluded(config):
+    exclusions = excluded(config)
+    for path in exclusions:
         args.extend(["--exclude", str(DSH / path)])
-    large = list(large_files(deadline))
-    # A global size filter would silently drop large personal plugin binaries.
-    # Use literal workspace exclusions whenever profiles are persisted and present.
-    if config.get("profilePersist", True) and (DSH / "profiles").exists():
-        for path in large:
-            args.extend(["--exclude", re.sub(r"([\\*?\[])", r"\\\1", path)])
+    ignored, large = workspace_exclusions(deadline)
+    # A global size filter would silently drop large personal plugin or Skill binaries.
+    if any(name not in exclusions and (DSH / name).exists() for name in ("profiles", "skills", "agent-skills")):
+        ignored.extend(large)
     else:
         args.extend(["--exclude-larger-than", "100M"])
-    output = restic(config, [*args, str(WORK), str(DSH)], deadline)
+    output = backup_paths(config, args, ignored, deadline)
     summary = json.loads(output.splitlines()[-1])
     snapshot = summary.get("snapshot_id")
     check(summary["message_type"] == "summary" and
@@ -231,7 +276,8 @@ def daemon():
             if not config.get("repository"):
                 return
             if config["expires"] <= time.time():
-                save({"epoch": config["epoch"], "expired": True})
+                policy = {key: config[key] for key in PROFILE_FLAGS if key in config}
+                save({"epoch": config["epoch"], "expired": True, **policy})
                 return
         if time.monotonic() >= next_run:
             try:
@@ -269,10 +315,14 @@ def control(request):
         if action == "stop":
             save({"epoch": epoch, "stopped": True})
         elif action in ("start", "refresh"):
-            if action == "refresh" and not (current.get("repository") or current.get("expired")):
-                # A racing heartbeat cannot re-enable a stopped daemon or back
-                # up an empty guest during init/restore.
-                return {}
+            if action == "refresh":
+                # A racing heartbeat cannot re-enable a stopped daemon, back up
+                # an empty guest, or loosen a policy it does not know about.
+                if not (current.get("repository") or current.get("expired")):
+                    return {}
+                for key in PROFILE_FLAGS:
+                    if key in current:
+                        request.setdefault(key, current[key])
             start_daemon()
             save(request)
             return {}

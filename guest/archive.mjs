@@ -10,10 +10,12 @@ import { pipeline } from 'node:stream/promises'
 import { createZstdCompress, createZstdDecompress } from 'node:zlib'
 
 // The same filter controls periodic sync and the exact list passed to tar.
-// A dependency inside profiles can itself be named "tmp" or "cache".
+// A Skill or plugin can ship dependencies named "tmp", "cache", or "dist".
 const workspaceLimit = 100 * 1024 * 1024
+const personalData = /^(?:profiles|skills|agent-skills)(?:\/|$)/
+const projectSkills = /(?:^|\/)\.(?:agents|dsh)\/skills(?:\/|$)/
 function shouldExclude(relPath, isWorkspace) {
-  if (!isWorkspace && (relPath === 'profiles' || relPath.startsWith('profiles/'))) return false
+  if (isWorkspace ? projectSkills.test(relPath) : personalData.test(relPath)) return false
   const name = path.basename(relPath)
   if (name.endsWith('.sock') || name.endsWith('.pid')) return true
   if (isWorkspace) return ['node_modules', '.venv', '__pycache__', 'target', 'dist', '.cache', '.npm', '.pnpm-store'].includes(name)
@@ -135,7 +137,7 @@ export async function exportStateParts(dir, dshHome, sessionPersist, maxArchiveB
     let id
     if (rel === 'attachments' || rel.startsWith('attachments/')) {
       id = '_attachments'
-    } else if (!rel.startsWith('profiles/') && /(?:^|\/)sessions(?:\/|$)/.test(rel)) {
+    } else if (!personalData.test(rel) && /(?:^|\/)sessions(?:\/|$)/.test(rel)) {
       if (!sessionPersist) continue
       id = rel.match(/(?:^|\/)sessions\/[^/]+\/([^/]+)\//)?.[1]
       if (!id) continue
@@ -198,7 +200,14 @@ function normalizeRelEntry(rawPath) {
   return normalized
 }
 
-async function validateTarFile(tarPath, destDir) {
+async function validateTarFile(tarPath, destDir, preserveProfiles) {
+  // The managed image owns profiles/. Validate entries and link destinations
+  // before clearing any user files, including when restoring a legacy archive.
+  function checkProfilePath(relative) {
+    if (preserveProfiles && /^profiles(?:[\\/]|$)/.test(relative)) {
+      throw new Error('Archive cannot reference managed profiles')
+    }
+  }
   const fd = await fsp.open(tarPath, 'r')
   try {
     const header = Buffer.alloc(512)
@@ -255,6 +264,7 @@ async function validateTarFile(tarPath, destDir) {
 
       if (name !== '.' && name !== './') {
         const rel = normalizeRelEntry(name)
+        checkProfilePath(rel)
         if (typeFlag === '3' || typeFlag === '4' || typeFlag === '6') {
           throw new Error(`Unsafe tar entry type (${typeFlag}) rejected: ${rel}`)
         }
@@ -265,6 +275,7 @@ async function validateTarFile(tarPath, destDir) {
           const baseDir = typeFlag === '2' ? path.dirname(path.join(destDir, rel)) : destDir
           const resolved = path.resolve(baseDir, link)
           const relCheck = path.relative(destDir, resolved)
+          checkProfilePath(relCheck)
           if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
             throw new Error(`Escaping link target rejected: ${rel} -> ${link}`)
           }
@@ -277,14 +288,15 @@ async function validateTarFile(tarPath, destDir) {
   }
 }
 
-async function clearDirectoryContents(dir) {
+async function clearDirectoryContents(dir, preserveProfiles) {
   const entries = await fsp.readdir(dir)
   for (const name of entries) {
+    if (preserveProfiles && name === 'profiles') continue
     await fsp.rm(path.join(dir, name), { recursive: true, force: true })
   }
 }
 
-export async function importTarZstd(req, destDir, clean, maxArchiveBytes) {
+export async function importTarZstd(req, destDir, clean, maxArchiveBytes, { preserveProfiles = false } = {}) {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ares-import-'))
   const tarPath = path.join(tmpDir, 'archive.tar')
   try {
@@ -298,10 +310,10 @@ export async function importTarZstd(req, destDir, clean, maxArchiveBytes) {
       }
     })
     await pipeline(req, zstd, fileOut)
-    await validateTarFile(tarPath, destDir)
+    await validateTarFile(tarPath, destDir, preserveProfiles)
 
     await fsp.mkdir(destDir, { recursive: true, mode: 0o700 })
-    if (clean) await clearDirectoryContents(destDir)
+    if (clean) await clearDirectoryContents(destDir, preserveProfiles)
 
     const tarProc = spawn('tar', ['-xf', tarPath, '-C', destDir], {
       env: { ...process.env, COPYFILE_DISABLE: '1' },

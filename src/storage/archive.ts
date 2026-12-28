@@ -455,7 +455,7 @@ export function parseDshSessions(entries: TarEntry[]): SessionSummary[] {
   const byId = new Map<string, SessionSummary>()
 
   for (const entry of entries) {
-    if (entry.type !== 'file' || !entry.data || entry.path.startsWith('profiles/')) continue
+    if (entry.type !== 'file' || !entry.data || /^(profiles|skills|agent-skills)\//.test(entry.path)) continue
     const match = entry.path.match(/(?:^|\/)sessions\/[^/]+\/([^/]+)\/session\.v\d+\.jsonl(\.zstd)?$/)
     if (!match) continue
     const fallbackId = match[1]!

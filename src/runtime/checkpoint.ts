@@ -61,8 +61,14 @@ export async function buildCheckpoint(input: CheckpointInput) {
       const ref = await storage.put(`${revPrefix}/dsh-state.tar.zst`, data)
       return { ref, sessions, sessionBlobs: [] }
     }
-    const saved = await control.uploadUserState?.(handle, storage, revPrefix, policy.sessionPersist, prevManifest, profilePersist) ??
-      await saveUserState(storage, user, revPrefix, await control.exportArchive(handle, 'dsh-state'), policy.sessionPersist, prevManifest, profilePersist, workspaceId)
+    // Direct uploads contain the whole profile. Filter managed paths before publishing.
+    const direct = profilePersist && handle.allowSkillInstall !== false
+      ? await control.uploadUserState?.(handle, storage, revPrefix, policy.sessionPersist, prevManifest, profilePersist)
+      : undefined
+    const saved = direct ?? await saveUserState(
+      storage, user, revPrefix, await control.exportArchive(handle, 'dsh-state'), policy.sessionPersist,
+      prevManifest, { workspaceId, profilePersist, allowSkillInstall: handle.allowSkillInstall },
+    )
     if (!policy.sessionPersist && (saved.sessionBlobs.length || saved.sessions.length)) {
       throw new Error('Unexpected session data with session persistence disabled')
     }

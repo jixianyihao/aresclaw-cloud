@@ -32,7 +32,7 @@ async function fixture(t: TestContext, withGuest = true) {
   const session = { activeCount: 1, lastActiveAt: Date.now() }
   const state = {
     now: session.lastActiveAt, creates: 0, connects: 0, snapshots: 0, destroys: 0,
-    failBackup: false, capacity: true, canPause: true, busy: false, failExtendOnce: false,
+    failBackup: false, skippedLargeFiles: 0, capacity: true, canPause: true, busy: false, failExtendOnce: false,
   }
   const events: string[] = []
   const server = createServer(async (req, res) => {
@@ -116,7 +116,7 @@ async function fixture(t: TestContext, withGuest = true) {
       const snapshotId = (++state.snapshots).toString(16).padStart(64, '0')
       // The restic proxy records the snapshot before acknowledging the guest.
       await workspaces.update(handle.user, Number(epoch), { lastSnapshotId: snapshotId })
-      return { snapshotId, skippedLargeFiles: 2 }
+      return { snapshotId, skippedLargeFiles: state.skippedLargeFiles }
     },
     async restore(_handle, _epoch, snapshotId) { events.push('restore-' + snapshotId) },
   }
@@ -459,6 +459,7 @@ it('forces a fresh guest snapshot before kill, aborts on failure and restores th
   const { pool, change, state, events, activeRuns, workspaces } = await fixture(t)
   await change('kill')
   const original = await pool.wake(user)
+  state.skippedLargeFiles = 2
   await pool.sync(user)
   assert.equal(pool.getStatus(user).skippedLargeFiles, 2)
   const first = (await workspaces.get(user))?.lastSnapshotId
@@ -470,6 +471,10 @@ it('forces a fresh guest snapshot before kill, aborts on failure and restores th
   assert.equal((await activeRuns()).length, 1)
   assert.equal((await workspaces.get(user))?.lastSnapshotId, first)
   state.failBackup = false
+  await assert.rejects(pool.sleep(user), /workspace-backup-incomplete-large-files/)
+  assert.equal(state.destroys, 0)
+  assert.equal(pool.getStatus(user).state, 'running')
+  state.skippedLargeFiles = 0
   state.now += 1_800_000
   await pool.tick()
   assert.equal(state.destroys, 1)
@@ -481,6 +486,26 @@ it('forces a fresh guest snapshot before kill, aborts on failure and restores th
   assert.notEqual((await pool.wake(user)).handle.id, original.handle.id)
   assert.ok(events.includes('restore-' + final.lastSnapshotId))
   assert.equal(events.filter(event => event === 'init').length, 1)
+})
+
+it('does not overwrite a complete Restic restore with an older DSH export', async t => {
+  const { pool, change, storage, runtime, workspaces } = await fixture(t)
+  await change('kill')
+  await pool.wake(user)
+  const initial = await pool.sync(user)
+  const final = await pool.sleep(user)
+  assert.ok(initial?.guestSnapshot && final?.guestSnapshot)
+  assert.notEqual(initial.guestSnapshot, final.guestSnapshot)
+  const imports = t.mock.method(runtime.control, 'importArchive')
+  await pool.wake(user)
+  assert.equal(imports.mock.callCount(), 0)
+  await pool.sleep(user)
+  const latest = (await workspaces.get(user))!.lastSnapshotId
+  // A crash between the guest snapshot and manifest publication leaves an older export.
+  await storage.putJson(userManifestKey(user), initial)
+  await pool.wake(user)
+  assert.equal((await workspaces.get(user))!.lastSnapshotId, latest)
+  assert.equal(imports.mock.callCount(), 0)
 })
 
 it('retires ephemeral workspaces and releases their quota at turn completion without backing up files', async t => {

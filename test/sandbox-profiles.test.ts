@@ -56,7 +56,8 @@ it('enforces profile_persist=false on saveUserState and loadUserState for standa
   const storage = new LocalFsStorage(join(dir, 'store'))
 
   // Standard profile (profilePersist=false): profiles/ is stripped, sessions/ and attachments/ are kept under workspace path!
-  const savedStd = await saveUserState(storage, 'alice', 'rev01', archive, true, null, false, 'ws-proj1')
+  const standard = { profilePersist: false, allowSkillInstall: false, workspaceId: 'ws-proj1' }
+  const savedStd = await saveUserState(storage, 'alice', 'rev01', archive, true, null, standard)
   assert.ok(savedStd.sessionBlobs.some(b => b.key.startsWith('users/alice/workspaces/ws-proj1/sessions/sess1/')))
   const stdManifest = {
     schemaVersion: 1 as const, user: 'alice', revision: 1, updatedAt: 2000, reason: 'manual' as const,
@@ -64,18 +65,19 @@ it('enforces profile_persist=false on saveUserState and loadUserState for standa
     dshStateBlob: savedStd.dshStateBlob, sessionBlobs: savedStd.sessionBlobs, sessionPersist: true,
     indexBlob: await storage.putJson('users/alice/workspaces/ws-proj1/revs/rev01/index.json', { revision: 1, updatedAt: 2000, files: [], sessions: savedStd.sessions }),
   }
-  const restoredStd = await loadUserState(storage, stdManifest, true, false, 'ws-proj1')
+  const restoredStd = await loadUserState(storage, stdManifest, true, standard)
   const stdPaths = parseTarEntries(decompressZstdAllFrames(restoredStd), false).map(e => e.path)
   assert.equal(stdPaths.some(p => p.startsWith('profiles/')), false)
   assert.equal(stdPaths.some(p => p.includes('sessions/proj1/sess1/meta.json')), true)
   assert.equal(stdPaths.some(p => p.includes('attachments/input.bin')), true)
 
   // Developer profile (profilePersist=true): profiles/ IS preserved and restored!
-  const savedDev = await saveUserState(storage, 'alice', 'rev02', archive, true, null, true, 'ws-dev1')
+  const developer = { profilePersist: true, allowSkillInstall: true, workspaceId: 'ws-dev1' }
+  const savedDev = await saveUserState(storage, 'alice', 'rev02', archive, true, null, developer)
   const devManifest = {
     ...stdManifest, dshStateBlob: savedDev.dshStateBlob, sessionBlobs: savedDev.sessionBlobs,
   }
-  const restoredDev = await loadUserState(storage, devManifest, true, true, 'ws-dev1')
+  const restoredDev = await loadUserState(storage, devManifest, true, developer)
   const devPaths = parseTarEntries(decompressZstdAllFrames(restoredDev), false).map(e => e.path)
   assert.equal(devPaths.some(p => p.includes('profiles/web/skills/custom.js')), true)
   assert.equal(devPaths.some(p => p.includes('sessions/proj1/sess1/meta.json')), true)
@@ -471,7 +473,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (home / "profiles").mkdir(parents=True)
     g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=root / "exclude",
              start_daemon=lambda: None, user_directory=lambda p: None, private_directory=lambda p: None,
-             large_files=lambda deadline: [])
+             check_backup_mounts=lambda: None,
+             workspace_exclusions=lambda deadline: ([], []))
     if os.name == "nt":
         g.update(lock=lambda *args: nullcontext())
     with patch("subprocess.run") as cli:

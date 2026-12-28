@@ -33,6 +33,7 @@ export interface SandboxHandle {
   workspaceId?: string
   profileCode?: string
   profilePersist?: boolean
+  allowSkillInstall?: boolean
   provider: SandboxProvider
   serviceUrl: string
   serviceToken: string
