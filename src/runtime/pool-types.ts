@@ -3,9 +3,9 @@ import type { GatewayCache } from '../storage/redis.js'
 import type { NativePolicy } from '../agent/native.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import type { BusinessTemplates, SandboxProfile } from '../agent/templates.js'
-import type { Workspaces } from '../agent/workspaces.js'
+import type { Sandboxes } from '../agent/sandboxes.js'
 import type { SecretBox } from '../auth/seal.js'
-import type { WorkspaceRun, BackupControl } from './workspace-run.js'
+import type { SandboxRun, BackupControl } from './sandbox-run.js'
 import type { ArchiveCheckpoint } from '../storage/reuse.js'
 import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
 import type { WebGrant } from '../auth/web-oauth.js'
@@ -47,13 +47,12 @@ export interface SandboxStatusView {
   lastError: string | null
 }
 
-export interface WorkspaceSummaryView {
-  workspaceId: string
+export interface SandboxSummaryView {
+  sandboxId: string
   name: string
   profileCode: string
   isDefault: boolean
   state: PoolState
-  sandboxId: string | null
   lastActiveAt: number
   createdAt: number
   allowSkillInstall: boolean
@@ -61,8 +60,8 @@ export interface WorkspaceSummaryView {
 }
 
 export interface ActiveEntry {
-  workspaceId: string
-  run?: WorkspaceRun
+  sandboxId: string
+  run?: SandboxRun
   profile?: SandboxProfile
   turnEnded?: boolean
   liveHandoff?: boolean
@@ -91,7 +90,7 @@ export interface ActiveEntry {
 export interface CachedRunningRoute {
   id: string
   user: string
-  workspaceId?: string
+  sandboxId?: string
   profileCode?: string
   profilePersist?: boolean
   provider: SandboxProvider
@@ -111,7 +110,7 @@ export interface CachedRunningRoute {
 export interface PoolLifecycleObserver {
   onStarted?(info: {
     user: string
-    workspaceId: string
+    sandboxId: string
     handle: SandboxHandle
     profile?: SandboxProfile
     leaseEpoch: number
@@ -120,7 +119,7 @@ export interface PoolLifecycleObserver {
   }): Promise<void> | void
   onResumed?(info: {
     user: string
-    workspaceId: string
+    sandboxId: string
     handle: SandboxHandle
     profile?: SandboxProfile
     bootMs?: number
@@ -129,8 +128,7 @@ export interface PoolLifecycleObserver {
   }): Promise<void> | void
   onSynced?(info: {
     user: string
-    workspaceId: string
-    projectName?: string
+    sandboxId: string
     manifest: UserManifest
     index: UserIndex | null
     guestSnapshot?: string
@@ -140,31 +138,29 @@ export interface PoolLifecycleObserver {
   }): Promise<void> | void
   onPaused?(info: {
     user: string
-    workspaceId: string
+    sandboxId: string
     at: number
     runtimeSec: number
   }): Promise<void> | void
   onStopped?(info: {
     user: string
-    workspaceId: string
+    sandboxId: string
     reason: string
     at: number
     runtimeSec: number
   }): Promise<void> | void
   onError?(info: {
     user: string
-    workspaceId: string
+    sandboxId: string
     state?: 'stopped' | 'paused'
     error: string
     at: number
   }): Promise<void> | void
-  onProjectCreated?(info: { user: string; workspaceId: string; name: string }): Promise<void> | void
-  onProjectDeleted?(info: { user: string; workspaceId: string }): Promise<void> | void
   onActivityFlushed?(userActivity: Map<string, number>): Promise<void> | void
 }
 
 export interface AccountPoolOptions {
-  workspaces?: Workspaces
+  sandboxes?: Sandboxes
   templates?: BusinessTemplates
   governance?: UserGovernanceStore
   observers?: PoolLifecycleObserver[]
@@ -188,7 +184,7 @@ export function routeToHandle(route: CachedRunningRoute, now: number): SandboxHa
   return {
     id: route.id,
     user: route.user,
-    ...(route.workspaceId && route.workspaceId !== route.user ? { workspaceId: route.workspaceId } : {}),
+    ...(route.sandboxId && route.sandboxId !== route.user ? { sandboxId: route.sandboxId } : {}),
     ...(route.profileCode ? { profileCode: route.profileCode } : {}),
     ...(route.profilePersist !== undefined ? { profilePersist: route.profilePersist } : {}),
     provider: route.provider,

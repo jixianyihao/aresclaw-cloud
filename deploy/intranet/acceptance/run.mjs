@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { AresClaw } from '../../../sdk/aresclaw.ts'
 import { CheckFailed, Gateway, continuity, elapsed, longTask, report, requireCheck } from './web.mjs'
-import { database, recovery } from './recovery.mjs'
+import { database, defaultSandbox, recovery } from './recovery.mjs'
 
 function ticket(raw, origin, account) {
   requireCheck(raw?.startsWith('rest:https://'), 'missing-repository-ticket')
@@ -47,10 +47,10 @@ export async function fence(origin, account, env) {
 // A 202, a queue length or a Promise.all length is not a concurrency measurement.
 export async function sample(db, ids, interactiveId) {
   const { rows: [row] } = await db.query(
-    "SELECT COUNT(DISTINCT s.sandbox_id) FILTER (WHERE a.state='running' AND s.pool_label='sdk-batch')::int AS running," +
+    "SELECT COUNT(DISTINCT s.cube_sandbox_id) FILTER (WHERE a.state='running' AND s.pool_label='sdk-batch')::int AS running," +
     " COUNT(*) FILTER (WHERE a.state='succeeded' AND s.request_id IS NULL)::int AS finished," +
     " COUNT(*) FILTER (WHERE a.state NOT IN ('succeeded','queued','starting','running'))::int AS errors," +
-    " EXISTS(SELECT 1 FROM sandbox_runs WHERE sandbox_id=$2 AND pool_label='interactive' AND ended_at IS NULL) AS interactive " +
+    " EXISTS(SELECT 1 FROM sandbox_runs WHERE cube_sandbox_id=$2 AND pool_label='interactive' AND ended_at IS NULL) AS interactive " +
     'FROM ac_runs a LEFT JOIN sandbox_runs s ON s.request_id=a.id AND s.ended_at IS NULL WHERE a.id=ANY($1::text[])',
     [ids, interactiveId])
   requireCheck(row.interactive && !row.errors, 'job-error-or-interactive-lost')
@@ -59,6 +59,8 @@ export async function sample(db, ids, interactiveId) {
 
 async function load(web, db, sdk, count, limit) {
   const id = await web.wake()
+  const instance = (await defaultSandbox(db, web.account)).cube_sandbox_id
+  requireCheck(instance, 'missing-instance')
   const session = await web.create()
   const prompt = async () => {
     const { response, firstSeconds } = await web.chat(session, '仅回复 OK。')
@@ -76,7 +78,7 @@ async function load(web, db, sdk, count, limit) {
   process.on('SIGTERM', interrupt)
   report({ stage: 'submit', count, batch, baselineSeconds })
   try {
-    await sample(db, [], id)
+    await sample(db, [], instance)
     for (let offset = 0; offset < keys.length; offset += 10) {
       requireCheck(!stop, 'interrupted')
       const results = await Promise.allSettled(keys.slice(offset, offset + 10).map(async key => {
@@ -87,18 +89,19 @@ async function load(web, db, sdk, count, limit) {
       requireCheck(results.every(r => r.status === 'fulfilled'), 'submit-incomplete')
     }
     while (!stop && elapsed(started) < 600) {
-      const state = await sample(db, ids, id)
+      const state = await sample(db, ids, instance)
       peak = Math.max(peak, state.running)
       if (state.running === count && duringSeconds === undefined) {
         duringSeconds = await prompt()
-        requireCheck((await sample(db, ids, id)).running === count, 'load-ended-during-turn')
+        requireCheck((await sample(db, ids, instance)).running === count, 'load-ended-during-turn')
       }
       if (state.finished === count) { finished = true; break }
       await sleep(2000)
     }
     report({ stage: 'overlap', peak, target: count, baselineSeconds, duringSeconds, limitSeconds: limit, finished })
     requireCheck(finished && peak === count && duringSeconds <= limit, 'incomplete-overlap-or-over-budget')
-    requireCheck((await web.state()).id === id, 'interactive-replaced')
+    requireCheck((await web.state()).sandbox_id === id &&
+      (await defaultSandbox(db, web.account)).cube_sandbox_id === instance, 'interactive-replaced')
   } finally {
     process.off('SIGINT', interrupt)
     process.off('SIGTERM', interrupt)
@@ -141,9 +144,15 @@ export async function run(args, env) {
     } finally { await db.end() }
   }
   const state = await web.state()
-  if (action === 'chat' || action === 'reconnect') return continuity(web, action === 'reconnect')
+  if (action === 'chat' || action === 'reconnect') {
+    const rolling = action === 'reconnect'
+    if (!env.AC_CHECK_PG) return continuity(web, rolling)
+    const db = await database(env.AC_CHECK_PG)
+    try { return await continuity(web, rolling, async () => (await defaultSandbox(db, account)).cube_sandbox_id) }
+    finally { await db.end() }
+  }
   if (action === 'long') return longTask(web)
-  requireCheck(!state.wsConnections && env.AC_CHECK_DISPOSABLE === account, 'disposable-idle-workspace-required')
+  requireCheck(!state.wsConnections && env.AC_CHECK_DISPOSABLE === account, 'disposable-idle-sandbox-required')
   return recovery(web, action, env)
 }
 

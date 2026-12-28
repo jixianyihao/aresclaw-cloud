@@ -8,10 +8,11 @@ import {
   checkWorkspacePath, userCommand, workspaceFile, type CommandEvent, type CommandResult,
 } from '../runtime/user-actions.js'
 import { sendJson } from '../server/portal-api.js'
+import { isValidSandboxId } from '../server/sandbox-route.js'
 import type { SandboxScope } from './auth.js'
 import type { Database } from './db.js'
 import { ApiError, requireField } from './tasks.js'
-import type { Workspaces } from './workspaces.js'
+import type { Sandboxes } from './sandboxes.js'
 import type { GatewayCache } from '../storage/redis.js'
 
 export interface SandboxAccess {
@@ -19,7 +20,7 @@ export interface SandboxAccess {
     getSharedStatus?: AccountSandboxPool['getSharedStatus']
   }
   sandbox(handle: SandboxHandle): Sandbox
-  workspaces?: Pick<Workspaces, 'get'>
+  sandboxes?: Pick<Sandboxes, 'get'>
   db?: Database
   cache?: GatewayCache
 }
@@ -41,12 +42,47 @@ export class SandboxActions {
   private readonly jobs = new Map<string, Job>()
   constructor(private readonly access: SandboxAccess) {}
 
-  private use<T>(account: string, run: (box: Sandbox) => Promise<T>) {
+  private use<T>(account: string, sandboxId: string, run: (box: Sandbox) => Promise<T>) {
     return this.access.pool.use(account, async ({ handle }) => {
-      if (handle.user !== account || handle.provider !== 'cubesandbox' || handle.workDir !== '/workspace/project')
+      if (handle.user !== account || (handle.sandboxId ?? handle.user) !== sandboxId ||
+          handle.provider !== 'cubesandbox' || handle.workDir !== '/workspace/project')
         throw new ApiError(403, 'sandbox-mismatch')
       return run(this.access.sandbox(handle))
-    }, true)
+    }, true, sandboxId)
+  }
+
+  private async status(account: string, sandboxId: string) {
+    const { pool, sandboxes } = this.access
+    const saved = await sandboxes?.get(sandboxId)
+    if (!saved && sandboxId !== account) throw new ApiError(403, 'sandbox-mismatch')
+    if (saved && (saved.ownerSub !== account || saved.sandboxId !== sandboxId))
+      throw new ApiError(403, 'sandbox-mismatch')
+    if (saved?.cubeSandboxId && (saved.state === 'paused' || saved.state === 'running'))
+      return { id: saved.cubeSandboxId, state: saved.state }
+    return pool.getSharedStatus ? pool.getSharedStatus(account, sandboxId) : pool.getStatus(sandboxId)
+  }
+
+  private async lifecycle(
+    resource: string, account: string, method: string, query: URLSearchParams, json: () => Promise<Input>,
+  ) {
+    const status = resource === 'status'
+    if (method !== (status ? 'GET' : 'POST')) throw new ApiError(405, 'method-not-allowed')
+    requireField(status ? query.size <= 1 : query.size === 0, 'invalid-query')
+    const input = status ? Object.fromEntries(query) : await json()
+    requireField(Object.keys(input).every(k => k === 'sandbox_id'), 'unexpected-field')
+    const control = resource === 'pause' || resource === 'destroy'
+    const sandboxId = input.sandbox_id === undefined && !control ? account : input.sandbox_id
+    requireField(typeof sandboxId === 'string' && isValidSandboxId(sandboxId), 'invalid-sandbox')
+    if (control) {
+      // Pin the current instance for the transition without returning provider IDs to clients.
+      const current = await this.status(account, sandboxId)
+      if (!current.id) throw new ApiError(409, 'sandbox-not-active')
+      await this.access.pool.controlSandbox(account, resource, current.id, sandboxId)
+    } else if (!status) {
+      await this.use(account, sandboxId, async () => {})
+    }
+    const { state } = await this.status(account, sandboxId)
+    return { sandbox_id: sandboxId, state }
   }
 
   private async saveJob(id: string, account: string, job: Job, timeoutMs = 0): Promise<void> {
@@ -115,7 +151,14 @@ export class SandboxActions {
     json: () => Promise<Input>, body: () => Promise<Buffer>,
   ) {
     const { resource, id } = route
-    const { pool } = this.access
+    if (resource !== 'files' && resource !== 'commands')
+      return sendJson(res, 200, await this.lifecycle(resource, account, method, query, json))
+    const allowed = resource === 'files' ? ['path', 'list', 'sandbox_id'] : id ? [] : ['sandbox_id']
+    for (const key of query.keys()) {
+      requireField(allowed.includes(key) && query.getAll(key).length === 1, 'invalid-query')
+    }
+    const sandboxId = query.get('sandbox_id') ?? account
+    requireField(isValidSandboxId(sandboxId), 'invalid-sandbox')
     if (resource === 'files') {
       const list = query.get('list') === '1'
       if (!['GET', 'PUT', 'DELETE'].includes(method)) throw new ApiError(405, 'method-not-allowed')
@@ -124,7 +167,7 @@ export class SandboxActions {
       const path = query.get('path') ?? ''
       checkWorkspacePath(action, path)
       const data = action === 'write' ? await body() : undefined
-      const result = await this.use(account, box => workspaceFile(box, action, path, data))
+      const result = await this.use(account, sandboxId, box => workspaceFile(box, action, path, data))
       if (list) return sendJson(res, 200, JSON.parse(result.toString()))
       if (action !== 'read') return sendJson(res, 200, { ok: true })
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': result.length,
@@ -132,39 +175,14 @@ export class SandboxActions {
       res.end(result)
       return
     }
-    if (resource === 'commands') {
-      if (!id && method === 'POST') return this.command(owner, account, await json(), res)
-      if (!id || method !== 'GET') throw new ApiError(405, 'method-not-allowed')
-      const job = await this.loadJob(id)
-      if (job?.owner !== owner) throw new ApiError(404, 'unknown-command')
-      return sendJson(res, 200, { id, state: job.state, ...job.result, error: job.error })
-    }
-    if (resource === 'wake' && method === 'POST') {
-      await this.use(account, async () => {})
-    } else if ((resource === 'pause' || resource === 'destroy') && method === 'POST') {
-      const input = await json()
-      requireField(Object.keys(input).length === 1 && typeof input.sandboxId === 'string' && input.sandboxId)
-      await pool.controlSandbox(account, resource, input.sandboxId)
-    } else if (resource !== 'status' || method !== 'GET') {
-      throw new ApiError(405, 'method-not-allowed')
-    }
-    const status = pool.getStatus(account)
-    if (resource === 'status' && status.state === 'sleeping') {
-      if (this.access.workspaces) {
-        const saved = await this.access.workspaces.get(account)
-        if (saved && (saved.ownerSub !== account || saved.workspaceId !== account))
-          throw new ApiError(403, 'sandbox-mismatch')
-        if ((saved?.state === 'paused' || saved?.state === 'running') && saved.sandboxId)
-          return sendJson(res, 200, { id: saved.sandboxId, state: saved.state })
-      } else if (pool.getSharedStatus) {
-        const shared = await pool.getSharedStatus(account)
-        return sendJson(res, 200, { id: shared.id, state: shared.state })
-      }
-    }
-    sendJson(res, 200, { id: status.id, state: status.state })
+    if (!id && method === 'POST') return this.command(owner, account, sandboxId, await json(), res)
+    if (!id || method !== 'GET') throw new ApiError(405, 'method-not-allowed')
+    const job = await this.loadJob(id)
+    if (job?.owner !== owner) throw new ApiError(404, 'unknown-command')
+    return sendJson(res, 200, { id, state: job.state, ...job.result, error: job.error })
   }
 
-  private async command(owner: string, account: string, input: Input, res: ServerResponse) {
+  private async command(owner: string, account: string, sandboxId: string, input: Input, res: ServerResponse) {
     const { command, mode = 'sync', timeoutMs = 30_000 } = input
     // Accept a caller's user field for compatibility. The guest identity is always 'user'.
     requireField(Object.keys(input).every(k => ['command', 'mode', 'timeoutMs', 'user'].includes(k)))
@@ -185,7 +203,7 @@ export class SandboxActions {
       let started = false
       this.jobs.set(id, job)
       // Return 202 only once the sandbox is active and the job is visible across replicas.
-      void this.use(account, async box => {
+      void this.use(account, sandboxId, async box => {
         await this.saveJob(id, account, job, timeoutMs)
         started = true
         claimed.resolve()
@@ -214,14 +232,14 @@ export class SandboxActions {
     if (res.destroyed) return
     res.once('close', abort)
     try {
-      if (mode === 'sync') return sendJson(res, 200, await this.use(account, box => execute(box)))
+      if (mode === 'sync') return sendJson(res, 200, await this.use(account, sandboxId, box => execute(box)))
       const send = async (event: CommandEvent) => {
         if (!res.headersSent) res.writeHead(200, {
           'content-type': 'application/x-ndjson', 'cache-control': 'no-store', 'x-accel-buffering': 'no',
         })
         if (!res.write(JSON.stringify(event) + '\n')) await once(res, 'drain', { signal: controller.signal })
       }
-      const { exitCode } = await this.use(account, box => execute(box, send))
+      const { exitCode } = await this.use(account, sandboxId, box => execute(box, send))
       if (!res.headersSent) res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' })
       res.end(JSON.stringify({ type: 'exit', exitCode }) + '\n')
     } catch (err) {

@@ -4,20 +4,20 @@
 
 ## 怎样定位一个沙盒的数据
 
-在 `aresclaw` 库按 `owner_sub` 和 `workspace_id` 查询 `workspaces`。同一用户可有多个逻辑沙盒。销毁后重建会更换 Cube 实例 ID，恢复仍以原来的逻辑沙盒为单位。不要用 `sandbox_id` 或 `cube_sandbox_id` 拼 S3 路径。
+在 `aresclaw` 库按 `owner_sub` 和 `sandbox_id` 查询 `sandboxes`。同一用户可有多个沙盒。重建更换 `cube_sandbox_id`，文件与会话仍按原 `sandbox_id` 恢复。对象键中的固定目录名 `workspaces/` 保持不变，旧仓库和归档无需搬迁。
 
 | 存储 | 生产清单的路径或字段 | 用途 |
 | --- | --- | --- |
-| Restic 仓库 | `restic/v1/users/<owner_sub>/workspaces/<workspace_id>/` | 项目文件和允许保存的 DSH 数据，默认沙盒的 `workspace_id` 等于账号名 |
-| 网关归档 | `aresclaw/v1/users/<owner_sub>/workspaces/<workspace_id>/` | `manifest.json` 指向版本索引、个人状态和会话分片。默认沙盒沿用 `aresclaw/v1/users/<owner_sub>/` |
+| Restic 仓库 | `restic/v1/users/<owner_sub>/workspaces/<sandbox_id>/` | 项目文件和允许保存的 DSH 数据，默认沙盒的 `sandbox_id` 等于账号名 |
+| 网关归档 | `aresclaw/v1/users/<owner_sub>/workspaces/<sandbox_id>/` | `manifest.json` 指向版本索引、个人状态和会话分片。默认沙盒沿用 `aresclaw/v1/users/<owner_sub>/` |
 | PG 状态 | `backup_enabled`、`repo_initialized`、`last_snapshot_id`、`lease_epoch` | 是否开启备份、仓库是否初始化、当前恢复点和写入代次 |
 
 表中两个前缀分别来自代理和网关的 `S3_PREFIX`，现场若修改，按各服务实际配置查找。网关兼容旧清单已有的用户级 `profile/` 引用。使用 Restic 时，网关不会再打包整份项目目录，`/_ac/api/sync` 返回的 `fileCount` 可以为 0。判断是否可恢复要检查 PG 快照并实际读回文件。
 
 ## 备份与恢复时机
 
-- **运行中**。启用工作区备份后，网关通过 envd 初始化仓库并启动来宾守护进程。第一次自动检查在 45 秒加 0 至 29 秒错峰后执行，后续每轮结束后再等约 45 秒。数据未变时允许跳过。网关周期同步可复用 PG 已有快照，归档清单和最近快照的时间不一定相同。
-- **手动同步**。使用已登录的门户会话，在主站向 `POST /_ac/api/sync?ws=<workspace_id>` 提交同步。运行中的备份沙盒会强制请求新快照并核对 PG。忽略 `ws` 会指向主站默认沙盒。不要在未确认恢复成功的空目录上同步。
+- **运行中**。启用沙盒备份后，网关通过 envd 初始化仓库并启动来宾守护进程。第一次自动检查在 45 秒加 0 至 29 秒错峰后执行，后续每轮结束后再等约 45 秒。数据未变时允许跳过。网关周期同步可复用 PG 已有快照，归档清单和最近快照的时间不一定相同。
+- **手动同步**。使用已登录的门户会话，在主站向 `POST /_ac/api/sync?sandbox_id=<sandbox_id>` 提交同步。运行中的备份沙盒会强制请求新快照并核对 PG。省略 `sandbox_id` 会指向主站默认沙盒。不要在未确认恢复成功的空目录上同步。
 - **原生暂停和连接**。网关在暂停前同步，随后用 Cube 的 `pause` 和 `connect` 保留并唤醒原实例。成功连回原机时跳过 S3 重建。未开启文件备份的暂停实例可能是唯一副本，不要手工销毁。
 - **销毁重建**。网关正常销毁运行实例前停止 DSH，再做最终同步。备份失败会中止本次回收。新实例启动 DSH 之前按 PG 的完整快照 ID 恢复两个目录。只有同一快照关联的 `periodic` 或 `manual` 清单才会补导入 DSH 归档，防止旧归档覆盖更新的快照。按池注册的 `preStop` 另有短时 `flush` 兜底，宕机时只能依赖已成功提交的数据。
 
@@ -29,7 +29,7 @@
 | `/home/user/.dsh-cloud/` | `session_persist` 控制 `sessions/` 和 `attachments/`。排除 `.credentials.yaml` 与 `storages/session_projcache`。DSH 登录凭据需要重新建立 |
 | 个人配置与 Skill | `profile_persist` 控制 `profiles/`，`allow_skill_install` 控制 `skills/`、`agent-skills/`。允许安装时，`~/.agents/skills` 指向 DSH 数据目录内的 `agent-skills/`。受管模板恢复时保留镜像自带配置 |
 
-项目单文件超过 **100 MiB** 会被跳过。检查 `CUBE_BACKUP_SKIPPED_LARGE_FILES`，发现不完整文件备份时网关会拒绝暂停或销毁运行实例并报 `workspace-backup-incomplete-large-files`。运行中同步成功不代表超限文件已保存。`ARES_MAX_ARCHIVE_BYTES` 另行限制网关归档大小，调整它不会提高项目单文件上限。将大文件另行保存并核对后再回收。
+项目单文件超过 **100 MiB** 会被跳过。检查 `CUBE_BACKUP_SKIPPED_LARGE_FILES`，发现不完整文件备份时网关会拒绝暂停或销毁运行实例并报 `sandbox-backup-incomplete-large-files`。运行中同步成功不代表超限文件已保存。`ARES_MAX_ARCHIVE_BYTES` 另行限制网关归档大小，调整它不会提高项目单文件上限。将大文件另行保存并核对后再回收。
 
 模板使用 `ac-backupd` 和配套的 [restic.exclude](../template/restic.exclude)。助手发现两个备份根目录内存在嵌套挂载时停止备份。Cube OverlayFS 上普通文件和父目录的设备号可能不同，使用 `--one-file-system` 会漏掉文件。
 
@@ -43,13 +43,13 @@
 | 代理、GC 和导出 | `S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_PREFIX`、`S3_FORCE_PATH_STYLE` 指向同一备份桶和前缀，默认区域 `us-east-1`，默认按路径访问。GC 和导出直接走 S3，须配置 `RESTIC_PASSWORD`，代理无需仓库密码 |
 | 代理身份 | `S3_ACCESS_KEY`、`S3_SECRET_KEY`。授予仓库前缀的 List/Get/Put，允许条件写 `If-None-Match: *`。仅允许删除 `<前缀>users/*/workspaces/*/locks/*` |
 | GC 身份 | `GC_DATABASE_URL`、`GC_S3_ACCESS_KEY`、`GC_S3_SECRET_KEY`。允许维护仓库和删除旧对象 |
-| 单文件导出身份 | `DUMP_DATABASE_URL`、`DUMP_S3_ACCESS_KEY`、`DUMP_S3_SECRET_KEY`。只读授权工作区的 PG 归属、状态和快照，S3 限定该仓库的 List/Get。由运维平台绑定 `DUMP_WORKSPACE` |
+| 单文件导出身份 | `DUMP_DATABASE_URL`、`DUMP_S3_ACCESS_KEY`、`DUMP_S3_SECRET_KEY`。只读授权沙盒的 PG 归属、状态和快照，S3 限定该仓库的 List/Get。由运维平台绑定 `DUMP_SANDBOX_ID`，未设置时沿用旧变量 `DUMP_WORKSPACE` |
 
-代理 PG 角色需读取 `workspaces` 的 `workspace_id, owner_sub, lease_epoch, backup_enabled, repo_initialized`，并更新 `repo_initialized, last_snapshot_id, updated_at`。GC 角色需读取沙盒状态和快照，在 `ac_environments` 上读取、插入和更新 `account, holder, expires_ms`。无需建表权限。
+代理 PG 角色需读取 `sandboxes` 的 `sandbox_id, owner_sub, lease_epoch, backup_enabled, repo_initialized`，并更新 `repo_initialized, last_snapshot_id, updated_at`。GC 角色需读取沙盒状态和快照，在 `ac_environments` 上读取、插入和更新 `account, holder, expires_ms`。无需建表权限。
 
 ## 故障定位
 
-网关签发的 `RESTIC_REPOSITORY` 含短期凭据。不要在日志中打印 URL、Authorization 或密码。代理按账号、逻辑沙盒、备份开关和当前 `lease_epoch` 校验请求。`init` 创建仓库，`backup` 写入数据、索引和快照，`restore` 读取。三者均需操作本仓库的锁。
+网关签发的 `RESTIC_REPOSITORY` 含短期凭据。不要在日志中打印 URL、Authorization 或密码。代理按账号、沙盒、备份开关和当前 `lease_epoch` 校验请求。`init` 创建仓库，`backup` 写入数据、索引和快照，`restore` 读取。三者均需操作本仓库的锁。
 
 | 现象 | 核对项 |
 | --- | --- |
@@ -70,13 +70,13 @@ docker build -f backup-proxy/Dockerfile --target gc \
   --build-arg GATEWAY_IMAGE="$GATEWAY_IMAGE" -t "$GC_IMAGE" "$RESTIC_BIN_DIR"
 ```
 
-[GC 定时任务](gc-cronjob.yaml) 默认上海时间 03:00 预览。替换镜像、S3 和 Secret 引用，私有 CA 挂载后按需设置 `NODE_EXTRA_CA_CERTS` 和 `SSL_CERT_FILE`。任务只选 `terminated`、启用备份、已初始化且有恢复点的工作区，逐个申请网关过渡操作使用的 PG 租约。已被占用的工作区会跳过。
+[GC 定时任务](gc-cronjob.yaml) 默认上海时间 03:00 预览。替换镜像、S3 和 Secret 引用，私有 CA 挂载后按需设置 `NODE_EXTRA_CA_CERTS` 和 `SSL_CERT_FILE`。任务只选 `terminated`、启用备份、已初始化且有恢复点的沙盒，逐个申请网关过渡操作使用的 PG 租约。已被占用的沙盒会跳过。
 
-`node dist/backup-proxy/gc.js` 按 `--keep-last 20 --keep-hourly 24 --keep-daily 7` 预览，输出工作区数、计划删除数、实际删除数、跳过数和失败数。有失败项时退出码非零。启用 `--apply` 后，程序先确认当前恢复点在保留集合内，再次复核租约、状态和快照，按预览的完整 ID 执行 `forget --prune`。运行中、暂停中和已删除 PG 记录的仓库均不在本次清理范围内。
+`node dist/backup-proxy/gc.js` 按 `--keep-last 20 --keep-hourly 24 --keep-daily 7` 预览，输出沙盒数、计划删除数、实际删除数、跳过数和失败数。有失败项时退出码非零。启用 `--apply` 后，程序先确认当前恢复点在保留集合内，再次复核租约、状态和快照，按预览的完整 ID 执行 `forget --prune`。运行中、暂停中和已删除 PG 记录的仓库均不在本次清理范围内。
 
 ### 不启动沙盒导出单个文件
 
-`dump.js` 接收账号和文件路径，仅支持与账号同名的默认沙盒。`DUMP_WORKSPACE` 必须等于账号名，程序在 PG 核对归属。在含 Restic 的 GC 镜像中使用时，将入口覆盖为 `node`。
+`dump.js` 接收账号和文件路径，仅支持与账号同名的默认沙盒。`DUMP_SANDBOX_ID` 必须等于账号名，程序在 PG 核对归属。在含 Restic 的 GC 镜像中使用时，将入口覆盖为 `node`。
 
 ```bash
 umask 077

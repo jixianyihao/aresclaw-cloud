@@ -3,12 +3,12 @@ export type Job = {
   prompt: string
   mode?: 'personal' | 'batch'
   session_id?: string
-  workspace_id?: string
+  sandbox_id?: string
   input_artifact_ids?: string[]
   outputs?: string[]
 }
 export type Schedule = Job & ({ at: string } | { cron: string; timezone?: string })
-export type SessionRef = { workspace_id: string; session_id: string }
+export type SessionRef = { sandbox_id: string; session_id: string }
 export type Artifact = { id: string; name: string; bytes: number; sha256: string }
 export type SessionArtifact = Artifact & { run_id: string; created_at: number }
 export type SessionSummary = SessionRef & {
@@ -29,14 +29,21 @@ export type SessionHistory = SessionRef & {
 }
 type Page = { before_seq?: number; through_seq?: number; max_messages?: number }
 
+// A saved session must never silently fall back to the default sandbox.
+function requireSandboxId(id: unknown) {
+  if (typeof id !== 'string') throw Error('Session reference requires sandbox_id')
+}
+
 function sessionPath(session: SessionRef) {
+  requireSandboxId(session.sandbox_id)
   return 'agent/sessions/' + encodeURIComponent(session.session_id)
 }
 
-function sessionQuery(workspaceId?: string, page: Page = {}) {
+function sessionQuery(sandboxId?: string, page: Page = {}) {
   const query = new URLSearchParams()
-  if (workspaceId !== undefined) query.set('workspace_id', workspaceId)
-  for (const [name, value] of Object.entries(page)) {
+  if (sandboxId !== undefined) query.set('sandbox_id', sandboxId)
+  for (const name of ['before_seq', 'through_seq', 'max_messages'] as const) {
+    const value = page[name]
     if (value !== undefined) query.set(name, String(value))
   }
   return query.size ? '?' + query : ''
@@ -44,6 +51,7 @@ function sessionQuery(workspaceId?: string, page: Page = {}) {
 
 export type Run = {
   run_id: string
+  sandbox_id?: string
   session_id: string | null
   state:
     'queued' | 'starting' | 'running' | 'waiting' | 'succeeded' | 'cancelling' | 'cancelled' | 'failed' | 'unknown'
@@ -51,9 +59,10 @@ export type Run = {
   error: string | null
   artifacts?: Artifact[]
 }
+type ScheduleSummary = { schedule_id: string; sandbox_id?: string; state: string }
 
 const streamEnd = ['run.completed', 'run.failed', 'run.cancelled', 'run.unknown', 'run.existing'] as const
-export type StreamEvent = { run_id: string; workspace_id?: string; session_id?: string | null } & (
+export type StreamEvent = { run_id: string; sandbox_id?: string; session_id?: string | null } & (
   | { type: 'run.started' | 'run.waiting' }
   | { type: 'session.ready'; session_id: string }
   | { type: 'text.delta'; text: string }
@@ -104,37 +113,38 @@ export class AresClaw {
         : await response.json()
     ) as T
   }
-  createSession(workspaceId?: string) {
-    return this.call<SessionRef>('agent/sessions', 'POST', { workspace_id: workspaceId })
+  createSession(sandboxId?: string) {
+    return this.call<SessionRef>('agent/sessions', 'POST', { sandbox_id: sandboxId })
   }
-  listSessions(workspaceId?: string) {
-    return this.call<{ workspace_id: string; items: SessionSummary[] }>('agent/sessions' + sessionQuery(workspaceId))
+  listSessions(sandboxId?: string) {
+    return this.call<{ sandbox_id: string; items: SessionSummary[] }>('agent/sessions' + sessionQuery(sandboxId))
   }
   getSession(session: SessionRef) {
-    return this.call<SessionDetails>(sessionPath(session) + sessionQuery(session.workspace_id))
+    return this.call<SessionDetails>(sessionPath(session) + sessionQuery(session.sandbox_id))
   }
   sessionMessages(session: SessionRef, page?: Page) {
-    return this.call<SessionHistory>(sessionPath(session) + '/messages' + sessionQuery(session.workspace_id, page))
+    return this.call<SessionHistory>(sessionPath(session) + '/messages' + sessionQuery(session.sandbox_id, page))
   }
   restoreSession(session: SessionRef) {
     return this.call<SessionDetails & { history: SessionHistory }>(sessionPath(session) + '/restore', 'POST', {
-      workspace_id: session.workspace_id,
+      sandbox_id: session.sandbox_id,
     })
   }
   listArtifacts(session: SessionRef) {
     return this.call<SessionRef & { items: SessionArtifact[] }>(
-      sessionPath(session) + '/artifacts' + sessionQuery(session.workspace_id),
+      sessionPath(session) + '/artifacts' + sessionQuery(session.sandbox_id),
     )
   }
   downloadArtifact(session: SessionRef, artifactId: string) {
     const path = sessionPath(session) + '/artifacts/' + encodeURIComponent(artifactId)
-    return this.call<Buffer>(path + sessionQuery(session.workspace_id))
+    return this.call<Buffer>(path + sessionQuery(session.sandbox_id))
   }
   continueSession(
-    { workspace_id, session_id }: SessionRef, prompt: string, options?: string | { key?: string; outputs?: string[] },
+    { sandbox_id, session_id }: SessionRef, prompt: string, options?: string | { key?: string; outputs?: string[] },
   ) {
+    requireSandboxId(sandbox_id)
     const { key, outputs } = typeof options === 'string' ? { key: options } : options ?? {}
-    return this.submit({ mode: 'personal', workspace_id, session_id, prompt, outputs }, key)
+    return this.submit({ mode: 'personal', sandbox_id, session_id, prompt, outputs }, key)
   }
   submit(job: Job, key?: string) {
     return this.call<Run>('agent/runs', 'POST', job, key)
@@ -167,10 +177,10 @@ export class AresClaw {
     return this.call<Run>('agent/runs/' + encodeURIComponent(id) + '/cancel', 'POST')
   }
   schedule(job: Schedule, key?: string) {
-    return this.call<{ schedule_id: string; state: string }>('agent/schedules', 'POST', job, key)
+    return this.call<ScheduleSummary>('agent/schedules', 'POST', job, key)
   }
   plans() {
-    return this.call<{ items: { schedule_id: string; state: string }[] }>('agent/schedules')
+    return this.call<{ items: ScheduleSummary[] }>('agent/schedules')
   }
   plan(id: string, action: 'get' | 'pause' | 'resume' | 'delete' | 'run' | 'runs' = 'get', key?: string) {
     const method = action === 'delete' ? 'DELETE' : action === 'get' || action === 'runs' ? 'GET' : 'POST'

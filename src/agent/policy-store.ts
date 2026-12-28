@@ -64,7 +64,7 @@ export class PolicyStore {
       await rows(
         `INSERT INTO policy_tiers (
           tier_code, name, idle_policy, idle_pause_sec, pause_retention_sec,
-          s3_quota_bytes, max_projects, default_cpu_mcpu, default_mem_mb,
+          s3_quota_bytes, max_sandboxes, default_cpu_mcpu, default_mem_mb,
           schedule_enabled, warm_standby_enabled, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (tier_code) DO UPDATE SET
@@ -73,7 +73,7 @@ export class PolicyStore {
           idle_pause_sec=excluded.idle_pause_sec,
           pause_retention_sec=excluded.pause_retention_sec,
           s3_quota_bytes=excluded.s3_quota_bytes,
-          max_projects=excluded.max_projects,
+          max_sandboxes=excluded.max_sandboxes,
           default_cpu_mcpu=excluded.default_cpu_mcpu,
           default_mem_mb=excluded.default_mem_mb,
           schedule_enabled=excluded.schedule_enabled,
@@ -82,7 +82,7 @@ export class PolicyStore {
         input.tierCode, input.name.trim() || input.tierCode, input.idlePolicy,
         input.idlePolicy === 'none' ? null : input.idlePauseSec,
         input.idlePolicy === 'none' ? null : input.pauseRetentionSec,
-        input.s3QuotaBytes, input.maxProjects, input.defaultCpuMcpu, input.defaultMemMb,
+        input.s3QuotaBytes, input.maxSandboxes, input.defaultCpuMcpu, input.defaultMemMb,
         boolParam(this.db, input.scheduleEnabled), boolParam(this.db, input.warmStandbyEnabled), now,
       )
     })
@@ -121,7 +121,7 @@ export class PolicyStore {
       cpuMcpu: patch.cpuMcpu !== undefined ? patch.cpuMcpu : (before?.cpuMcpu ?? null),
       memMb: patch.memMb !== undefined ? patch.memMb : (before?.memMb ?? null),
       s3QuotaBytes: patch.s3QuotaBytes !== undefined ? patch.s3QuotaBytes : (before?.s3QuotaBytes ?? null),
-      maxProjects: patch.maxProjects !== undefined ? patch.maxProjects : (before?.maxProjects ?? null),
+      maxSandboxes: patch.maxSandboxes !== undefined ? patch.maxSandboxes : (before?.maxSandboxes ?? null),
       scheduleEnabled: patch.scheduleEnabled !== undefined ? patch.scheduleEnabled : (before?.scheduleEnabled ?? null),
       warmStandbyEnabled: patch.warmStandbyEnabled !== undefined ? patch.warmStandbyEnabled : (before?.warmStandbyEnabled ?? null),
       remark: patch.remark !== undefined ? patch.remark : (before?.remark ?? null),
@@ -149,7 +149,7 @@ export class PolicyStore {
       await rows(
         `INSERT INTO user_policies (
           owner_sub, department, tier_code, profile_code, idle_policy, idle_pause_sec,
-          pause_retention_sec, cpu_mcpu, mem_mb, s3_quota_bytes, max_projects,
+          pause_retention_sec, cpu_mcpu, mem_mb, s3_quota_bytes, max_sandboxes,
           schedule_enabled, warm_standby_enabled, remark, updated_by, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (owner_sub) DO UPDATE SET
@@ -162,7 +162,7 @@ export class PolicyStore {
           cpu_mcpu=excluded.cpu_mcpu,
           mem_mb=excluded.mem_mb,
           s3_quota_bytes=excluded.s3_quota_bytes,
-          max_projects=excluded.max_projects,
+          max_sandboxes=excluded.max_sandboxes,
           schedule_enabled=excluded.schedule_enabled,
           warm_standby_enabled=excluded.warm_standby_enabled,
           remark=excluded.remark,
@@ -170,7 +170,7 @@ export class PolicyStore {
           updated_at=excluded.updated_at`,
         merged.ownerSub, merged.department, merged.tierCode, merged.profileCode,
         merged.idlePolicy, merged.idlePauseSec, merged.pauseRetentionSec,
-        merged.cpuMcpu, merged.memMb, merged.s3QuotaBytes, merged.maxProjects,
+        merged.cpuMcpu, merged.memMb, merged.s3QuotaBytes, merged.maxSandboxes,
         boolParam(this.db, merged.scheduleEnabled), boolParam(this.db, merged.warmStandbyEnabled),
         merged.remark, actor, now,
       )
@@ -184,13 +184,8 @@ export class PolicyStore {
     await this.ensureSchema()
     const before = await this.getUserPolicy(ownerSub)
     if (!before) return false
-    const now = utcIso(Date.now())!
     await this.db.write(`policy:${ownerSub}`, async (rows) => {
       await rows('DELETE FROM user_policies WHERE owner_sub=?', ownerSub)
-      await rows(
-        'UPDATE user_sandboxes SET tier_code=NULL, department=NULL, updated_at=? WHERE owner_sub=?',
-        now, ownerSub,
-      )
     })
     await this.audit('user', ownerSub, actor, 'delete', before, null)
     return true
@@ -248,10 +243,10 @@ export class PolicyStore {
       pauseRetentionSec = pRetentionSec
     }
 
-    const quotaSource: PolicySource = userOverride?.s3QuotaBytes != null || userOverride?.maxProjects != null
+    const quotaSource: PolicySource = userOverride?.s3QuotaBytes != null || userOverride?.maxSandboxes != null
       ? 'user' : tier ? 'tier' : 'profile'
     const s3QuotaBytes = userOverride?.s3QuotaBytes ?? tier?.s3QuotaBytes ?? (10 * 1024 * 1024 * 1024)
-    const maxProjects = userOverride?.maxProjects ?? tier?.maxProjects ?? 20
+    const maxSandboxes = userOverride?.maxSandboxes ?? tier?.maxSandboxes ?? 20
 
     const resourcesSource: PolicySource = userOverride?.cpuMcpu != null || userOverride?.memMb != null
       ? 'user' : (tier?.defaultCpuMcpu != null || tier?.defaultMemMb != null) ? 'tier' : 'profile'
@@ -276,7 +271,7 @@ export class PolicyStore {
       cpuMcpu,
       memMb,
       s3QuotaBytes,
-      maxProjects,
+      maxSandboxes,
       scheduleEnabled,
       warmStandbyEnabled,
       sources: {

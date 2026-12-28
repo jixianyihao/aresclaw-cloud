@@ -24,7 +24,10 @@ it('authenticates the service independently from envd and refuses an unprotected
 })
 
 it('keeps CubeProxy HTTP and WebSocket requests on the DSH port', () => {
-  const cube: SandboxHandle = { ...handle, provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy', cubeSandboxId: 'full-id' }
+  const cube: SandboxHandle = {
+    ...handle, id: 'full-id', sandboxId: 'sb-demo', cubeSandboxId: 'full-id',
+    provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy',
+  }
   const headers = serviceHeaders(cube)
   assert.equal(headers['e2b-sandbox-id'], 'full-id')
   assert.equal(headers['e2b-sandbox-port'], '3081')

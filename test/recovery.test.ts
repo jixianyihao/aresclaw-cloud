@@ -21,7 +21,6 @@ async function fixture(t: TestContext, seeded = true) {
   const storage = new LocalFsStorage(path.join(dir,'s3'))
   const key = new SecretBox(randomBytes(32).toString('hex'))
   const user = 'u', cubeId = 'paused-cube'
-  const id = createHash('sha256').update(cubeId).digest('hex').slice(0,12)
   const dshPid = 313, launchPath = '/?token=fixture', template = 'ac-dsh-warm'
   const traffic = 'fixture-traffic'
   let envdToken = 'fixture-envd'
@@ -126,12 +125,12 @@ async function fixture(t: TestContext, seeded = true) {
   const ref = await storage.put('archive',archive)
   const manifest: UserManifest = {
     schemaVersion:1,user,revision:1,updatedAt:1000,workspaceBlob:ref,dshStateBlob:ref,
-    indexBlob:ref,sandboxId:id,reason:'sleep',
+    indexBlob:ref,sandboxId:user,cubeSandboxId:cubeId,reason:'sleep',
   }
   if (seeded) {
     await storage.putManifestIfRevision(userManifestKey(user),manifest,0)
-    await keys.record({sandboxId:id,cubeSandboxId:cubeId,account:user,provider:'cubesandbox',envdToken})
-    await store.save(user,id,1,{cubeId,dshPid,launchPath,traffic,template,createdAt:100})
+    await keys.record({sandboxId:user,cubeSandboxId:cubeId,account:user,provider:'cubesandbox',envdToken})
+    await store.save(user,cubeId,1,{cubeId,dshPid,launchPath,traffic,template,createdAt:100})
   }
   function processPool(activeCount = 1, coldStart = false) {
     const runtime = new CubeSandboxRuntime(cfg,360000,path.resolve('guest'),undefined,keys,store)
@@ -151,8 +150,36 @@ async function fixture(t: TestContext, seeded = true) {
       native:{enabled:()=>true,earlyMs:1000,batchSize:2,environments:env},
     })
   }
-  return {processPool,db,keys,store,state,user,id,manifest,env,cfg,storage}
+  return {processPool,db,keys,store,state,user,id:cubeId,manifest,env,cfg,storage,key}
 }
+
+it('resumes an existing pause with a v1 manifest and sealed binding, then writes the two current IDs', async t => {
+  const { processPool, db, store, state, user, id: cubeId, manifest, key, storage } = await fixture(t)
+  const oldId = createHash('sha256').update(cubeId).digest('hex').slice(0, 12)
+  const record = await store.load(user, manifest)
+  assert.ok(record)
+  const { id, ...payload } = record
+  assert.equal(id, cubeId)
+  const sealed = key.seal(JSON.stringify(payload), JSON.stringify(['cube-pause-v1', user, oldId, 1]))
+  await db.rows('UPDATE ac_paused_sandboxes SET sealed=? WHERE sandbox_id=?', sealed, user)
+  await db.rows('UPDATE ac_sandbox_keys SET envd_token=? WHERE cube_sandbox_id=?',
+    key.seal('fixture-envd', 'envd:' + oldId), cubeId)
+  const legacy = { ...manifest, sandboxId: oldId }
+  delete legacy.cubeSandboxId
+  await storage.putJson(userManifestKey(user), legacy)
+  await assert.rejects(store.load(user, { ...legacy, sandboxId: '000000000000' }), /mismatch/)
+  const first = processPool()
+  assert.equal((await first.wake(user)).handle.id, cubeId)
+  const saved = await first.sleep(user)
+  assert.equal(saved?.sandboxId, user)
+  assert.equal(saved?.cubeSandboxId, cubeId)
+  await first.shutdownAll()
+  const second = processPool()
+  assert.equal((await second.wake(user)).handle.id, cubeId)
+  assert.equal(state.creates + state.deletes, 0)
+  assert.equal(state.connects, 2)
+  await second.shutdownAll()
+})
 
 it('takes over a fresh live VM before its first archive, including when storage is down', async t => {
   const { processPool, state, user, id, store, storage, db } = await fixture(t, false)
@@ -162,7 +189,10 @@ it('takes over a fresh live VM before its first archive, including when storage 
   assert.equal((await store.loadRunning(user))?.id, id)
   assert.equal(await storage.getJson(userManifestKey(user)), null)
   const rows = await db.rows('SELECT * FROM ac_paused_sandboxes')
-  assert.doesNotMatch(JSON.stringify(rows), /first-login|fixture-|dsh=|token=|paused-cube/)
+  assert.equal(rows[0]?.sandbox_id, user)
+  assert.equal(rows[0]?.cube_sandbox_id, id)
+  assert.doesNotMatch(JSON.stringify(rows), /first-login|fixture-|dsh=|token=/)
+  assert.doesNotMatch(String(rows[0]?.sealed), /paused-cube/)
   let reads = 0
   storage.getJson = async () => { reads++; throw Error('storage unavailable') }
   await first.shutdownAll()
@@ -270,6 +300,19 @@ it('does not duplicate a live VM from an older gateway with incomplete connectio
   assert.equal(state.connects + state.creates + state.deletes, 0)
 })
 
+it('keeps both bindings for one owner without mistaking a named sandbox for the default', async t => {
+  const { cfg, keys, store, state, user, id } = await fixture(t, false)
+  const runtime = new CubeSandboxRuntime(cfg, 360000, path.resolve('guest'), undefined, keys, store)
+  const bindings = new Map([['ws-001122334455', id], ['sb-aabbccddeeff', 'unrelated']])
+  for (const [sandboxId, cubeSandboxId] of bindings) {
+    await keys.record({ account: user, sandboxId, cubeSandboxId, provider: 'cubesandbox', envdToken: 'fixture' })
+  }
+  state.vm = 'running'
+  assert.equal(await runtime.recoverPaused(user, null, user), null)
+  assert.deepEqual((await runtime.reconcile()).running, bindings)
+  assert.equal(state.connects + state.creates + state.deletes, 0)
+})
+
 it('hands off confirmed pauses across gateways, with fresh DSH authentication and no VM fork',async t=>{
   const {processPool,db,store,state,user,id,manifest,env,cfg}=await fixture(t)
   const first=processPool()
@@ -289,7 +332,10 @@ it('hands off confirmed pauses across gateways, with fresh DSH authentication an
   assert.equal(state.vm,'paused')
   const rows=await db.rows('SELECT * FROM ac_paused_sandboxes')
   assert.equal(rows.length,1)
-  assert.doesNotMatch(JSON.stringify(rows),/fixture-|dsh=|token=|paused-cube/)
+  assert.equal(rows[0]?.sandbox_id, user)
+  assert.equal(rows[0]?.cube_sandbox_id, id)
+  assert.doesNotMatch(JSON.stringify(rows),/fixture-|dsh=|token=/)
+  assert.doesNotMatch(String(rows[0]?.sealed), /paused-cube/)
   cfg.template = 'updated-template'
   const second=processPool()
   const b=await second.wake(user,{...grant,accessToken:async()=> 'new-login'})
@@ -313,7 +359,7 @@ it('replaces a pause committed before a lost response and retries an expired pas
     throw Error('lost reply')
   }
   await assert.rejects(pool.sleep(user), /lost reply/)
-  assert.equal((await db.rows('SELECT account FROM ac_paused_sandboxes')).length, 1)
+  assert.equal((await db.rows('SELECT sandbox_id FROM ac_paused_sandboxes')).length, 1)
   state.expireCookie = true
   await pool.wake(user)
   assert.equal(state.logins, 2)
@@ -400,12 +446,12 @@ it('refuses cross-account and mismatched-revision handoff before making a connec
   await assert.rejects(store.load(user,null),/mismatch/)
   await keys.assign(id,'other')
   await assert.rejects(processPool().wake(user),/credentials unavailable/)
-  await db.rows("UPDATE ac_paused_sandboxes SET account='other' WHERE account=?",user)
-  await assert.rejects(store.load('other',{...manifest,user:'other'}))
+  await db.rows("UPDATE ac_paused_sandboxes SET sandbox_id='other' WHERE sandbox_id=?",user)
+  await assert.rejects(store.load('other',{...manifest,user:'other',sandboxId:'other'}))
   assert.equal(state.connects+state.creates,0)
 })
 
-it('pins the resolved template when a workspace was created from an alias', async t => {
+it('pins the resolved template when a sandbox was created from an alias', async t => {
   const { cfg, user, keys, store } = await fixture(t, false)
   const runtime = new CubeSandboxRuntime(cfg, 360000, path.resolve('guest'), undefined, keys, store)
   const handle = await runtime.create(user, { ttlMs: 300000 })

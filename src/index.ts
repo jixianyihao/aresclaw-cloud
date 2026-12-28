@@ -1,6 +1,6 @@
 import { Restic } from './storage/restic.js'
 import { RedisCache, RedisClient } from './storage/redis.js'
-import { Workspaces } from './agent/workspaces.js'
+import { Sandboxes } from './agent/sandboxes.js'
 import { GatewayLifecycle } from './server/lifecycle.js'
 import { GuestBackup } from './runtime/guest-backup.js'
 import { AgentWorker } from './agent/worker.js'
@@ -160,13 +160,13 @@ async function main(): Promise<void> {
     return value
   }
   const lifecycle = new GatewayLifecycle()
-  const workspaces = process.env.ARES_WORKSPACE_POLICIES === '1'
-    ? new Workspaces(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) }) : undefined
-  if (workspaces && (!box || !config.cube)) throw Error('Workspace policies require CubeSandbox and ARES_STATE_KEY')
+  const sandboxes = process.env.ARES_WORKSPACE_POLICIES === '1'
+    ? new Sandboxes(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) }) : undefined
+  if (sandboxes && (!box || !config.cube)) throw Error('Sandbox policies require CubeSandbox and ARES_STATE_KEY')
   const batch = process.env.CUBE_BATCH_TEMPLATE
-  if (workspaces && batch && batch === config.cube?.template)
-    throw Error('Workspace policies require a dedicated CUBE_BATCH_TEMPLATE')
-  await workspaces?.ensure()
+  if (sandboxes && batch && batch === config.cube?.template)
+    throw Error('Sandbox policies require a dedicated CUBE_BATCH_TEMPLATE')
+  await sandboxes?.ensure()
   const governance = new UserGovernanceStore(database)
   await governance.ensure()
   const enabled = (user: string) => accounts.has(user)
@@ -178,13 +178,13 @@ async function main(): Promise<void> {
         process.env.ARES_ACCOUNT_TEMPLATES)
     : undefined
   const pool = new AccountSandboxPool({
-    workspaces,
+    sandboxes,
     templates: poolTemplates,
     governance,
     cache,
     sealBox: box,
-    guestBackup: workspaces && process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
-    restic: !workspaces && process.env.ARES_RESTIC_BIN ? new Restic(process.env.ARES_RESTIC_BIN) : undefined,
+    guestBackup: sandboxes && process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
+    restic: !sandboxes && process.env.ARES_RESTIC_BIN ? new Restic(process.env.ARES_RESTIC_BIN) : undefined,
     native: {
       environments,
       enabled,
@@ -197,7 +197,7 @@ async function main(): Promise<void> {
     activeGrant: (u) => sessions.activeGrant(u),
     idleTimeoutMs: config.idleTimeoutMs,
     syncIntervalMs: config.syncIntervalMs,
-    renewIntervalMs: workspaces ? Math.min(60_000, config.renewIntervalMs) : config.renewIntervalMs,
+    renewIntervalMs: sandboxes ? Math.min(60_000, config.renewIntervalMs) : config.renewIntervalMs,
     onSandboxDestroyed: (handle) => {
       modelProxy?.revokeSandbox(handle.id)
     },
@@ -224,7 +224,7 @@ async function main(): Promise<void> {
     pool,
     runtime,
     batchRuntime,
-    workspaces,
+    sandboxes,
     account: (owner) => clients.account(owner),
     revoke: (id) => modelProxy?.revokeSandbox(id),
     concurrency: positive('ARES_RUN_CONCURRENCY', 4),
@@ -233,7 +233,7 @@ async function main(): Promise<void> {
   })
   const cube = runtime instanceof CubeSandboxRuntime ? runtime : undefined
   const agent = new AgentApi(clients, tasks, files, cube ? {
-    pool, workspaces, db: database, cache, sandbox: handle => cube.userSandbox(handle),
+    pool, sandboxes, db: database, cache, sandbox: handle => cube.userSandbox(handle),
   } : undefined, worker)
   worker.start()
   const clusters = new ClusterRuntimeRegistry()

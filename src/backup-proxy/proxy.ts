@@ -8,14 +8,14 @@ import {
   ListObjectsV2Command, PutObjectCommand, type S3Client,
 } from '@aws-sdk/client-s3'
 import { verifyResticTicket, type ResticTicket } from './ticket.js'
-import { workspacePrefix } from './config.js'
+import { sandboxPrefix } from './config.js'
 
-type WorkspaceDatabase = {
+type SandboxDatabase = {
   query(sql: string, values: string[]): Promise<{ rows: Record<string, unknown>[] }>
 }
 
 export type ProxyOptions = {
-  database: WorkspaceDatabase
+  database: SandboxDatabase
   signingKey: Buffer
   s3: S3Client
   bucket: string
@@ -30,26 +30,26 @@ function upstreamStatus(error: unknown): number | undefined {
   return (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode
 }
 
-async function checkLease(db: WorkspaceDatabase, { account, workspaceId = account, epoch, scope }: ResticTicket): Promise<boolean> {
-  const { rows: [workspace] } = await db.query(
+async function checkLease(db: SandboxDatabase, { account, sandboxId = account, epoch, scope }: ResticTicket): Promise<boolean> {
+  const { rows: [sandbox] } = await db.query(
     `SELECT lease_epoch::text AS epoch, repo_initialized
-       FROM workspaces WHERE workspace_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE`,
-    [workspaceId, account],
+       FROM sandboxes WHERE sandbox_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE`,
+    [sandboxId, account],
   )
-  if (!workspace) throw new RestError(403)
-  if (workspace.epoch !== epoch) throw new RestError(409)
-  if (scope !== 'init' && !workspace.repo_initialized) throw new RestError(409)
-  return Boolean(workspace.repo_initialized)
+  if (!sandbox) throw new RestError(403)
+  if (sandbox.epoch !== epoch) throw new RestError(409)
+  if (scope !== 'init' && !sandbox.repo_initialized) throw new RestError(409)
+  return Boolean(sandbox.repo_initialized)
 }
 
-async function publish(db: WorkspaceDatabase, { account, workspaceId = account, epoch }: ResticTicket, snapshot?: string) {
+async function publish(db: SandboxDatabase, { account, sandboxId = account, epoch }: ResticTicket, snapshot?: string) {
   const { rows } = await db.query(
-    `UPDATE workspaces
+    `UPDATE sandboxes
         SET ${snapshot ? 'last_snapshot_id = $4' : 'repo_initialized = TRUE'}, updated_at = CURRENT_TIMESTAMP
-      WHERE workspace_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
+      WHERE sandbox_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
         AND repo_initialized = ${snapshot ? 'TRUE' : 'FALSE'}
-      RETURNING workspace_id`,
-    snapshot ? [workspaceId, account, epoch, snapshot] : [workspaceId, account, epoch],
+      RETURNING sandbox_id`,
+    snapshot ? [sandboxId, account, epoch, snapshot] : [sandboxId, account, epoch],
   )
   if (!rows.length) throw new RestError(409)
 }
@@ -176,12 +176,12 @@ async function handle(
   if (req.url === '/healthz' && req.method === 'GET') return res.end('ok')
   const ticket = await verifyResticTicket(req.headers.authorization, options.signingKey)
   if (!ticket) throw new RestError(401)
-  const { account, workspaceId = account, scope } = ticket
+  const { account, sandboxId = account, scope } = ticket
   // Match the raw request target. URL normalization would silently fold traversal or encoded paths.
-  if (!req.url?.startsWith('/' + workspaceId + '/')) throw new RestError(403)
-  const path = req.url.slice(workspaceId.length + 2)
+  if (!req.url?.startsWith('/' + sandboxId + '/')) throw new RestError(403)
+  const path = req.url.slice(sandboxId.length + 2)
   const initialized = await checkLease(options.database, ticket)
-  const root = workspacePrefix(options.prefix, account, workspaceId)
+  const root = sandboxPrefix(options.prefix, account, sandboxId)
   if (path === '?create=true' && req.method === 'POST') {
     if (scope !== 'init') throw new RestError(403)
     if (initialized || await hasConfig(options, root, signal)) throw new RestError(409)

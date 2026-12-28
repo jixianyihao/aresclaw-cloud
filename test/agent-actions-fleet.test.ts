@@ -11,7 +11,7 @@ import { SandboxClient } from '../sdk/sandbox.js'
 import { Clients } from '../src/agent/auth.js'
 import { openDatabase } from '../src/agent/db.js'
 import { AgentApi } from '../src/agent/http.js'
-import type { Workspaces } from '../src/agent/workspaces.js'
+import type { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { loadConfig } from '../src/config.js'
@@ -33,13 +33,16 @@ it('executes commands and polls background jobs statelessly across replicas via 
   t.after(() => pending.resolve())
   const calls: string[] = []
   let account = 'alice'
-  let wsState: 'running' | 'paused' = 'running'
+  let defaultState: 'running' | 'paused' = 'running'
+  let namedState: 'running' | 'paused' = 'paused'
+  const selected: string[] = []
 
-  const workspaces = {
-    get: async () => ({
-      ownerSub: account, workspaceId: 'alice', sandboxId: 'opaque', state: wsState, envdTokenEnc: 'hidden',
+  const sandboxes = {
+    get: async (sandboxId: string) => ({
+      ownerSub: account, sandboxId, cubeSandboxId: 'vm-' + sandboxId,
+      state: sandboxId === 'alice' ? defaultState : namedState, envdTokenEnc: 'hidden',
     }),
-  } as unknown as Workspaces
+  } as unknown as Sandboxes
 
   async function replica(stores: { db: typeof db; cache?: GatewayCache } = { db }) {
     const config = { ...loadConfig(), publicOrigin: origin.origin, autoLoginUser: undefined, webAssets: undefined }
@@ -53,16 +56,22 @@ it('executes commands and polls background jobs statelessly across replicas via 
     ], u => accounts.has(u))
     const pool = {
       getStatus: () => ({ id: null, state: 'sleeping' }),
-      async use(user: string, action: (input: object) => Promise<unknown>) {
+      async use(user: string, action: (input: object) => Promise<unknown>, _warm: boolean, sandboxId: string) {
         assert.equal(user, 'alice')
-        return action({ handle: { user, provider: 'cubesandbox', id: 'opaque', workDir: '/workspace/project' } })
+        selected.push(sandboxId)
+        if (sandboxId === 'ws-b') namedState = 'running'
+        return action({ handle: { user, sandboxId, provider: 'cubesandbox', id: 'vm-' + sandboxId, workDir: '/workspace/project' } })
+      },
+      async controlSandbox(user: string, action: string, expected: string, sandboxId: string) {
+        assert.deepEqual([user, action, expected, sandboxId], ['alice', 'pause', 'vm-ws-b', 'ws-b'])
+        namedState = 'paused'
       },
     } as unknown as AccountSandboxPool
     const box = { commands: { async run(command: string, options: { onStdout(data: string): Promise<void> }) {
       calls.push(command)
       return { async wait() { await pending.promise; await options.onStdout('ok'); return { exitCode: 0 } } }
     } } } as unknown as Sandbox
-    const agent = new AgentApi(clients, {} as never, {} as never, { pool, sandbox: () => box, workspaces, ...stores })
+    const agent = new AgentApi(clients, {} as never, {} as never, { pool, sandbox: () => box, sandboxes, ...stores })
     const server = createAresClawServer({
       config, pool, storage: new LocalFsStorage(config.dataDir), accounts, sessions, lifecycle, agent,
     })
@@ -137,9 +146,17 @@ it('executes commands and polls background jobs statelessly across replicas via 
   })
 
   // Status works on replica C for both running and paused states, and enforces owner check.
-  assert.deepEqual(await edgeC.client().status(), { id: 'opaque', state: 'running' })
-  wsState = 'paused'
-  assert.deepEqual(await edgeC.client().status(), { id: 'opaque', state: 'paused' })
+  assert.deepEqual(await edgeC.client().status(), { sandbox_id: 'alice', state: 'running' })
+  const named = new SandboxClient('http://127.0.0.1:' + edgeB.address, token, 'ws-b')
+  assert.deepEqual(await named.wake(), { sandbox_id: 'ws-b', state: 'running' })
+  await named.run('echo named')
+  assert.deepEqual(selected.slice(-2), ['ws-b', 'ws-b'])
+  assert.deepEqual(await edgeC.client().control('pause', 'ws-b'), { sandbox_id: 'ws-b', state: 'paused' })
+  assert.deepEqual(await edgeA.client().status('ws-b'), { sandbox_id: 'ws-b', state: 'paused' })
+  assert.equal((await edgeA.client().status()).state, 'running')
+  defaultState = 'paused'
+  assert.deepEqual(await edgeC.client().status(), { sandbox_id: 'alice', state: 'paused' })
   account = 'bob'
   await assert.rejects(edgeC.client().status(), /403/)
+  await assert.rejects(named.control('pause', 'ws-b'), /403/)
 })

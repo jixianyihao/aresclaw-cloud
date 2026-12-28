@@ -16,12 +16,12 @@ export interface RedisConfig {
 }
 
 export interface GatewayCache {
-  getRoute(workspaceId: string): Promise<string | null>
-  setRoute(workspaceId: string, sealed: string, ttlSec?: number): Promise<void>
-  delRoute(workspaceId: string): Promise<void>
-  touchActivity(workspaceId: string, nowMs: number, ttlSec?: number): Promise<void>
-  getActivity(workspaceId: string): Promise<number | null>
-  getActivities(workspaceIds: string[]): Promise<Map<string, number>>
+  getRoute(sandboxId: string): Promise<string | null>
+  setRoute(sandboxId: string, sealed: string, ttlSec?: number): Promise<void>
+  delRoute(sandboxId: string): Promise<void>
+  touchActivity(sandboxId: string, nowMs: number, ttlSec?: number): Promise<void>
+  getActivity(sandboxId: string): Promise<number | null>
+  getActivities(sandboxIds: string[]): Promise<Map<string, number>>
   checkRateLimit(bucket: string, limit: number, windowSec: number): Promise<boolean>
   tryAcquireLock(name: string, token: string, ttlMs: number, onError?: 'throw'): Promise<boolean>
   renewLock(name: string, token: string, ttlMs: number): Promise<boolean>
@@ -393,52 +393,52 @@ export class RedisCache implements GatewayCache {
     }
   }
 
-  getRoute(workspaceId: string): Promise<string | null> {
+  getRoute(sandboxId: string): Promise<string | null> {
     return this.safe(async () => {
-      const value = await this.client.command(['GET', this.key('route:' + workspaceId)])
+      const value = await this.client.command(['GET', this.key('route:' + sandboxId)])
       return typeof value === 'string' ? value : null
     }, null)
   }
 
-  async setRoute(workspaceId: string, sealed: string, ttlSec = 30): Promise<void> {
+  async setRoute(sandboxId: string, sealed: string, ttlSec = 30): Promise<void> {
     await this.safe(async () => {
-      await this.client.command(['SET', this.key('route:' + workspaceId), sealed, 'EX', Math.max(1, Math.floor(ttlSec))])
+      await this.client.command(['SET', this.key('route:' + sandboxId), sealed, 'EX', Math.max(1, Math.floor(ttlSec))])
     }, undefined)
   }
 
-  async delRoute(workspaceId: string): Promise<void> {
+  async delRoute(sandboxId: string): Promise<void> {
     await this.safe(async () => {
-      await this.client.command(['DEL', this.key('route:' + workspaceId)])
+      await this.client.command(['DEL', this.key('route:' + sandboxId)])
     }, undefined)
   }
 
-  async touchActivity(workspaceId: string, nowMs: number, ttlSec = 600): Promise<void> {
+  async touchActivity(sandboxId: string, nowMs: number, ttlSec = 600): Promise<void> {
     await this.safe(async () => {
-      await this.client.command(['SET', this.key('active:' + workspaceId), String(Math.floor(nowMs)), 'EX', Math.max(1, Math.floor(ttlSec))])
+      await this.client.command(['SET', this.key('active:' + sandboxId), String(Math.floor(nowMs)), 'EX', Math.max(1, Math.floor(ttlSec))])
     }, undefined)
   }
 
-  getActivity(workspaceId: string): Promise<number | null> {
+  getActivity(sandboxId: string): Promise<number | null> {
     return this.safe(async () => {
-      const value = await this.client.command(['GET', this.key('active:' + workspaceId)])
+      const value = await this.client.command(['GET', this.key('active:' + sandboxId)])
       if (typeof value !== 'string') return null
       const num = Number(value)
       return Number.isSafeInteger(num) ? num : null
     }, null)
   }
 
-  async getActivities(workspaceIds: string[]): Promise<Map<string, number>> {
+  async getActivities(sandboxIds: string[]): Promise<Map<string, number>> {
     const result = new Map<string, number>()
-    if (!workspaceIds.length) return result
+    if (!sandboxIds.length) return result
     await this.safe(async () => {
-      const keys = workspaceIds.map((id) => this.key('active:' + id))
+      const keys = sandboxIds.map((id) => this.key('active:' + id))
       const reply = await this.client.command(['MGET', ...keys])
       if (!Array.isArray(reply)) return
-      for (let i = 0; i < workspaceIds.length; i++) {
+      for (let i = 0; i < sandboxIds.length; i++) {
         const raw = reply[i]
         if (typeof raw === 'string') {
           const num = Number(raw)
-          if (Number.isSafeInteger(num)) result.set(workspaceIds[i]!, num)
+          if (Number.isSafeInteger(num)) result.set(sandboxIds[i]!, num)
         }
       }
     }, undefined)

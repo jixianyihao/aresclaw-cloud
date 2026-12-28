@@ -104,7 +104,7 @@ function makeFakeRuntime(dshUrl: string, clock: () => number, provider: SandboxR
       return {
         id,
         user,
-        workspaceId: opts?.workspaceId ?? user,
+        sandboxId: opts?.sandboxId ?? user,
         profileCode: opts?.profileCode ?? 'standard',
         provider,
         serviceUrl: dshUrl,
@@ -286,7 +286,7 @@ describe('Core sandbox allocation & connection framework', () => {
       const inspected = await pool.inspectSandbox('alice')
       assert.equal(inspected.localAttached, true)
       assert.equal(inspected.status.state, 'running')
-      assert.equal(inspected.governance?.sandbox?.sandboxState, 'running')
+      assert.equal(inspected.governance?.sandboxes?.[0]?.sandboxState, 'running')
       assert.equal(inspected.governance?.policy.idlePolicy, 'pause')
 
       // Advance 90s and forcePause

@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { Pool } from 'pg'
 import { postgresRows, type Database } from '../agent/db.js'
 import { validUsername } from '../auth/accounts.js'
-import { nativeRepository, required, validWorkspaceId } from './config.js'
+import { nativeRepository, required, validSandboxId } from './config.js'
 
 // Expose only the two logical trees backed up by guest/ac-backupd.
 export function snapshotPath(path: string): string {
@@ -17,28 +17,29 @@ export function snapshotPath(path: string): string {
   return (match[1] === 'workspace' ? '/workspace/project/' : '/home/user/.dsh-cloud/') + match[2]
 }
 
-export async function dumpWorkspaceFile(
+export async function dumpSandboxFile(
   rows: Database['rows'],
   account: string,
   path: string,
   output: Writable,
   env: NodeJS.ProcessEnv = process.env,
-  workspaceId = account,
+  sandboxId = account,
 ) {
-  if (!validUsername(account) || !validWorkspaceId(workspaceId) || workspaceId !== required('DUMP_WORKSPACE', env)) {
-    throw Error('Unauthorized workspace')
+  const authorized = env.DUMP_SANDBOX_ID ?? env.DUMP_WORKSPACE
+  if (!validUsername(account) || !validSandboxId(sandboxId) || sandboxId !== authorized) {
+    throw Error('Unauthorized sandbox')
   }
   const file = snapshotPath(path)
   const getSnapshot = async () => {
-    const [row] = await rows(`SELECT last_snapshot_id FROM workspaces
-      WHERE workspace_id = ? AND owner_sub = ? AND backup_enabled = TRUE AND repo_initialized = TRUE`,
-      workspaceId, account)
+    const [row] = await rows(`SELECT last_snapshot_id FROM sandboxes
+      WHERE sandbox_id = ? AND owner_sub = ? AND backup_enabled = TRUE AND repo_initialized = TRUE`,
+      sandboxId, account)
     const id = row?.last_snapshot_id
-    if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) throw Error('Workspace snapshot unavailable')
+    if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) throw Error('Sandbox snapshot unavailable')
     return id
   }
   const id = await getSnapshot()
-  const repo = nativeRepository('DUMP', account, env, workspaceId)
+  const repo = nativeRepository('DUMP', account, env, sandboxId)
   const args = [...repo.args, '--no-lock']
   const options = { env: repo.env, windowsHide: true, timeout: 300_000 }
   // A directory passed to restic dump would export an entire archive. Require an exact regular file first.
@@ -64,9 +65,9 @@ if (import.meta.main) {
     connectionString: required('DUMP_DATABASE_URL'), max: 1, connectionTimeoutMillis: 5000, statement_timeout: 10_000,
   })
   try {
-    await dumpWorkspaceFile(postgresRows(database), account, file, process.stdout)
+    await dumpSandboxFile(postgresRows(database), account, file, process.stdout)
   } catch {
-    console.error('Workspace file export failed. Discard any partial output.')
+    console.error('Sandbox file export failed. Discard any partial output.')
     process.exitCode = 1
   } finally {
     await database.end()

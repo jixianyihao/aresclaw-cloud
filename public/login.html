@@ -8,10 +8,10 @@
 </head>
 <body class="login-page">
   <main class="login-card">
-    <p class="eyebrow">ARESCLAW CLOUD / WORKSPACE GATEWAY</p>
-    <h1>云沙盒工作区</h1>
-    <p class="subtitle">登录后先进入零算力门户查看历史会话与云端文件，按需唤醒完整原生 DSH 工作区。</p>
-    <form method="post" action="/_ac/login" class="login-form">
+    <p class="eyebrow">ARESCLAW CLOUD / SANDBOX GATEWAY</p>
+    <h1>云沙盒</h1>
+    <p class="subtitle">登录后先进入零算力门户查看历史会话与云端文件，按需唤醒沙盒中的 DSH。</p>
+    <form method="post" class="login-form">
       <label>
         <span>账号</span>
         <input type="text" name="user" required maxlength="32" autocomplete="username" placeholder="demo1">
@@ -23,7 +23,7 @@
       <button type="submit" class="btn btn-primary">登录门户</button>
     </form>
     <!--ERROR_SLOT-->
-    <p class="footnote">空闲 5 分钟或全部设备退出后自动保存工作区与原生会话并回收沙盒。</p>
+    <p class="footnote">空闲 5 分钟或全部设备退出后自动按策略保存文件与原生会话并回收沙盒。</p>
   </main>
 </body>
 </html>

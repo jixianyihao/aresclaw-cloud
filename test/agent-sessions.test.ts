@@ -25,21 +25,21 @@ async function fixture(t: TestContext) {
   const tasks = {
     async enqueue(_owner: string, _ticket: string, input: Input) {
       runs.push(input)
-      return { id: 'run-1', state: 'queued', session_id: null }
+      return { id: 'run-1', state: 'queued', session_id: null, payload: JSON.stringify(input) }
     },
   } as Tasks
   const api = new AgentApi(clients, tasks, {} as never)
   const synced: string[] = []
   const requests: { ws: string; method: string; args: { request?: { throughSeq?: number } } }[] = []
   const pool: SessionPool = {
-    async use(user, action, _warm, workspaceId = user) {
+    async use(user, action, _warm, sandboxId = user) {
       assert.equal(user, 'alice')
-      if (!['alice', 'ws-a', 'ws-b'].includes(workspaceId))
-        throw Object.assign(Error('workspace-forbidden'), { statusCode: 403 })
+      if (!['alice', 'ws-a', 'ws-b'].includes(sandboxId))
+        throw Object.assign(Error('sandbox-forbidden'), { statusCode: 403 })
       return action({
         dshCookie: 'session-cookie',
         handle: {
-          user, workspaceId, id: workspaceId, cubeSandboxId: workspaceId, provider: 'cubesandbox',
+          user, sandboxId, id: sandboxId, cubeSandboxId: sandboxId, provider: 'cubesandbox',
           serviceUrl: origin, serviceToken: 'internal', workDir: '/workspace/project', dshHome: '/dsh',
           createdAt: 0, renewedAt: 0,
         },
@@ -87,7 +87,7 @@ it('creates, lists, recovers and continues the same session in each chosen sandb
   for (const ws of ['ws-a', 'ws-b']) {
     const runsBefore = runs.length
     const ref = await api.createSession(ws)
-    assert.deepEqual(ref, { workspace_id: ws, session_id: 'session-' + ws })
+    assert.deepEqual(ref, { sandbox_id: ws, session_id: 'session-' + ws })
     const list = await api.listSessions(ws)
     assert.deepEqual(list.items.map(item => item.session_id), [ref.session_id])
     assert.equal((await api.getSession(list.items[0]!)).state.active, false)
@@ -104,26 +104,33 @@ it('creates, lists, recovers and continues the same session in each chosen sandb
     })
     assert.equal(runs.length, runsBefore, 'reading or restoring history must not submit another prompt')
     await api.continueSession(restored, 'continue')
-    assert.equal(runs.at(-1)?.workspaceId, ws)
+    assert.equal(runs.at(-1)?.sandboxId, ws)
     assert.equal(runs.at(-1)?.sessionId, ref.session_id)
   }
   assert.deepEqual(synced, ['ws-a', 'ws-b'])
   assert.deepEqual(requests.filter(r => r.method === 'session/create').map(r => r.ws), synced)
-  assert.equal((await api.listSessions()).workspace_id, 'alice')
+  assert.equal((await api.listSessions()).sandbox_id, 'alice')
 })
 
-it('rejects foreign workspaces, unbound clients, malformed selectors and missing sessions without fallback', async t => {
+it('rejects foreign sandboxes, unbound clients, malformed selectors and missing sessions without fallback', async t => {
   const { api, requests, runs, origin } = await fixture(t)
   await assert.rejects(api.createSession('ws-other'), /403/)
   await assert.rejects(new AresClaw(origin, batchToken).listSessions('ws-a'), /403/)
   await assert.rejects(api.listSessions(''), /400/)
-  const ref = { workspace_id: 'ws-a', session_id: 'session-ws-b' }
+  const ref = { sandbox_id: 'ws-a', session_id: 'session-ws-b' }
   await assert.rejects(api.sessionMessages(ref, { max_messages: 0 }), /400/)
   await assert.rejects(api.sessionMessages(ref, { before_seq: -1 }), /400/)
-  const ambiguous = await fetch(origin + '/v1/agent/sessions?workspace_id=ws-a&workspace_id=ws-b', {
+  const ambiguous = await fetch(origin + '/v1/agent/sessions?sandbox_id=ws-a&sandbox_id=ws-b', {
     headers: { authorization: 'Bearer ' + token },
   })
   assert.equal(ambiguous.status, 400)
+  const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' }
+  const old = { method: 'POST', headers, body: JSON.stringify({ workspace_id: 'ws-a' }) }
+  assert.equal((await fetch(origin + '/v1/agent/sessions?workspace_id=ws-a', { headers })).status, 400)
+  assert.equal((await fetch(origin + '/v1/agent/sessions', old)).status, 400)
+  assert.equal((await fetch(origin + '/v1/agent/runs', {
+    ...old, body: JSON.stringify({ workspace_id: 'ws-a', prompt: 'go' }),
+  })).status, 400)
   assert.equal(requests.length, 0)
   await assert.rejects(api.restoreSession(ref), /404.*session-not-found/)
   assert.deepEqual(requests.map(r => [r.ws, r.method]), [['ws-a', 'session/state']])
@@ -144,6 +151,6 @@ assert session['history']['records'][0]['event']['data']['text'] == 'history-ws-
 assert not api.session_messages(session, before_seq=6, through_seq=9)['has_more']
 assert api.continue_session(session, 'hello')['state'] == 'queued'
 `, origin, token])
-  assert.equal(runs[0]?.workspaceId, 'ws-b')
+  assert.equal(runs[0]?.sandboxId, 'ws-b')
   assert.equal(runs[0]?.sessionId, 'session-ws-b')
 })

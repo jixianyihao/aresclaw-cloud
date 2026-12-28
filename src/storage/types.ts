@@ -22,7 +22,9 @@ export interface UserManifest {
   sessionPersist?: boolean
   indexBlob: BlobRef
   nextWakeAt?: number | null
+  /** Stable AresClaw ID. Pre-migration Cube manifests used the instance fingerprint here. */
   sandboxId?: string
+  cubeSandboxId?: string
   reason: SyncReason
 }
 

@@ -1,7 +1,7 @@
 import type { Database } from './db.js'
-import type { WorkspacePolicy } from '../runtime/lifecycle-policy.js'
+import type { SandboxPolicy } from '../runtime/lifecycle-policy.js'
 
-type IdlePolicy = WorkspacePolicy['idlePolicy']
+type IdlePolicy = SandboxPolicy['idlePolicy']
 
 export type RestoreMode = 'on_demand' | 'inputs_only'
 
@@ -82,7 +82,7 @@ export const BUILTIN_PROFILES: Record<string, Omit<SandboxProfile, 'cubeTemplate
   },
 }
 
-export function workspacePolicyFromProfile(profile: SandboxProfile): WorkspacePolicy {
+export function sandboxPolicyFromProfile(profile: SandboxProfile): SandboxPolicy {
   return {
     ephemeral: profile.restoreMode === 'inputs_only',
     idlePolicy: profile.defaultIdlePolicy,

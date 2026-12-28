@@ -30,18 +30,21 @@ it('seals old and new envd credentials, binds them to the sandbox and clears rev
     const box = new SecretBox(randomBytes(32).toString('hex'))
     const keys = new SandboxKeys(db,box)
     const legacy = new SandboxKeys(db)
-    const record = { account: 'sub', provider: 'cubesandbox', envdToken: 'test-token' }
-    await legacy.record({...record, sandboxId:'a'})
-    await keys.record({...record, sandboxId:'b'})
+    const record = { account: 'sub', sandboxId: 'sb-test', provider: 'cubesandbox', envdToken: 'test-token' }
+    await legacy.record({ ...record, cubeSandboxId: 'a' })
+    await keys.record({ ...record, cubeSandboxId: 'b' })
     await keys.protectExisting()
     await keys.protectExisting()
-    const [one, two] = await db.rows<{envd_token:string}>('SELECT envd_token FROM ac_sandbox_keys ORDER BY sandbox_id')
+    const [one, two] = await db.rows<{ envd_token: string }>(
+      'SELECT envd_token FROM ac_sandbox_keys WHERE sandbox_id=? ORDER BY cube_sandbox_id', record.sandboxId,
+    )
     assert.match(one!.envd_token, /^v1:/)
     assert.notEqual(one!.envd_token, two!.envd_token)
     assert.throws(() => box.open(one!.envd_token, 'envd:b'))
     assert.equal((await keys.getActive('a'))?.envd_token, record.envdToken)
     await keys.revoke('a')
-    assert.equal((await db.rows("SELECT envd_token FROM ac_sandbox_keys WHERE sandbox_id='a'"))[0]!.envd_token,'')
+    assert.equal((await db.rows("SELECT envd_token FROM ac_sandbox_keys WHERE cube_sandbox_id='a'"))[0]!.envd_token, '')
+    assert.equal((await keys.getActive('b'))?.envd_token, record.envdToken)
   } finally { await db.close(); await rm(dir, {recursive:true,force:true}) }
 })
 

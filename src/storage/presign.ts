@@ -6,14 +6,14 @@ import type { SignedTransfer } from './presign-aws.js'
 /** Server-side only. There is no HTTP endpoint for signing raw archive keys or workspace backups. */
 export async function presignArchive(
   storage: StorageBackend, user: string, ref: BlobRef, method: 'GET' | 'PUT',
-  maxBytes = 100 * 1024 * 1024, workspaceId?: string,
+  maxBytes = 100 * 1024 * 1024, sandboxId?: string,
 ): Promise<SignedTransfer | undefined> {
   if (!(storage instanceof S3Storage)) return undefined
-  const scopedWs = workspaceId && workspaceId !== user ? workspaceId : undefined
-  const match = scopedWs
+  const namedId = sandboxId && sandboxId !== user ? sandboxId : undefined
+  const match = namedId
     ? /^users\/[^/]+\/workspaces\/[^/]+\/(?:profile|sessions\/([a-zA-Z0-9_-]+))\/([a-zA-Z0-9_-]+)\.tar\.zst$/.exec(ref.key)
     : /^users\/[^/]+\/(?:profile|sessions\/([a-zA-Z0-9_-]+))\/([a-zA-Z0-9_-]+)\.tar\.zst$/.exec(ref.key)
-  if (!match || ref.key !== userStateKey(user, match[2]!, match[1], scopedWs) ||
+  if (!match || ref.key !== userStateKey(user, match[2]!, match[1], namedId) ||
       !Number.isSafeInteger(maxBytes) || ref.bytes < 1 || ref.bytes > maxBytes) {
     throw new Error('Invalid state transfer scope')
   }

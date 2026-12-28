@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -14,7 +14,7 @@ import { TaskBusy } from '../src/agent/native.js'
 import { Files } from '../src/agent/files.js'
 import { AgentApi } from '../src/agent/http.js'
 import { Tasks } from '../src/agent/tasks.js'
-import { Workspaces } from '../src/agent/workspaces.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SecretBox } from '../src/auth/seal.js'
 import { SessionStore } from '../src/auth/sessions.js'
@@ -25,6 +25,7 @@ import { ResumeStore } from '../src/runtime/resume-store.js'
 import { createAresClawServer } from '../src/server/app.js'
 import { watchTurns } from '../src/server/fleet-events.js'
 import { GatewayLifecycle } from '../src/server/lifecycle.js'
+import { packDirToTarZst } from '../src/storage/archive.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import type { GatewayCache } from '../src/storage/redis.js'
 
@@ -80,15 +81,15 @@ async function setup(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'stateless-ha-'))
   const db = await openDatabase(dir)
   t.after(async () => { await db.close(); await rm(dir, { recursive: true, force: true }) })
-  const ws = new Workspaces(db)
-  await ws.ensure()
+  const sandboxes = new Sandboxes(db)
+  await sandboxes.ensure()
   const box = new SecretBox(key)
   const keys = new SandboxKeys(db, box)
   const resumeStore = new ResumeStore(db, box)
   const cache = createMemoryCache()
 
   const cubeId = 'cube-vm-1'
-  const sandboxId = createHash('sha256').update(cubeId).digest('hex').slice(0, 12)
+  const sandboxId = 'alice'
   const traffic = 'cube-traffic-secret'
   const launchPath = '/?token=launchtok'
   let vmState = 'running'
@@ -98,6 +99,10 @@ async function setup(t: TestContext) {
   const cube = createServer(async (req, res) => {
     let body = ''
     for await (const chunk of req) body += chunk
+    if (req.url?.startsWith('/v2/sandboxes?') && req.method === 'GET') {
+      const instances = vmState === 'missing' ? [] : [{ sandboxID: cubeId, state: vmState }]
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(instances))
+    }
     if (req.url === `/sandboxes/${cubeId}/timeout` && req.method === 'POST') {
       cubeApiCalls.push('timeout:' + body)
       return res.writeHead(vmState === 'missing' ? 404 : 204).end()
@@ -158,19 +163,19 @@ async function setup(t: TestContext) {
   })
   const cubeUrl = 'http://127.0.0.1:' + await listen(t, cube)
 
-  // Seed a running workspace with NO ac_environments owner lease (stateless steady state!).
+  // Simulate a running sandbox after its transition lease has been released.
   await keys.record({ sandboxId, account: 'alice', provider: 'cubesandbox', cubeSandboxId: cubeId, envdToken: 'envd-secret' })
-  await resumeStore.saveRunning('alice', sandboxId, {
+  await resumeStore.saveRunning(sandboxId, cubeId, {
     cubeId, template: 'ac-dsh', traffic, createdAt: 1000, dshPid: 101, launchPath,
   })
   const seedOwner = await new Environments(db, 30_000).acquire('alice')
-  const claimed = await ws.claim('alice', seedOwner.holder)
-  await ws.update('alice', claimed.leaseEpoch, {
+  const claimed = await sandboxes.claim('alice', seedOwner.holder)
+  await sandboxes.update('alice', claimed.leaseEpoch, {
     state: 'running',
-    sandboxId,
+    cubeSandboxId: cubeId,
     templateId: 'ac-dsh',
-    trafficTokenEnc: box.seal(traffic, 'traffic:alice:' + sandboxId),
-    dshCookieEnc: box.seal('dsh=owner', 'dsh:alice:' + sandboxId),
+    trafficTokenEnc: box.seal(traffic, 'traffic:alice:' + cubeId),
+    dshCookieEnc: box.seal('dsh=owner', 'dsh:alice:' + cubeId),
   })
   await seedOwner.release()
 
@@ -194,7 +199,7 @@ async function setup(t: TestContext) {
     const runtime = new CubeSandboxRuntime(config.cube, 180_000, config.guestDir, undefined, keys, resumeStore)
     let failure: string | undefined
     const pool = new AccountSandboxPool({
-      workspaces: ws,
+      sandboxes,
       cache,
       sealBox: box,
       runtime,
@@ -216,7 +221,7 @@ async function setup(t: TestContext) {
     const clients = new Clients([{ id: 'service', user: 'alice', scopes: ['aresclaw.sandbox.lifecycle'],
       tokenSha256: createHash('sha256').update(pat).digest('hex') }], user => accounts.has(user))
     const agent = new AgentApi(clients, new Tasks(db), new Files(storage), {
-      pool, workspaces: ws, db, cache, sandbox() { throw Error('status must not open a VM') },
+      pool, sandboxes, db, cache, sandbox() { throw Error('status must not open a VM') },
     })
     const server = createAresClawServer({ config, accounts, pool, storage, sessions, lifecycle, agent })
     const address = await listen(t, server)
@@ -240,10 +245,54 @@ async function setup(t: TestContext) {
     ...init, headers: { cookie, origin: origin.origin, ...init.headers },
   })
   return {
-    db, ws, cache, config, sandboxId, cubeId, nowRef, login,
+    db, storage, cache, config, sandboxId, cubeId, nowRef, login,
     replicaA, replicaB, replicaC, sendTo, cookie, calls, cubeApiCalls, replica,
   }
 }
+
+it('reads sessions and files under the original named sandbox object prefix on any replica', async t => {
+  const { db, storage, replicaA, replicaB, replicaC, sendTo, login, cubeApiCalls } = await setup(t)
+  const sandboxId = 'ws-001122334455'
+  await db.rows('INSERT INTO sandboxes(sandbox_id,owner_sub,name) VALUES (?,?,?)', sandboxId, 'alice', 'original')
+  const dir = await mkdtemp(join(tmpdir(), 'sandbox-archive-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'saved.txt'), 'original file')
+  const root = 'users/alice/workspaces/' + sandboxId
+  const file = await storage.put(root + '/revs/1/workspace.tar.zst', await packDirToTarZst(dir))
+  const session = { sessionId: 'chat-1', title: 'original chat', messages: [{ role: 'user', text: 'hello' }] }
+  const indexBlob = await storage.putJson(root + '/revs/1/index.json', { sessions: [session], files: [] })
+  const manifest = await storage.putJson(root + '/manifest.json', {
+    schemaVersion: 1, user: 'alice', sandboxId: '123456789abc', revision: 1, workspaceBlob: file, indexBlob,
+  })
+  const path = '/_ac/api/sessions/chat-1?sandbox_id=' + sandboxId
+  assert.deepEqual(await (await sendTo(replicaA, path)).json(), { session })
+  const download = await sendTo(replicaB, '/_ac/api/files/download?path=saved.txt&sandbox_id=' + sandboxId)
+  assert.equal(download.status, 200)
+  assert.equal(await download.text(), 'original file')
+  assert.equal((await sendTo(replicaC, path, { headers: { cookie: await login('bob') } })).status, 403)
+  assert.equal((await sendTo(replicaC, '/_ac/api/sessions/chat-1')).status, 404)
+  const untouched = await storage.get(manifest.key)
+  assert.ok(untouched)
+  assert.equal(createHash('sha256').update(untouched).digest('hex'), manifest.sha256)
+  assert.deepEqual(cubeApiCalls, [])
+})
+
+it('reuses an existing DSH login after migration and ignores cached routes with obsolete IDs', async t => {
+  const { db, cache, sandboxId, cubeId, replicaB, sendTo, calls, cubeApiCalls } = await setup(t)
+  const box = new SecretBox(key)
+  const fingerprint = createHash('sha256').update(cubeId).digest('hex').slice(0, 12)
+  await db.rows('UPDATE sandboxes SET dsh_cookie_enc=? WHERE sandbox_id=?',
+    box.seal('dsh=prior', 'dsh:' + sandboxId + ':' + fingerprint), sandboxId)
+  const oldRoute = { user: 'alice', id: fingerprint, serviceUrl: replicaB.url, launchPath: '/?token=stale' }
+  cache.routes.set(sandboxId, box.seal(JSON.stringify(oldRoute), 'route:' + sandboxId))
+  const response = await sendTo(replicaB, '/api/ping')
+  assert.equal(response.status, 200)
+  assert.equal(calls.length, 1)
+  const request = JSON.parse(calls[0]!)
+  assert.equal(request.cookie, 'dsh=prior')
+  assert.equal(request.cubeId, cubeId)
+  assert.deepEqual(cubeApiCalls, [])
+})
 
 it('routes authenticated HTTP directly from any replica to CubeProxy with zero hops, zero connect() and zero owner lease', async t => {
   const { login, replicaA, replicaB, replicaC, sendTo, calls, cubeApiCalls, cubeId, cache } = await setup(t)
@@ -360,17 +409,19 @@ async function runningFleet(t: TestContext, count: number) {
   const seed = await runtime.resolveRunning('alice')
   assert.ok(seed)
   await db.rows(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?)
-    INSERT INTO workspaces(workspace_id,owner_sub,name,sandbox_id,sandbox_state,last_active_at)
-    SELECT 'ws-'||n, 'alice', 'project', 'ws-'||n, 'running', last_active_at
-    FROM ids CROSS JOIN workspaces WHERE workspace_id='alice'`, count - 1)
+    INSERT INTO sandboxes(sandbox_id,owner_sub,name,cube_sandbox_id,sandbox_state,last_active_at)
+    SELECT 'sb-'||n, 'alice', 'sandbox', 'cube-'||n, 'running', last_active_at
+    FROM ids CROSS JOIN sandboxes WHERE sandbox_id='alice'`, count - 1)
   runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
-  runtime.resolveRunning = async id => id === 'alice' ? seed : {
-    ...seed, handle: { ...seed.handle, workspaceId: id, id, cubeSandboxId: id },
+  runtime.resolveRunning = async sandboxId => {
+    if (sandboxId === 'alice') return seed
+    const cubeSandboxId = sandboxId.replace(/^sb-/, 'cube-')
+    return { ...seed, handle: { ...seed.handle, sandboxId, id: cubeSandboxId, cubeSandboxId } }
   }
   return fleet
 }
 
-it('visits all 2,000 running workspaces once with bounded concurrency even across a slow scan', async t => {
+it('visits all 2,000 running sandboxes once with bounded concurrency even across a slow scan', async t => {
   const { replicaA: { pool, runtime }, cache, nowRef, cubeId } = await runningFleet(t, 2000)
   const pages = t.mock.method(cache, 'getActivities')
   const visits: string[] = []
@@ -386,7 +437,7 @@ it('visits all 2,000 running workspaces once with bounded concurrency even acros
     }
     await new Promise<void>(resolve => setImmediate(resolve))
     active--
-    if (id === 'ws-100') throw Error('one timeout request failed')
+    if (id === 'cube-100') throw Error('one timeout request failed')
     return true
   }
   await pool.tick()
@@ -396,7 +447,7 @@ it('visits all 2,000 running workspaces once with bounded concurrency even acros
   assert.ok(visits.includes(cubeId))
   assert.ok(peak > 1 && peak <= 16)
   assert.deepEqual(pages.mock.calls.map(call => call.arguments[0].length), [500, 500, 500, 500])
-  assert.equal(pool.getEvents('ws-100').at(-1)?.detail, 'renew-unconfirmed')
+  assert.equal(pool.getEvents('sb-100').at(-1)?.detail, 'renew-unconfirmed')
 })
 
 it('stops dispatching renewals when another gateway takes the governance lease', async t => {
@@ -452,9 +503,11 @@ it('checks machine scopes and reports running/paused status directly from any re
   assert.equal((await sendTo(replicaB, path)).status, 401)
   assert.equal((await sendTo(replicaB, path + '/files', { headers })).status, 403)
   assert.equal((await fetch(replicaB.url + '/api/session/list', { headers })).status, 401)
-  const res = await sendTo(replicaB, path + '?user=bob', { headers })
+  assert.equal((await sendTo(replicaB, path + '?user=bob', { headers })).status, 400)
+  assert.equal((await sendTo(replicaB, path + '?sandbox_id=bob', { headers })).status, 403)
+  const res = await sendTo(replicaB, path + '?sandbox_id=' + sandboxId, { headers })
   assert.equal(res.status, 200)
-  assert.deepEqual(await res.json(), { id: sandboxId, state: 'running' })
+  assert.deepEqual(await res.json(), { sandbox_id: sandboxId, state: 'running' })
   assert.deepEqual(calls, [])
 })
 
@@ -504,27 +557,27 @@ it('the browser retries a draining replica and requests reattachment without sen
 
 it('preserves backpressure and lifecycle errors on any replica', async t => {
   const { replicaB, sendTo } = await setup(t)
-  for (const error of ['sandbox-quota-exceeded', 'workspace-restore-limit']) {
+  for (const error of ['sandbox-quota-exceeded', 'sandbox-restore-limit']) {
     replicaB.fail(error)
     const response = await sendTo(replicaB, '/_ac/api/wake', { method: 'POST' })
     assert.equal(response.status, 429)
     assert.equal(response.headers.get('retry-after'), '5')
     assert.deepEqual(await response.json(), { error })
   }
-  replicaB.fail('workspace-pause-unavailable')
+  replicaB.fail('sandbox-pause-unavailable')
   const response = await sendTo(replicaB, '/_ac/api/sleep', { method: 'POST' })
   assert.equal(response.status, 409)
-  assert.deepEqual(await response.json(), { error: 'workspace-pause-unavailable' })
+  assert.deepEqual(await response.json(), { error: 'sandbox-pause-unavailable' })
 })
 
-it('invalidates route cache and rejects reconnect when a workspace is paused', async t => {
+it('invalidates route cache and rejects reconnect when a sandbox is paused', async t => {
   const { db, cache, replicaB, sendTo, calls } = await setup(t)
-  // Running workspace can rebind via /_ac/api/reconnect.
+  // Running sandbox can rebind via /_ac/api/reconnect.
   assert.equal((await sendTo(replicaB, '/_ac/api/reconnect', { method: 'POST' })).status, 200)
   assert.ok(calls.includes('dsh-auth'))
 
-  // Transition workspace to paused and clear route cache.
-  await db.rows("UPDATE workspaces SET sandbox_state='paused'")
+  // Transition sandbox to paused and clear route cache.
+  await db.rows("UPDATE sandboxes SET sandbox_state='paused'")
   await cache.delRoute('alice')
   const state = await (await sendTo(replicaB, '/_ac/api/state?connection=1')).json()
   assert.equal(state.sandbox.state, 'paused')

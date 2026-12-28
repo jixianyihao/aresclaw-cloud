@@ -356,12 +356,13 @@ async function main(): Promise<void> {
     // 3. Wake sandbox #1 -> verify bridge rejects unauthorized callers.
     const wake1Res = await req('/_ac/api/wake', { method: 'POST', headers: { origin } })
     assert.equal(wake1Res.status, 200)
-    const wake1 = (await wake1Res.json()) as { sandboxId: string }
+    const wake1 = (await wake1Res.json()) as { sandbox_id: string }
     const active1 = pool.getActive('demo1')
     assert.ok(active1)
     const unauthBridge = await fetch(`${active1.handle.serviceUrl}/_bridge/ready`)
     assert.equal(unauthBridge.status, 403)
-    console.log('STEP_2_BRIDGE_AUTH_AND_WAKE_OK', wake1.sandboxId)
+    assert.equal(wake1.sandbox_id, 'demo1')
+    console.log('STEP_2_BRIDGE_AUTH_AND_WAKE_OK', wake1.sandbox_id)
 
     // 4. HTML proxy + injected activity.mjs + WebSocket 101.
     const htmlRes = await req('/')
@@ -494,7 +495,7 @@ async function main(): Promise<void> {
 
     // 8. Wake sandbox #2 -> verify restored report.txt, .check, and native DSH session list.
     const personal = new AresClaw(origin, personalToken)
-    const ref = { workspace_id: 'demo1', session_id: sessionId }
+    const ref = { sandbox_id: 'demo1', session_id: sessionId }
     const callsBeforeRestore = mockLlm.stats.calls
     const restored = await personal.restoreSession(ref)
     assert.equal(restored.session_id, sessionId)
@@ -506,10 +507,11 @@ async function main(): Promise<void> {
 
     const wake2Res = await req('/_ac/api/wake', { method: 'POST', headers: { origin } })
     assert.equal(wake2Res.status, 200)
-    const wake2 = (await wake2Res.json()) as { sandboxId: string }
-    assert.notEqual(wake2.sandboxId, wake1.sandboxId)
+    const wake2 = (await wake2Res.json()) as { sandbox_id: string }
+    assert.equal(wake2.sandbox_id, wake1.sandbox_id)
     const active2 = pool.getActive('demo1')
     assert.ok(active2)
+    assert.notEqual(active1.handle.id, active2.handle.id)
     const restoredReport = await fs.readFile(path.join(active2.handle.workDir, 'report.txt'), 'utf8')
     assert.equal(restoredReport.trim(), MARKER)
     await fs.access(path.join(active2.handle.workDir, '.check'))
@@ -519,7 +521,7 @@ async function main(): Promise<void> {
       listRes.items.some((i) => i.sessionId === sessionId),
       'Restored DSH session missing from session/list',
     )
-    console.log('STEP_7_CROSS_SANDBOX_RESTORE_OK', { sandbox1: wake1.sandboxId, sandbox2: wake2.sandboxId })
+    console.log('STEP_7_CROSS_INSTANCE_RESTORE_OK', { sandbox_id: wake2.sandbox_id })
 
     const sdk = async (token: string, route: string, data?: unknown, key = randomUUID()) => {
       const response = await fetch(origin + '/v1/' + route, {
@@ -547,7 +549,7 @@ async function main(): Promise<void> {
     const followup = await done(personalToken, requests[0].value.run_id)
     assert.equal(followup.session_id, sessionId)
     assert.ok(followup.text.includes('DONE_WITH_REAL_SHELL'))
-    assert.equal(pool.getActive('demo1')?.handle.id, wake2.sandboxId)
+    assert.equal(pool.getActive('demo1')?.handle.id, active2.handle.id)
     assert.equal((await sdk(batchToken, 'agent/runs/' + followup.run_id)).code, 404)
     assert.equal((await sdk(batchToken, 'agent/runs', { mode: 'personal', prompt: 'invalid' })).code, 403)
     const fresh = await personal.createSession('demo1')
@@ -588,7 +590,7 @@ async function main(): Promise<void> {
       assert.equal(data.toString('utf8').trim(), MARKER)
       assert.equal((await sdk(personalToken, 'artifacts/' + a.id)).code, 404)
     }
-    assert.equal(pool.getActive('demo1')?.handle.id, wake2.sandboxId)
+    assert.equal(pool.getActive('demo1')?.handle.id, active2.handle.id)
     assert.deepEqual(await fs.readdir(path.join(tmpData, 'active')), ['demo1'])
     console.log('SDK_BATCH_FILES_AND_DESTROY_OK')
     const plan = await sdk(batchToken, 'agent/schedules', {
@@ -643,7 +645,7 @@ async function main(): Promise<void> {
       await new Promise((r) => setTimeout(r, 200))
       const active = pool.getActive('demo1')
       if (active && mockLlm.stats.calls > before && !delivered) {
-        assert.notEqual(active.handle.id, wake2.sandboxId)
+        assert.notEqual(active.handle.id, active2.handle.id)
         const history = await direct<{ records: { targetSessionId: string }[] }>(active, 'schedule/history', {
           id: task.id,
           limit: 10,

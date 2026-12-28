@@ -1,15 +1,19 @@
-// Injected into native DSH Web at `/` or `/w/{workspaceId}/`.
-// Sends throttled user-activity heartbeats and renders a minimal floating workspace capsule.
+// Injected into native DSH Web at `/` or `/w/{sandbox_id}/`.
+// Sends throttled user-activity heartbeats and renders a minimal floating sandbox capsule.
 const MIN_INTERVAL_MS = 15_000
 let lastSent = 0
 let sleeping = false
 
-const WS_ID = typeof window.__ARES_WS_ID === 'string' ? window.__ARES_WS_ID : ''
+const SANDBOX_ID = typeof window.__ARES_SANDBOX_ID === 'string' ? window.__ARES_SANDBOX_ID : ''
 function apiPath(base, query = '') {
   const params = []
   if (query) params.push(query)
-  if (WS_ID) params.push('ws=' + encodeURIComponent(WS_ID))
+  if (SANDBOX_ID) params.push('sandbox_id=' + encodeURIComponent(SANDBOX_ID))
   return params.length ? `${base}?${params.join('&')}` : base
+}
+
+function login() {
+  location.href = apiPath('/_ac/login')
 }
 
 function reportActivity() {
@@ -62,7 +66,7 @@ function mountCapsule() {
   }
 
   const status = document.createElement('span')
-  status.textContent = '云工作区'
+  status.textContent = '云沙盒'
   status.style.cssText = 'padding:0 4px;font-weight:600;color:#8ee4c9;'
 
   let actionBusy = false
@@ -81,6 +85,7 @@ function mountCapsule() {
     status.textContent = '保存中...'
     try {
       const res = await fetch(apiPath('/_ac/api/sync'), { method: 'POST', credentials: 'same-origin' })
+      if (res.status === 401) return login()
       if (!res.ok) throw new Error(String(res.status))
       const data = await res.json()
       status.textContent = `已存 v${data.revision}`
@@ -98,8 +103,9 @@ function mountCapsule() {
     status.textContent = '休眠中...'
     try {
       const res = await fetch(apiPath('/_ac/api/sleep'), { method: 'POST', credentials: 'same-origin' })
+      if (res.status === 401) return login()
       if (!res.ok) throw new Error(String(res.status))
-      window.location.replace('/_ac/')
+      window.location.replace(apiPath('/_ac/'))
     } catch {
       sleeping = false
       status.textContent = '休眠失败'
@@ -109,7 +115,7 @@ function mountCapsule() {
 
   bar.append(
     status,
-    makeLink('门户', '/_ac/'),
+    makeLink('门户', apiPath('/_ac/')),
     saveBtn,
     sleepBtn,
   )
@@ -128,10 +134,7 @@ async function checkConnection() {
   try {
     if (sleeping) return
     const res = await fetch(apiPath('/_ac/api/state', 'connection=1'), { credentials: 'same-origin', signal: AbortSignal.timeout(10_000) })
-    if (res.status === 401) {
-      location.href = '/_ac/login'
-      return
-    }
+    if (res.status === 401) return login()
     if (res.status === 503) interval = 2_000
     if (!res.ok) return
     const data = await res.json()
@@ -139,17 +142,18 @@ async function checkConnection() {
     interval = 10_000
     if (data.reconnect) {
       if (++attempts > 3) {
-        location.href = '/_ac/'
+        location.href = apiPath('/_ac/')
         return
       }
       const restored = await fetch(apiPath('/_ac/api/reconnect'), { method: 'POST', credentials: 'same-origin' })
       if (restored.ok && !sleeping) location.reload()
-      if (restored.status === 409) location.href = '/_ac/'
+      if (restored.status === 401) return login()
+      if (restored.status === 409) location.href = apiPath('/_ac/')
       return
     }
     attempts = 0
     if (['sleeping', 'paused'].includes(data?.sandbox?.state)) {
-      location.href = '/_ac/'
+      location.href = apiPath('/_ac/')
     }
   } catch {
     // Ignore transient network blips.

@@ -91,8 +91,8 @@ async function setup(t: TestContext) {
   const origin = await listen(t, createAresClawServer({ accounts, config, storage, pool, sessions, oauth }))
   const send = (path: string, cookie = '', method = 'GET') =>
     fetch(origin + path, { method, headers: { cookie }, redirect: 'manual' })
-  const begin = async () => {
-    const start = await send('/_ac/login')
+  const begin = async (loginPath = '/_ac/login') => {
+    const start = await send(loginPath)
     assert.equal(start.status, 302)
     const browser = start.headers.getSetCookie()[0]!.split(';')[0]!
     const redirect = await fetch(start.headers.get('location')!, { redirect: 'manual' })
@@ -113,6 +113,21 @@ async function setup(t: TestContext) {
   return { idp, pool, origin, calls, begin, login, send, accounts, env, sessions, runtime,
     expireDsh: () => { rejectProbe = true } }
 }
+
+it('restores only the sandbox selected before OAuth and still checks ownership after login', async t => {
+  const { begin, send, calls } = await setup(t)
+  const page = await send('/w/ws-original/')
+  assert.equal(page.status, 303)
+  assert.equal(page.headers.get('location'), '/_ac/login?sandbox_id=ws-original')
+  const { browser, path } = await begin(page.headers.get('location')! + '&returnTo=https://other.invalid/')
+  const done = await send(path + '&sandbox_id=sb-changed', browser)
+  assert.equal(done.status, 303)
+  assert.equal(done.headers.get('location'), '/_ac/?sandbox_id=ws-original')
+  const cookie = done.headers.getSetCookie().find(c => c.startsWith('acaccess='))!.split(';')[0]!
+  assert.equal((await send(done.headers.get('location')!, cookie)).status, 404)
+  assert.equal((await send('/_ac/login?sandbox_id=//other.invalid/')).status, 400)
+  assert.equal(calls.length, 0)
+})
 
 it('web OAuth binds w3-sso only at DSH login and keeps browser sessions separate on a shared VM', async t => {
   const { idp, calls, origin, login, send, pool } = await setup(t)

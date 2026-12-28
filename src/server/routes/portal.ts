@@ -3,16 +3,17 @@ import path from 'node:path'
 import type { FastifyInstance } from 'fastify'
 import type { UserSession } from '../../auth/sessions.js'
 import { writeDomainError, type ServerContext } from '../context.js'
-import { handlePortalApi } from '../portal-api.js'
+import { handlePortalApi, readJsonBody } from '../portal-api.js'
 import { handlePresign } from '../presign.js'
-import { isWorkspaceOriginAllowed, parseWorkspaceContext } from '../workspace-route.js'
+import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
+import { loginRequired } from './auth.js'
 
 declare module 'fastify' {
   interface FastifyRequest {
     acSession?: UserSession
     acExpectedOrigin?: string
     acUrl?: URL
-    acWorkspaceId?: string
+    acSandboxId?: string
   }
 }
 
@@ -29,39 +30,45 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
 
   app.addHook('preHandler', async (req, reply) => {
     const expectedOrigin = ctx.resolveExpectedOrigin(req.raw)
-    if (!isWorkspaceOriginAllowed(req.raw, expectedOrigin, config.workspaceDomain)) {
+    if (!isSandboxOriginAllowed(req.raw, expectedOrigin, config.workspaceDomain)) {
       return reply.code(403).send('')
     }
     const session = await ctx.resolveSession(req.raw)
-    if (!session) {
-      const pathname = (req.raw.url || '/').split('?', 1)[0]
-      if (req.method === 'GET' && (pathname === '/_ac' || pathname === '/_ac/')) {
-        return reply.code(303).header('location', '/_ac/login').send('')
-      }
-      return reply.code(401).send({ error: 'login-required' })
-    }
+    if (!session) return loginRequired(req.raw, reply, ctx)
     if (session.oauth) {
       try {
         await sessions.refreshOAuth(session, req.raw, reply.raw)
       } catch {
         await sessions.revoke(session.token)
         reply.raw.setHeader('set-cookie', sessions.buildClearCookie())
-        return reply.code(401).send({ error: 'login-required' })
+        return loginRequired(req.raw, reply, ctx)
       }
     }
     const url = new URL(req.raw.url || '/', expectedOrigin)
-    const wsCtx = parseWorkspaceContext(req.raw, url, session.user, config.workspaceDomain)
-    if (wsCtx.workspaceId !== session.user && typeof pool.assertOwnedWorkspace === 'function') {
-      await pool.assertOwnedWorkspace(session.user, wsCtx.workspaceId)
+    const route = parseSandboxContext(req.raw, url, session.user, config.workspaceDomain)
+    if (route.sandboxId !== session.user && typeof pool.assertOwnedSandbox === 'function') {
+      await pool.assertOwnedSandbox(session.user, route.sandboxId)
+    }
+    // Mutating controls select via URL. Reject body selectors instead of touching the default sandbox.
+    if (req.method === 'POST' && /^\/_ac\/api\/(wake|sleep|sync|activity|reconnect)$/.test(url.pathname) &&
+        (Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'])) {
+      if (Object.keys(await readJsonBody(req.raw)).length) {
+        return reply.code(400).send({ error: 'invalid-sandbox-request' })
+      }
+    }
+    if (route.mode === 'subdomain' && req.method === 'GET' && url.pathname === '/_ac/' && config.publicOrigin) {
+      if (new URL(config.publicOrigin).host !== req.headers.host) {
+        return reply.code(303).header('location', portalPath('/_ac/', route.sandboxId, config.publicOrigin)).send('')
+      }
     }
     req.acSession = session
     req.acExpectedOrigin = expectedOrigin
     req.acUrl = url
-    req.acWorkspaceId = wsCtx.workspaceId
+    req.acSandboxId = route.sandboxId
   })
 
-  app.get('/_ac', async (_req, reply) => {
-    return reply.code(303).header('location', '/_ac/').send('')
+  app.get('/_ac', async (req, reply) => {
+    return reply.code(303).header('location', '/_ac/' + req.acUrl!.search).send('')
   })
 
   app.get('/_ac/', async (_req, reply) => {
@@ -75,27 +82,27 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
   })
 
   app.post('/_ac/api/reconnect', async (req, reply) => {
-    const active = await ctx.reconnect(req.acSession!, req.acWorkspaceId!)
+    const active = await ctx.reconnect(req.acSession!, req.acSandboxId!)
     return reply.code(active ? 200 : 409).send({ connected: Boolean(active) })
   })
 
   app.all('/_ac/api/*', async (req, reply) => {
     const session = req.acSession!
     const url = req.acUrl!
-    const workspaceId = req.acWorkspaceId!
+    const sandboxId = req.acSandboxId!
     const expectedOrigin = req.acExpectedOrigin!
 
     if (url.pathname === '/_ac/api/state' && req.method === 'GET' && url.searchParams.has('connection')) {
-      const status = await ctx.resolveStatus(session.user, workspaceId)
-      const active = status.state === 'running' ? await ctx.resolveActive(session, workspaceId) : null
+      const status = await ctx.resolveStatus(session.user, sandboxId)
+      const active = status.state === 'running' ? await ctx.resolveActive(session, sandboxId) : null
       const needReconnect = status.state === 'running' && !active
-      return reply.code(200).send({ reconnect: needReconnect, workspaceId, sandbox: { state: status.state } })
+      return reply.code(200).send({ reconnect: needReconnect, sandbox_id: sandboxId, sandbox: { state: status.state } })
     }
 
     reply.hijack()
     try {
       if (await handlePresign(req.raw, reply.raw, url, session.user, storage, {
-        workspaceId,
+        sandboxId,
         expectedOrigin,
         workspaceDomain: config.workspaceDomain,
         governance,
@@ -107,7 +114,7 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
         sessions,
         oauth: session.oauth,
         webAssets: ctx.webAssetsEnabled,
-        workspaceId,
+        sandboxId,
         publicOrigin: config.publicOrigin,
         workspaceDomain: config.workspaceDomain,
       })

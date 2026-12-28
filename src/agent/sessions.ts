@@ -1,12 +1,12 @@
 import { dshRpc, DshRpcFailure } from '../proxy/dsh-client.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
-import { isValidWorkspaceId } from '../server/workspace-route.js'
+import { isValidSandboxId } from '../server/sandbox-route.js'
 import { createDshSession, rpc, type Active } from './native.js'
 import { ApiError, requireField, type Tasks } from './tasks.js'
 
 export type SessionPool = Pick<AccountSandboxPool, 'use' | 'sync'>
 type SessionContext = { pool?: SessionPool; account: string; owner: string; tasks: Tasks }
-type SessionRef = { workspace_id: string; session_id: string }
+type SessionRef = { sandbox_id: string; session_id: string }
 type DshSummary = {
   sessionId: string
   updatedAt: number
@@ -22,14 +22,14 @@ type History = {
 }
 type Page = { beforeSeq?: number; throughSeq?: number; maxMessages?: number }
 
-async function listSessions(active: Active, workspaceId: string) {
+async function listSessions(active: Active, sandboxId: string) {
   const { items } = await dshRpc<{ items: DshSummary[] }>(
     active.handle, active.dshCookie, 'session/list', { _request: {} },
   )
   return {
-    workspace_id: workspaceId,
+    sandbox_id: sandboxId,
     items: items.map(s => ({
-      workspace_id: workspaceId, session_id: s.sessionId, title: s.projections?.values?.title,
+      sandbox_id: sandboxId, session_id: s.sessionId, title: s.projections?.values?.title,
       updated_at: s.updatedAt, running: s.running, agent_available: s.agentAvailable, blank: s.blank,
     })),
   }
@@ -72,7 +72,7 @@ function sessionRoute(method: string, url: URL) {
   if (method !== (post ? 'POST' : 'GET')) throw new ApiError(405, 'method-not-allowed')
 
   const query = url.searchParams
-  const allowed = action === 'messages' ? ['workspace_id', 'before_seq', 'through_seq', 'max_messages'] : ['workspace_id']
+  const allowed = action === 'messages' ? ['sandbox_id', 'before_seq', 'through_seq', 'max_messages'] : ['sandbox_id']
   for (const key of query.keys()) {
     requireField(!post && allowed.includes(key) && query.getAll(key).length === 1, 'invalid-query')
   }
@@ -84,13 +84,13 @@ export async function sessionRequest(
 ) {
   const { sessionId, action, artifactId, create, restore, post, page } = sessionRoute(method, url)
   const input = post ? await readBody() : Object.fromEntries(url.searchParams)
-  if (post) requireField(Object.keys(input).every(k => k === 'workspace_id'), 'unexpected-field')
-  const workspaceId = input.workspace_id === undefined ? account : input.workspace_id
-  requireField(typeof workspaceId === 'string' && isValidWorkspaceId(workspaceId), 'invalid-workspace')
+  if (post) requireField(Object.keys(input).every(k => k === 'sandbox_id'), 'unexpected-field')
+  const sandboxId = input.sandbox_id === undefined ? account : input.sandbox_id
+  requireField(typeof sandboxId === 'string' && isValidSandboxId(sandboxId), 'invalid-sandbox')
 
   // Completed runs and their files outlive the sandbox. Never wake it to read an artifact.
   if (action === 'artifacts' && sessionId) {
-    const ref = { workspace_id: workspaceId, session_id: sessionId }
+    const ref = { sandbox_id: sandboxId, session_id: sessionId }
     const items = await tasks.sessionArtifacts(owner, account, ref)
     if (!artifactId) return { status: 200, result: { ...ref, items } }
     if (!items.some(item => item.id === artifactId)) throw new ApiError(404, 'unknown-artifact')
@@ -98,21 +98,21 @@ export async function sessionRequest(
   }
   if (!pool) throw new ApiError(404, 'sessions-unavailable')
   try {
-    // use() checks ownership and restores this workspace before any DSH call.
+    // use() checks ownership and restores this sandbox before any DSH call.
     const result = await pool.use(account, async active => {
       if (create) {
         const id = await createDshSession(active)
-        await pool.sync(account, 'manual', workspaceId)
-        return { workspace_id: workspaceId, session_id: id }
+        await pool.sync(account, 'manual', sandboxId)
+        return { sandbox_id: sandboxId, session_id: id }
       }
-      if (!sessionId) return listSessions(active, workspaceId)
-      const ref = { workspace_id: workspaceId, session_id: sessionId }
+      if (!sessionId) return listSessions(active, sandboxId)
+      const ref = { sandbox_id: sandboxId, session_id: sessionId }
       if (action === 'messages') return history(active, ref, page)
       const state = await rpc<{ cursor: number }>(active, 'session/state', { sessionId })
       if (!restore) return { ...ref, state }
       // Resume by ID, never create a replacement or replay a previous prompt.
       return { ...ref, state, history: await history(active, ref, { throughSeq: state.cursor }) }
-    }, true, workspaceId)
+    }, true, sandboxId)
     return { status: create ? 201 : 200, result }
   } catch (err) {
     if (!(err instanceof DshRpcFailure)) throw err

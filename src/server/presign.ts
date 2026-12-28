@@ -4,10 +4,10 @@ import type { UserGovernanceStore } from '../agent/governance.js'
 import { ApiError } from '../agent/tasks.js'
 import type { StorageBackend } from '../storage/types.js'
 import { sendJson } from './portal-api.js'
-import { isWorkspaceOriginAllowed } from './workspace-route.js'
+import { isSandboxOriginAllowed } from './sandbox-route.js'
 
 export interface PresignOptions {
-  workspaceId?: string
+  sandboxId?: string
   expectedOrigin?: string
   workspaceDomain?: string
   governance?: UserGovernanceStore
@@ -21,7 +21,7 @@ export async function handlePresign(
   if (url.pathname !== '/_ac/api/artifacts/presign') return false
   try {
     if (req.method !== 'POST') throw new ApiError(405, 'method-not-allowed')
-    if (!req.headers.origin || !isWorkspaceOriginAllowed(req, options.expectedOrigin ?? url.origin, options.workspaceDomain)) {
+    if (!req.headers.origin || !isSandboxOriginAllowed(req, options.expectedOrigin ?? url.origin, options.workspaceDomain)) {
       throw new ApiError(403, 'origin-required')
     }
     if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
@@ -36,9 +36,9 @@ export async function handlePresign(
     }
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400, 'invalid-json')
-    const granted = await new Files(storage).presign(user, body, true, options.workspaceId)
+    const granted = await new Files(storage).presign(user, body, true, options.sandboxId)
     if ((body as Record<string, unknown>).id === undefined && options.governance && typeof granted.bytes === 'number') {
-      await options.governance.recordArtifactDelta(user, { countDelta: 1, bytesDelta: granted.bytes }).catch(() => {})
+      await options.governance.recordArtifactDelta(user, options.sandboxId ?? user, { countDelta: 1, bytesDelta: granted.bytes }).catch(() => {})
     }
     sendJson(res, 200, granted)
   } catch (error) {

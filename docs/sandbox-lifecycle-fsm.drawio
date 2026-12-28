@@ -4,19 +4,19 @@
       <root>
         <mxCell id="0"/>
         <mxCell id="1" parent="0"/>
-        <mxCell id="title" value="01   一个逻辑沙盒的生命周期" style="text;align=left;strokeColor=none;fillColor=none;fontSize=28;fontColor=#0F2540;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="title" value="01   一个沙盒的生命周期" style="text;align=left;strokeColor=none;fillColor=none;fontSize=28;fontColor=#0F2540;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="26" width="1340" height="48" as="geometry"/>
         </mxCell>
-        <mxCell id="subtitle" value="以 workspaces.sandbox_state 为准。每个 workspace_id 独立变化，销毁实例后仍可用原工作区和会话 ID 打开。" style="text;align=left;strokeColor=none;fillColor=none;fontSize=16;fontColor=#40566A;fontStyle=0;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="subtitle" value="以 sandboxes.sandbox_state 为准。每个 sandbox_id 独立变化，销毁实例后可用原沙盒 ID 重建，续聊依赖已保存的会话。" style="text;align=left;strokeColor=none;fillColor=none;fontSize=16;fontColor=#40566A;fontStyle=0;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="81" width="1340" height="35" as="geometry"/>
         </mxCell>
-        <mxCell id="terminated" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;terminated  ·  暂无实例&lt;/b&gt;&lt;br&gt;工作区记录仍在&lt;br&gt;保留归档与最近快照指针&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="terminated" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;terminated  ·  暂无实例&lt;/b&gt;&lt;br&gt;沙盒记录仍在&lt;br&gt;保留归档与最近快照指针&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="60" y="230" width="300" height="116" as="geometry"/>
         </mxCell>
         <mxCell id="restoring" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#92400E;&quot;&gt;restoring  ·  新建或重建&lt;/b&gt;&lt;br&gt;按业务模板分配实例&lt;br&gt;有快照时先恢复，再启动 DSH&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#FFFBEB;strokeColor=#D97706;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="560" y="230" width="300" height="116" as="geometry"/>
         </mxCell>
-        <mxCell id="running" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;running  ·  运行中&lt;/b&gt;&lt;br&gt;一个工作区绑定一台实例&lt;br&gt;任意副本均可通过 CubeProxy 访问&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="running" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;running  ·  运行中&lt;/b&gt;&lt;br&gt;一个沙盒绑定一台实例&lt;br&gt;任意副本均可通过 CubeProxy 访问&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="1060" y="230" width="300" height="116" as="geometry"/>
         </mxCell>
         <mxCell id="paused" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;paused  ·  已暂停&lt;/b&gt;&lt;br&gt;保留原 Cube 实例绑定&lt;br&gt;释放运行配额&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
@@ -64,7 +64,7 @@
         <mxCell id="loss" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;连接失败与实例丢失&lt;/b&gt;&lt;br&gt;连接超时不等于实例已销毁。确认丢失后&lt;br&gt;按备份条件重建。无文件备份的暂停实例&lt;br&gt;丢失时保留记录并报错。&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=1;align=left;spacingLeft=16;fontSize=15;fillColor=#F8FAFC;strokeColor=#CBD5E1;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="504" y="714" width="414" height="130" as="geometry"/>
         </mxCell>
-        <mxCell id="identity" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;区分唤醒和重建&lt;/b&gt;&lt;br&gt;原生唤醒沿用 cube_sandbox_id。&lt;br&gt;重建使用新的完整实例 ID 和网关短 ID。&lt;br&gt;两个操作都保留 workspace_id。&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=1;align=left;spacingLeft=16;fontSize=15;fillColor=#F8FAFC;strokeColor=#CBD5E1;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="identity" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;区分唤醒和重建&lt;/b&gt;&lt;br&gt;原生唤醒沿用 cube_sandbox_id。&lt;br&gt;重建时换成新的 cube_sandbox_id。&lt;br&gt;两个操作都保留 sandbox_id。&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=1;align=left;spacingLeft=16;fontSize=15;fillColor=#F8FAFC;strokeColor=#CBD5E1;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="948" y="714" width="414" height="130" as="geometry"/>
         </mxCell>
       </root>
@@ -78,16 +78,16 @@
         <mxCell id="title" value="02   请求如何找到原实例，数据如何恢复" style="text;align=left;strokeColor=none;fillColor=none;fontSize=28;fontColor=#0F2540;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="26" width="1340" height="48" as="geometry"/>
         </mxCell>
-        <mxCell id="subtitle" value="交互式部署  ·  一个账号可有多个工作区。浏览器或 SDK 选择 workspace_id，网关校验所属账号后访问对应的 DSH。" style="text;align=left;strokeColor=none;fillColor=none;fontSize=16;fontColor=#40566A;fontStyle=0;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="subtitle" value="交互式部署  ·  一个账号可有多个沙盒。浏览器或 SDK 选择 sandbox_id，网关校验所属账号后访问对应的 DSH。" style="text;align=left;strokeColor=none;fillColor=none;fontSize=16;fontColor=#40566A;fontStyle=0;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="81" width="1340" height="35" as="geometry"/>
         </mxCell>
-        <mxCell id="hot" value="运行中访问    /    缓存未命中时，从 PG 的工作区和加密绑定恢复路由" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#065F46;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="hot" value="运行中访问    /    缓存未命中时，从 PG 的沙盒记录和加密绑定恢复路由" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#065F46;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="138" width="1320" height="36" as="geometry"/>
         </mxCell>
-        <mxCell id="client" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;浏览器或个人 SDK&lt;/b&gt;&lt;br&gt;指定目标工作区&lt;br&gt;续聊还需 session_id&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="client" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;浏览器或个人 SDK&lt;/b&gt;&lt;br&gt;指定目标沙盒&lt;br&gt;续聊还需 session_id&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="192" width="248" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="gateway" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;任意网关副本&lt;/b&gt;&lt;br&gt;校验 owner_sub&lt;br&gt;解析工作区和 DSH 授权&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="gateway" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;任意网关副本&lt;/b&gt;&lt;br&gt;校验 owner_sub&lt;br&gt;解析沙盒和 DSH 授权&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="392" y="192" width="248" height="118" as="geometry"/>
         </mxCell>
         <mxCell id="route" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;路由查询&lt;/b&gt;&lt;br&gt;Redis 加密路由缓存 30 秒&lt;br&gt;失效时回查 PG 绑定&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
@@ -105,13 +105,13 @@
         <mxCell id="link10" value="转发" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#059669;fontColor=#065F46;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="route" target="proxy" parent="1">
           <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-        <mxCell id="change" value="需要启动时    /    同一工作区的状态变更受 PG 短期租约保护，正常转发无需等待该操作" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#1E40AF;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="change" value="需要启动时    /    同一沙盒的状态变更受 PG 短期租约保护，正常转发无需等待该操作" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#1E40AF;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="361" width="1320" height="36" as="geometry"/>
         </mxCell>
-        <mxCell id="open" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;显式打开或任务唤醒&lt;/b&gt;&lt;br&gt;按 workspace_id 操作&lt;br&gt;检查已有实例和运行配额&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="open" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;显式打开或任务唤醒&lt;/b&gt;&lt;br&gt;按 sandbox_id 操作&lt;br&gt;检查已有实例和运行配额&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="415" width="248" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="lease" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;PG 状态与绑定&lt;/b&gt;&lt;br&gt;ac_environments 互斥&lt;br&gt;workspaces 记录实例与代次&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="lease" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;PG 状态与绑定&lt;/b&gt;&lt;br&gt;ac_environments 互斥&lt;br&gt;sandboxes 记录实例与代次&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="392" y="415" width="248" height="118" as="geometry"/>
         </mxCell>
         <mxCell id="compute" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;CubeSandbox&lt;/b&gt;&lt;br&gt;可唤醒时 connect 原实例&lt;br&gt;重建时分配新实例并恢复数据&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
@@ -132,13 +132,13 @@
         <mxCell id="storage" value="归档与重建    /    备份代理和网关各用自己的 S3 前缀，重建按 PG 的 last_snapshot_id 读取指定快照" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#5B21B6;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="584" width="1320" height="36" as="geometry"/>
         </mxCell>
-        <mxCell id="helper" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;来宾 ac-backupd&lt;/b&gt;&lt;br&gt;文件和 DSH 数据&lt;br&gt;按工作区策略过滤&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="helper" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;来宾 ac-backupd&lt;/b&gt;&lt;br&gt;文件和 DSH 数据&lt;br&gt;按沙盒策略过滤&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="50" y="638" width="248" height="126" as="geometry"/>
         </mxCell>
-        <mxCell id="backup" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;备份代理&lt;/b&gt;&lt;br&gt;校验账号、工作区、代次&lt;br&gt;写入后更新 PG 快照指针&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="backup" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;备份代理&lt;/b&gt;&lt;br&gt;校验账号、沙盒、代次&lt;br&gt;写入后更新 PG 快照指针&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="392" y="638" width="248" height="126" as="geometry"/>
         </mxCell>
-        <mxCell id="store" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;S3 对象存储&lt;/b&gt;&lt;br&gt;每个工作区独立 Restic 仓库&lt;br&gt;清单、会话、配置与产物&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+        <mxCell id="store" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;S3 对象存储&lt;/b&gt;&lt;br&gt;每个沙盒独立 Restic 仓库&lt;br&gt;清单、会话、配置与产物&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
           <mxGeometry x="734" y="638" width="272" height="126" as="geometry"/>
         </mxCell>
         <mxCell id="checkpoint" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;网关归档&lt;/b&gt;&lt;br&gt;按沙盒保存 DSH 分片与索引&lt;br&gt;产物可独立于实例保留&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">

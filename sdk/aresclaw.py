@@ -12,6 +12,13 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _sandbox_id(session):
+    sandbox_id = session.get("sandbox_id")
+    if not isinstance(sandbox_id, str):
+        raise ValueError("Session reference requires sandbox_id")
+    return sandbox_id
+
+
 def _session_path(session):
     return "agent/sessions/" + quote(session["session_id"], safe="")
 
@@ -44,38 +51,38 @@ class AresClaw:
         with self._open(method, path, data, key) as res:
             return res.read() if binary else json.load(res)
 
-    def create_session(self, workspace_id=None):
-        body = {} if workspace_id is None else {"workspace_id": workspace_id}
+    def create_session(self, sandbox_id=None):
+        body = {} if sandbox_id is None else {"sandbox_id": sandbox_id}
         return self._request("POST", "agent/sessions", body)
 
-    def list_sessions(self, workspace_id=None):
-        query = "" if workspace_id is None else "?" + urlencode({"workspace_id": workspace_id})
+    def list_sessions(self, sandbox_id=None):
+        query = "" if sandbox_id is None else "?" + urlencode({"sandbox_id": sandbox_id})
         return self._request("GET", "agent/sessions" + query)
 
     def get_session(self, session):
-        query = urlencode({"workspace_id": session["workspace_id"]})
+        query = urlencode({"sandbox_id": _sandbox_id(session)})
         return self._request("GET", _session_path(session) + "?" + query)
 
     def session_messages(self, session, *, before_seq=None, through_seq=None, max_messages=None):
-        page = {"workspace_id": session["workspace_id"], "before_seq": before_seq,
+        page = {"sandbox_id": _sandbox_id(session), "before_seq": before_seq,
                 "through_seq": through_seq, "max_messages": max_messages}
         query = urlencode({k: v for k, v in page.items() if v is not None})
         return self._request("GET", _session_path(session) + "/messages?" + query)
 
     def restore_session(self, session):
-        return self._request("POST", _session_path(session) + "/restore", {"workspace_id": session["workspace_id"]})
+        return self._request("POST", _session_path(session) + "/restore", {"sandbox_id": _sandbox_id(session)})
 
     def list_artifacts(self, session):
-        query = urlencode({"workspace_id": session["workspace_id"]})
+        query = urlencode({"sandbox_id": _sandbox_id(session)})
         return self._request("GET", _session_path(session) + "/artifacts?" + query)
 
     def download_artifact(self, session, artifact_id):
-        query = urlencode({"workspace_id": session["workspace_id"]})
+        query = urlencode({"sandbox_id": _sandbox_id(session)})
         path = _session_path(session) + "/artifacts/" + str(uuid.UUID(artifact_id))
         return self._request("GET", path + "?" + query, binary=True)
 
     def continue_session(self, session, prompt, *, key=None, outputs=None):
-        return self.submit(prompt, key=key, mode="personal", workspace_id=session["workspace_id"],
+        return self.submit(prompt, key=key, mode="personal", sandbox_id=_sandbox_id(session),
                            session_id=session["session_id"], outputs=[] if outputs is None else outputs)
 
     def submit(self, prompt, *, key=None, **fields):

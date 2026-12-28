@@ -21,7 +21,7 @@ def encode(obj):
 
 def request_key(request):
     path = request['url']['raw'].removeprefix('{{baseUrl}}').split('?', 1)[0]
-    aliases = {'archiveSessionId': 'sessionId', 'targetWorkspace': 'workspaceId', 'adminUser': 'user'}
+    aliases = {'archiveSessionId': 'sessionId', 'adminUser': 'user'}
     path = re.sub(r'\{\{(\w+)\}\}', lambda m: '{' + aliases.get(m[1], m[1]) + '}', path)
     return request['method'], path
 
@@ -59,8 +59,9 @@ def parameters(core, op):
                 required.append(' 或 '.join(options))
             if required:
                 parts.append('JSON 必填 ' + '，'.join(required))
-            elif 'workspace_id' in schema.get('properties', {}):
-                parts.append('JSON 对象，workspace_id 可选')
+            elif 'sandbox_id' in schema.get('properties', {}):
+                parts.append('JSON 对象，sandbox_id 可选' if op['requestBody'].get('required')
+                             else '可选 JSON 字段 sandbox_id')
             else:
                 parts.append('JSON 对象')
         elif 'application/octet-stream' in content:
@@ -81,6 +82,13 @@ def gateway_item(core, verb, path, op, item):
     request = item['request']
     item['name'] = op['summary']
     request['description'] = op['description']
+    # An empty sandbox_id is invalid. Keep optional selectors off in new examples.
+    if {'$ref': '#/components/parameters/WebSandbox'} in op.get('parameters', []):
+        selector = core['components']['parameters']['WebSandbox']
+        query = request['url'].setdefault('query', [])
+        if not any(q['key'] == selector['name'] for q in query):
+            query.append({'key': selector['name'], 'value': '{{sandbox_id}}',
+                          'description': selector['description'], 'disabled': True})
     if scheme in ('AgentToken', 'AdminToken'):
         token = 'adminToken' if scheme == 'AdminToken' else 'agentToken'
         assert request['auth']['bearer'][0]['value'] == '{{' + token + '}}', path

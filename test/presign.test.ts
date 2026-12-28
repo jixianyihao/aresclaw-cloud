@@ -4,20 +4,25 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { promisify } from 'node:util'
 import { zstdCompressSync } from 'node:zlib'
 import type { Sandbox } from 'e2b'
 import { Files, MAX_FILE } from '../src/agent/files.js'
+import { buildCheckpoint } from '../src/runtime/checkpoint.js'
 import { EnvdControl } from '../src/runtime/envd-control.js'
-import type { SandboxHandle } from '../src/runtime/types.js'
+import { policyForMode } from '../src/runtime/lifecycle-policy.js'
+import { userManifestKey } from '../src/runtime/pool.js'
+import type { GuestControl, SandboxHandle } from '../src/runtime/types.js'
 import { handlePresign } from '../src/server/presign.js'
+import { extractFileFromTarZst, packDirToTarZst } from '../src/storage/archive.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import { presignArchive } from '../src/storage/presign.js'
 import { tryUploadUserState } from '../src/storage/presign-envd.js'
 import { S3Storage } from '../src/storage/s3.js'
 import type { UserManifest } from '../src/storage/types.js'
+import { loadUserState, saveUserState } from '../src/storage/user-state.js'
 
 // Always sign for the fixture, even on a workstation configured for an external S3 endpoint.
 delete process.env.ARES_S3_PRESIGN_ENDPOINT
@@ -108,20 +113,20 @@ test('web signs only same-origin POSTs and the caller/session owns the resulting
   assert.equal(await (await fetch(download.url, { headers: download.headers })).text(), data.toString())
 })
 
-test('web presign isolates multi-project artifacts per workspace and allows project subdomain origins', async t => {
+test('web presign isolates artifacts per sandbox and allows sandbox subdomain origins', async t => {
   const storage = await store(t)
   const origin = await listen(t, createServer(async (req, res) => {
     const url = new URL(req.url!, origin)
-    const ws = url.searchParams.get('ws') || 'alice'
+    const ws = url.searchParams.get('sandbox_id') || 'alice'
     const handled = await handlePresign(req, res, url, 'alice', storage, {
-      workspaceId: ws,
+      sandboxId: ws,
       expectedOrigin: 'https://portal.example.test',
       workspaceDomain: 'ws.example.test',
     })
     if (!handled) res.writeHead(404).end()
   }))
   const post = (ws: string, body: unknown, source = `https://${ws}.ws.example.test`) =>
-    fetch(`${origin}/_ac/api/artifacts/presign?ws=${ws}`, {
+    fetch(`${origin}/_ac/api/artifacts/presign?sandbox_id=${ws}`, {
       method: 'POST', headers: { origin: source, 'content-type': 'application/json' }, body: JSON.stringify(body),
     })
   const upload = { ...input, sessionId: 's1' }
@@ -131,7 +136,7 @@ test('web presign isolates multi-project artifacts per workspace and allows proj
   const grant = await res.json()
   assert.equal(new URL(grant.url).pathname, '/test-bucket/tenant%20prefix/users/alice/workspaces/ws-proj1/artifacts/s1/' + grant.id)
   assert.equal((await fetch(grant.url, { method: grant.method, headers: grant.headers, body: data })).status, 200)
-  // Project B cannot download Project A's artifact even with the same sessionId & artifact id.
+  // Sandbox B cannot download sandbox A's artifact even with the same sessionId & artifact id.
   assert.equal((await post('ws-proj2', { id: grant.id, sessionId: 's1' })).status, 404)
   assert.equal((await post('ws-proj1', { id: grant.id, sessionId: 's1' })).status, 200)
 })
@@ -149,6 +154,53 @@ test('direct SDK input is readable by the original client and generated outputs 
   await assert.rejects(files.presign(owner, { ...input, name: '../secret' }), /invalid-filename/)
 })
 
+test('a rebuilt sandbox reads pre-migration S3 files, skills and sessions without renaming archive keys', async t => {
+  const storage = await store(t)
+  const root = await mkdtemp(join(tmpdir(), 'ac-archive-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const prefix = 'users/alice/workspaces/ws-old'
+  const journal = 'sessions/p/s1/meta.json'
+  const skill = 'skills/saved/SKILL.md'
+  for (const file of [journal, skill]) {
+    const path = join(root, 'dsh', file)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, file)
+  }
+  await mkdir(join(root, 'files'))
+  await writeFile(join(root, 'files', 'report.txt'), 'report.txt')
+  const archive = await packDirToTarZst(join(root, 'dsh'))
+  const { dshStateBlob, sessionBlobs } = await saveUserState(storage, 'alice', 'v4', archive, true, null, { sandboxId: 'ws-old' })
+  assert.equal(dshStateBlob.key, prefix + '/profile/v4.tar.zst')
+  assert.equal(sessionBlobs[0]?.key, prefix + '/sessions/s1/v4.tar.zst')
+  await storage.putJson(prefix + '/manifest.json', {
+    schemaVersion: 1, user: 'alice', sandboxId: '0123456789ab', revision: 4, updatedAt: 1, reason: 'sleep',
+    workspaceBlob: await storage.put(prefix + '/revs/v4/workspace.tar.zst', await packDirToTarZst(join(root, 'files'))),
+    dshStateBlob, sessionBlobs,
+    indexBlob: await storage.putJson(prefix + '/revs/v4/index.json', { revision: 4, sessions: [], files: [] }),
+  })
+  const handle = { id: 'vm-new', user: 'alice', sandboxId: 'ws-old', cubeSandboxId: 'vm-new' } as SandboxHandle
+  const key = userManifestKey(handle.user, handle.sandboxId)
+  const prevManifest = (await storage.getJson<UserManifest>(key))!
+  const files = (await storage.get(prevManifest.workspaceBlob.key))!
+  const state = await loadUserState(storage, prevManifest, true, handle)
+  assert.equal(extractFileFromTarZst(files, 'report.txt')?.toString(), 'report.txt')
+  for (const path of [journal, skill]) assert.equal(extractFileFromTarZst(state, path)?.toString(), path)
+  const next = (await buildCheckpoint({
+    storage, handle, prevManifest, reason: 'manual', updatedAt: 2, policy: policyForMode('pause'),
+    fp: { fingerprint: 'after', workEntries: 1, dshEntries: 2 },
+    control: { async exportArchive(_, target) { return target === 'workspace' ? files : state } } as GuestControl,
+  }))!
+  await storage.putManifestIfRevision(key, next.manifest, next.expectedRevision)
+  const current = (await storage.getJson<UserManifest>(prefix + '/manifest.json'))!
+  assert.equal(current.sandboxId, 'ws-old')
+  assert.equal(current.cubeSandboxId, 'vm-new')
+  assert.equal(current.revision, 5)
+  assert.ok(current.indexBlob.key.startsWith(prefix + '/revs/'))
+  assert.deepEqual(await storage.get(prevManifest.workspaceBlob.key), files)
+  assert.deepEqual(await loadUserState(storage, current, true, handle), state)
+  assert.equal(await storage.get('users/alice/manifest.json'), null)
+})
+
 test('only a scoped profile or session archive can receive a grant', async () => {
   const storage = new S3Storage({ ...config, endpoint: 'https://s3.example.test', forcePathStyle: false })
   const ref = { key: 'users/alice/profile/rev-1.tar.zst', bytes: data.length, sha256: digest(data) }
@@ -157,7 +209,7 @@ test('only a scoped profile or session archive can receive a grant', async () =>
   await assert.rejects(presignArchive(storage, 'bob', ref, 'PUT'), /scope/)
   await assert.rejects(presignArchive(storage, 'alice', { ...ref, key: 'users/alice/manifest.json' }, 'PUT'), /scope/)
   await assert.rejects(presignArchive(storage, 'alice', ref, 'PUT', 1), /scope/)
-  // Multi-project workspace archive keys require matching workspaceId scope.
+  // Sandbox archive keys require matching sandboxId scope.
   const wsRef = { key: 'users/alice/workspaces/ws-proj1/sessions/s1/rev-1.tar.zst', bytes: data.length, sha256: digest(data) }
   const wsGrant = await presignArchive(storage, 'alice', wsRef, 'PUT', 1024 * 1024, 'ws-proj1')
   assert.ok(wsGrant?.url.includes('/users/alice/workspaces/ws-proj1/sessions/s1/rev-1.tar.zst'))

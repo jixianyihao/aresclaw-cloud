@@ -95,10 +95,10 @@ const runtime = {
     }))
     h.createdAt = h.renewedAt = Date.now()
     h.startupMs = { create: h.createdAt - t }
-    h.id = short(box.sandboxId)
+    h.id = h.cubeSandboxId = box.sandboxId
     h.serviceToken = box.trafficAccessToken
     assert.ok(h.serviceToken)
-    console.log('CREATE', h.id, h.startupMs.create, 'ms', 'separate envd token', Boolean(box.envdAccessToken))
+    console.log('CREATE', h.startupMs.create, 'ms', 'separate envd token', Boolean(box.envdAccessToken))
     await box.setTimeout(ttl)
     const probe = proxy + '/sandbox/' + box.sandboxId + '/49983/health'
     assert.equal((await fetch(probe)).status, 403)
@@ -139,7 +139,7 @@ const runtime = {
         await h.box.kill({ requestTimeoutMs: 20000 })
         for (let i = 0; i < 18; i++) {
           if ((await api('/sandboxes/' + h.box.sandboxId)).status === 404) {
-            console.log('DESTROY_CONFIRMED', h.id, 404)
+            console.log('DESTROY_CONFIRMED', 404)
             live.delete(h)
             return
           }

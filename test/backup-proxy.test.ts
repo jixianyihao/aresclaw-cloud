@@ -10,9 +10,10 @@ import { PassThrough } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { promisify } from 'node:util'
 import { S3Client } from '@aws-sdk/client-s3'
+import { decodeJwt, SignJWT } from 'jose'
 import type { Database } from '../src/agent/db.js'
 import { nativeRepository } from '../src/backup-proxy/config.js'
-import { dumpWorkspaceFile, snapshotPath as filePath } from '../src/backup-proxy/dump.js'
+import { dumpSandboxFile, snapshotPath as filePath } from '../src/backup-proxy/dump.js'
 import { createResticProxy } from '../src/backup-proxy/proxy.js'
 import { issueResticRepository, resticSigningKey, type ResticScope } from '../src/backup-proxy/ticket.js'
 
@@ -38,9 +39,9 @@ async function listen(t: TestContext, handler: RequestListener): Promise<string>
 // Real AWS SDK and streams against loopback S3. One key per page to exercise pagination.
 async function fixture(t: TestContext) {
   const db = new DatabaseSync(':memory:')
-  db.exec(`CREATE TABLE workspaces(workspace_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
+  db.exec(`CREATE TABLE sandboxes(sandbox_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
             repo_initialized BOOLEAN, last_snapshot_id TEXT, updated_at TEXT);
-           INSERT INTO workspaces VALUES ('alice','alice','7',TRUE,FALSE,NULL,NULL)`)
+           INSERT INTO sandboxes VALUES ('alice','alice','7',TRUE,FALSE,NULL,NULL)`)
   t.after(() => db.close())
   const database = {
     async query(sql: string, values: string[]) {
@@ -48,7 +49,7 @@ async function fixture(t: TestContext) {
       return { rows: statement.all(Object.fromEntries(values.map((v, i) => ['$' + (i + 1), v]))) }
     },
   }
-  const row = () => db.prepare('SELECT * FROM workspaces').get()!
+  const row = () => db.prepare('SELECT * FROM sandboxes').get()!
   const objects = new Map<string, Buffer>()
   const faults = { afterPut: () => {}, head: 0, put: 0 }
   const endpoint = await listen(t, async (req, res) => {
@@ -130,7 +131,7 @@ async function fixture(t: TestContext) {
     })
   }
   function initialized() {
-    db.exec('UPDATE workspaces SET repo_initialized = TRUE')
+    db.exec('UPDATE sandboxes SET repo_initialized = TRUE')
     objects.set(root + 'config', Buffer.from(config))
     objects.set(root + keyPath, Buffer.from(key))
   }
@@ -150,7 +151,7 @@ test('short-lived HTTPS repository tickets reject invalid account, epoch, key, U
   ]) await assert.rejects(issueResticRepository('alice', 1, 'backup', { ...env, ...bad }))
 })
 
-test('every request binds epoch, owner, workspace, scope and enabled flag', async t => {
+test('every request binds epoch, owner, sandbox, scope and enabled flag', async t => {
   const { call, authorization, db, initialized, origin } = await fixture(t)
   assert.equal((await fetch(origin + '/healthz')).status, 200)
   assert.equal((await call('backup', 'GET', 'config')).status, 409)
@@ -165,10 +166,41 @@ test('every request binds epoch, owner, workspace, scope and enabled flag', asyn
   const stale = { authorization: await authorization('restore', '6') }
   assert.equal((await call('restore', 'HEAD', 'config', '', stale)).status, 409)
   assert.equal((await call('restore', 'DELETE', lockPath, '', stale)).status, 409)
-  db.exec("UPDATE workspaces SET owner_sub = 'mallory'")
+  db.exec("UPDATE sandboxes SET owner_sub = 'mallory'")
   assert.equal((await call('backup', 'GET', 'config')).status, 403)
-  db.exec("UPDATE workspaces SET owner_sub = 'alice', backup_enabled = FALSE")
+  db.exec("UPDATE sandboxes SET owner_sub = 'alice', backup_enabled = FALSE")
   assert.equal((await call('backup', 'GET', 'config')).status, 403)
+})
+
+test('existing Restic tickets and renewed grants target the same named sandbox only', async t => {
+  const { call, db, objects, initialized, row } = await fixture(t)
+  initialized()
+  db.exec("INSERT INTO sandboxes VALUES ('ws-old','alice','7',TRUE,TRUE,NULL,NULL)")
+  const prefix = 'restic/v1/users/alice/workspaces/ws-old/'
+  objects.set(prefix + 'config', Buffer.from('existing repository'))
+  const sign = async (claims: Record<string, string>) => {
+    const token = await new SignJWT({ epoch: '7', scope: 'backup', ...claims })
+      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+      .setIssuer('aresclaw-gateway').setAudience('aresclaw-restic-proxy').setSubject('alice')
+      .setIssuedAt().setExpirationTime('5m').sign(resticSigningKey(env))
+    return { authorization: 'Basic ' + Buffer.from('epoch-7:' + token).toString('base64') }
+  }
+  const old = await sign({ ws: 'ws-old' })
+  const repository = await issueResticRepository('alice', 7, 'backup', env, 'ws-old')
+  const url = new URL(repository.slice(5))
+  assert.equal(url.pathname, '/ws-old/')
+  assert.equal(decodeJwt(url.password).sandbox_id, 'ws-old')
+  const renewed = { authorization: 'Basic ' + Buffer.from(url.username + ':' + url.password).toString('base64') }
+  for (const headers of [old, renewed]) {
+    assert.equal((await call('backup', 'GET', '/ws-old/config', '', headers)).content, 'existing repository')
+    assert.equal((await call('backup', 'GET', '/alice/config', '', headers)).status, 403)
+  }
+  const ambiguous = await sign({ ws: 'ws-old', sandbox_id: 'alice' })
+  assert.equal((await call('backup', 'GET', '/alice/config', '', ambiguous)).status, 401)
+  assert.equal((await call('backup', 'POST', '/ws-old/' + snapshotPath, snapshot, renewed)).status, 200)
+  assert.equal(objects.get(prefix + snapshotPath)?.toString(), snapshot)
+  assert.equal(db.prepare("SELECT last_snapshot_id FROM sandboxes WHERE sandbox_id='ws-old'").get()?.last_snapshot_id, hash(snapshot))
+  assert.equal(row().last_snapshot_id, null)
 })
 
 for (const first of ['keys', 'config']) {
@@ -237,28 +269,28 @@ test('digest mismatch, upload failure and epoch race cannot publish a snapshot',
   assert.equal((await call('backup', 'POST', snapshotPath, snapshot)).status, 502)
   assert.equal(row().last_snapshot_id, null)
   faults.put = 0
-  faults.afterPut = () => db.exec("UPDATE workspaces SET lease_epoch = '8'")
+  faults.afterPut = () => db.exec("UPDATE sandboxes SET lease_epoch = '8'")
   assert.equal((await call('backup', 'POST', snapshotPath, snapshot)).status, 409)
   assert.equal(row().last_snapshot_id, null)
 })
 
-test('single-file export binds workspace, owner, canonical home path and full snapshot ID', async t => {
+test('single-file export binds sandbox, owner, canonical home path and full snapshot ID', async t => {
   const { db, initialized } = await fixture(t)
   initialized()
   const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
     db.prepare(sql).all(...args) as T[]
   const dump = (account: string) =>
-    dumpWorkspaceFile(rows, account, '/home/user/workspace/report.md', new PassThrough(), { DUMP_WORKSPACE: 'alice' })
+    dumpSandboxFile(rows, account, '/home/user/workspace/report.md', new PassThrough(), { DUMP_WORKSPACE: 'alice' })
   assert.equal(filePath('/home/user/.dsh/profiles/p.txt'), '/home/user/.dsh-cloud/profiles/p.txt')
   assert.equal(filePath('/home/user/workspace/文件.txt'), '/workspace/project/文件.txt')
   for (const invalid of ['/home/user/', '/home/user/.ssh/id', '/home/user/.dsh/../file',
     '/home/user/workspace//path', '/home/user/workspace/a/', '/workspace/project/a', '/home/user/workspace/./a']) {
     assert.throws(() => filePath(invalid))
   }
-  await assert.rejects(dump('bob'), /Unauthorized workspace/)
-  db.exec("UPDATE workspaces SET last_snapshot_id = 'latest'")
+  await assert.rejects(dump('bob'), /Unauthorized sandbox/)
+  db.exec("UPDATE sandboxes SET last_snapshot_id = 'latest'")
   await assert.rejects(dump('alice'), /snapshot unavailable/)
-  db.prepare("UPDATE workspaces SET owner_sub = 'bob', last_snapshot_id = ?").run(hash(snapshot))
+  db.prepare("UPDATE sandboxes SET owner_sub = 'bob', last_snapshot_id = ?").run(hash(snapshot))
   await assert.rejects(dump('alice'), /snapshot unavailable/)
 })
 
@@ -304,8 +336,8 @@ if (binary) test('real restic client can initialize, back up, check and restore 
   const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
     db.prepare(sql).all(...args) as T[]
   const out = new PassThrough()
-  await dumpWorkspaceFile(rows, 'alice', '/home/user/workspace/source.txt', out, {
-    ...settings, DUMP_WORKSPACE: 'alice', PATH: dirname(binary),
+  await dumpSandboxFile(rows, 'alice', '/home/user/workspace/source.txt', out, {
+    ...settings, DUMP_SANDBOX_ID: 'alice', PATH: dirname(binary),
     DUMP_S3_ACCESS_KEY: 'test-reader', DUMP_S3_SECRET_KEY: 'test-read-secret',
   })
   assert.equal(out.read().toString(), 'persist me')

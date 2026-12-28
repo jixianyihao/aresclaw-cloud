@@ -3,16 +3,16 @@ import { createServer } from 'node:http'
 import test, { type TestContext } from 'node:test'
 import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 import { handlePortalApi, type PortalApiDeps } from '../src/server/portal-api.js'
-import type { WorkspacePolicyService } from '../src/server/workspace-policy.js'
+import type { SandboxPolicyService } from '../src/server/sandbox-policy.js'
 
 async function portal(t: TestContext, enabled = true) {
   let row = { ...policyForMode('pause'), version: 3, sessionPersist: false, leaseEpoch: 42, upstreamHost: 'private' }
-  const service: WorkspacePolicyService = {
-    async getWorkspacePolicy(user) {
+  const service: SandboxPolicyService = {
+    async getSandboxPolicy(user) {
       assert.equal(user, 'current')
       return enabled ? row : null
     },
-    async setWorkspacePolicy(user, policy, expectedVersion) {
+    async setSandboxPolicy(user, policy, expectedVersion) {
       assert.equal(user, 'current')
       assert.equal(expectedVersion, row.version)
       row = { ...row, ...policy, version: expectedVersion + 1 }
@@ -28,7 +28,7 @@ async function portal(t: TestContext, enabled = true) {
   t.after(() => server.close())
   const address = server.address()
   assert.ok(address && typeof address === 'object')
-  const url = 'http://127.0.0.1:' + address.port + '/_ac/api/workspace/policy'
+  const url = 'http://127.0.0.1:' + address.port + '/_ac/api/sandbox/policy'
   function post(input: unknown, type = 'application/json') {
     const body = typeof input === 'string' ? input : JSON.stringify(input)
     return fetch(url, { method: 'POST', body, headers: { 'Content-Type': type } })
@@ -56,7 +56,7 @@ test('portal reads only public fields, updates in place and preserves independen
   assert.equal(version(), 6)
 })
 
-test('ephemeral and kill require explicit confirmation when the workspace will be lost', async t => {
+test('ephemeral and kill require explicit confirmation when the sandbox will be lost', async t => {
   const { post, version } = await portal(t)
   for (const choice of [{ mode: 'ephemeral' }, { mode: 'kill', backupEnabled: false }]) {
     const denied = await post({ ...choice, expectedVersion: 3 })
@@ -86,8 +86,8 @@ test('rejected settings never reach storage', async t => {
 test('stale changes and concurrent writes report conflicts without retrying', async t => {
   const { post, service, version } = await portal(t)
   assert.equal((await post({ mode: 'pause', expectedVersion: 2 })).status, 409)
-  for (const error of ['workspace-policy-conflict', 'workspace-busy']) {
-    service.setWorkspacePolicy = async () => { throw new Error(error) }
+  for (const error of ['sandbox-policy-conflict', 'sandbox-busy']) {
+    service.setSandboxPolicy = async () => { throw new Error(error) }
     const conflict = await post({ mode: 'pause', expectedVersion: 3 })
     assert.equal(conflict.status, 409)
     assert.deepEqual(await conflict.json(), { error })
@@ -95,7 +95,7 @@ test('stale changes and concurrent writes report conflicts without retrying', as
   assert.equal(version(), 3)
 })
 
-test('disabled policy support leaves legacy workspaces untouched', async t => {
+test('disabled policy support leaves legacy sandboxes untouched', async t => {
   const { url, post, version } = await portal(t, false)
   assert.equal((await fetch(url)).status, 404)
   assert.equal((await post({ mode: 'pause', expectedVersion: 3 })).status, 404)
@@ -104,9 +104,9 @@ test('disabled policy support leaves legacy workspaces untouched', async t => {
 
 test('unconfigured guest backup is reported without weakening the requested policy', async t => {
   const { post, service, version } = await portal(t)
-  service.setWorkspacePolicy = async () => { throw Error('workspace-backup-unavailable') }
+  service.setSandboxPolicy = async () => { throw Error('sandbox-backup-unavailable') }
   const res = await post({ mode: 'kill', expectedVersion: 3 })
   assert.equal(res.status, 503)
-  assert.deepEqual(await res.json(), { error: 'workspace-backup-unavailable' })
+  assert.deepEqual(await res.json(), { error: 'sandbox-backup-unavailable' })
   assert.equal(version(), 3)
 })

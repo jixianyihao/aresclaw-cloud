@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash, createHmac } from 'node:crypto'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
@@ -51,8 +52,8 @@ describe('ModelProxy multi-provider routing', () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-m4-'))
     const db = await openDatabase(dir)
     const cubeKeys = new SandboxKeys(db, new SecretBox('ac'.repeat(32)))
-    const sandboxId = 'b1234567abcd'
-    await cubeKeys.record({ sandboxId, provider: 'cubesandbox', cubeSandboxId: 'vm', account: 'alice', envdToken: 'fixture' })
+    const cubeSandboxId = 'cube-vm-1'
+    await cubeKeys.record({ sandboxId: 'sb-demo', provider: 'cubesandbox', cubeSandboxId, account: 'alice', envdToken: 'fixture' })
     const calls: string[] = []
     const upstream = http.createServer((req, res) => {
       calls.push(req.headers.authorization ?? '')
@@ -64,9 +65,14 @@ describe('ModelProxy multi-provider routing', () => {
     const port = (upstream.address() as { port: number }).port
     const providers = { 'minimax-cn': { upstreamBaseUrl: 'http://127.0.0.1:' + port, upstreamApiKey: 'model-key' } }
     const gateway = new ModelProxy({ providers })
-    const token = gateway.issueToken('alice', sandboxId, 'fixture')
-    const wrong = gateway.issueToken('bob', sandboxId, 'fixture')
-    gateway.revokeSandbox(sandboxId)
+    const token = gateway.issueToken('alice', cubeSandboxId, 'fixture')
+    const wrong = gateway.issueToken('bob', cubeSandboxId, 'fixture')
+    // A VM paused before the migration still carries its original model credential.
+    const fingerprint = createHash('sha256').update(cubeSandboxId).digest('hex').slice(0, 12)
+    const signature = createHmac('sha256', 'fixture')
+      .update(JSON.stringify(['ac-model-v1', 'alice', fingerprint])).digest('hex').slice(0, 48)
+    const legacy = 'ac_mp_' + fingerprint + '_' + signature
+    gateway.revokeSandbox(cubeSandboxId)
     const relay = new ModelProxy({ providers, cubeKeys })
     t.after(async () => {
       await relay.stop()
@@ -84,9 +90,11 @@ describe('ModelProxy multi-provider routing', () => {
     }
     assert.equal(await send(wrong), 401)
     assert.equal(await send(token), 200)
-    await cubeKeys.revoke(sandboxId)
+    assert.equal(await send(legacy), 200)
+    await cubeKeys.revoke(cubeSandboxId)
     assert.equal(await send(token), 401)
-    assert.deepEqual(calls, ['Bearer model-key'])
+    assert.equal(await send(legacy), 401)
+    assert.deepEqual(calls, ['Bearer model-key', 'Bearer model-key'])
   })
 
   it('routes /p/deepseek and /p/minimax-cn separately and mirrors auth header style', async () => {

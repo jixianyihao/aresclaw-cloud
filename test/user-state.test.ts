@@ -106,17 +106,20 @@ it('isolates personal settings and Skills by sandbox, including restores from th
     await writeFile(join(home, file), file)
   }
   const archive = await packDirToTarZst(home)
-  const developer = { workspaceId: 'ws-dev', profilePersist: true, allowSkillInstall: true }
+  const developer = { sandboxId: 'ws-dev', profilePersist: true, allowSkillInstall: true }
   const managed = { ...developer, profilePersist: false, allowSkillInstall: false }
   const saved = await saveUserState(storage, 'u', 'one', archive, true, null, developer)
   assert.equal(saved.dshStateBlob.key, 'users/u/workspaces/ws-dev/profile/one.tar.zst')
   const manifest: UserManifest = {
     ...saved, schemaVersion: 1, user: 'u', revision: 1, updatedAt: 1, reason: 'manual',
-    workspaceBlob: emptyWorkspaceRef(), indexBlob: saved.dshStateBlob,
+    workspaceBlob: emptyWorkspaceRef(), indexBlob: saved.dshStateBlob, sandboxId: '0123456789ab',
   }
   const restored = await loadUserState(storage, manifest, true, developer)
+  assert.deepEqual(parseDshStateTarZst(restored).map(s => s.sessionId).sort(), ['s1', 's2'])
+  assert.deepEqual(await loadUserState(storage, { ...manifest, sandboxId: 'ws-dev', cubeSandboxId: 'vm-2' },
+    true, developer), restored)
   for (const file of skills) assert.equal(extractFileFromTarZst(restored, file)?.toString(), file)
-  await assert.rejects(loadUserState(storage, manifest, true, { workspaceId: 'ws-other' }), /owner or path/)
+  await assert.rejects(loadUserState(storage, manifest, true, { sandboxId: 'ws-other' }), /owner or path/)
   const prior = await storage.put('users/u/profile/one.tar.zst', (await storage.get(saved.dshStateBlob.key))!)
   assert.deepEqual(await loadUserState(storage, { ...manifest, dshStateBlob: prior }, true, developer), restored)
   const limited = await saveUserState(storage, 'u', 'two', archive, true, null, managed)

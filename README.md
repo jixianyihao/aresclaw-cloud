@@ -12,7 +12,7 @@ AresClaw 在企业内网提供 DSH 网页和任务 API。员工在门户管理�
 | 配置不同业务的沙盒 | [业务对象与生命周期](docs/business-domain-model.md) · [可编辑流程图](docs/sandbox-lifecycle-fsm.drawio) · [模板与插件](deploy/intranet/template/README.md) |
 | 查看架构、排查登录和恢复问题 | [4+1 架构视图](docs/implementation.md) · [运行参考](docs/implementation.md#reference) · [备份与导出](deploy/intranet/backup-proxy/README.md) · [编码建议](AGENTS.md) |
 
-**接入时保存 `workspace_id` 和 `session_id`。** 前者标识用户选择的逻辑沙盒，后者标识其中的 DSH 对话。暂停后通常连接原实例。销毁计算实例后，恢复依赖上次成功保存的数据，实例 ID 会变化。要保留个人配置和自装 Skill，请选允许这两项的业务模板。
+**接入时保存 `sandbox_id` 和 `session_id`。** 前者标识用户选择的 AresClaw 沙盒，后者标识其中的 DSH 对话。网关在业务库的 `sandboxes` 表中维护沙盒与当前 CubeSandbox 实例的对应关系。销毁实例后重建，`sandbox_id` 保持不变，`cube_sandbox_id` 随实例更换。恢复依赖上次成功保存的数据。要保留个人配置和自装 Skill，请选允许这两项的业务模板。
 
 ## 本机开发
 

@@ -39,7 +39,7 @@ const TIMINGS = {
   import: '传入沙盒并解压',
   dshWait: '等待 DSH 就绪',
   auth: 'DSH 鉴权',
-  workspace: '绑定工作区',
+  workspace: '绑定 DSH 目录',
   fingerprint: '文件检查',
   total: '后端合计',
 }
@@ -60,34 +60,35 @@ const PROFILE_LABELS = {
 
 let currentFiles = []
 let currentUser = ''
-let selectedWorkspaceId = new URLSearchParams(location.search).get('ws') || ''
-let workspacesList = []
+let selectedSandboxId = new URLSearchParams(location.search).get('sandbox_id') || ''
+let sandboxList = []
 let profilesList = []
-let multiWorkspaceSupported = true
+let multiSandboxSupported = true
 let selectedSessionId = null
 let busyAction = false
 let navigating = false
 let prepareAssets = false
-let workspacePolicy
+let sandboxPolicy
 
-function activeWorkspace() {
-  if (!workspacesList.length) return null
-  return workspacesList.find((w) => w.workspaceId === selectedWorkspaceId) || workspacesList[0] || null
+function activeSandbox() {
+  return selectedSandboxId
+    ? sandboxList.find(item => item.sandbox_id === selectedSandboxId)
+    : sandboxList.find(item => item.isDefault)
 }
 
-function wsPath(path) {
-  const ws = selectedWorkspaceId
-  if (!ws || (currentUser && ws === currentUser)) return path
+function sandboxPath(path) {
+  const selected = selectedSandboxId
+  if (!selected || (currentUser && selected === currentUser)) return path
   const sep = path.includes('?') ? '&' : '?'
-  return `${path}${sep}ws=${encodeURIComponent(ws)}`
+  return `${path}${sep}sandbox_id=${encodeURIComponent(selected)}`
 }
 
-function syncUrlWorkspace() {
+function syncUrlSandbox() {
   const url = new URL(location.href)
-  if (selectedWorkspaceId && (!currentUser || selectedWorkspaceId !== currentUser)) {
-    url.searchParams.set('ws', selectedWorkspaceId)
+  if (selectedSandboxId && (!currentUser || selectedSandboxId !== currentUser)) {
+    url.searchParams.set('sandbox_id', selectedSandboxId)
   } else {
-    url.searchParams.delete('ws')
+    url.searchParams.delete('sandbox_id')
   }
   history.replaceState(null, '', url.pathname + url.search)
 }
@@ -128,7 +129,7 @@ async function api(path, options = {}) {
     },
   })
   if (res.status === 401) {
-    location.href = '/_ac/login'
+    location.href = sandboxPath('/_ac/login')
     throw new Error('login-required')
   }
   const data = await res.json().catch(() => ({}))
@@ -136,18 +137,18 @@ async function api(path, options = {}) {
   return data
 }
 
-const policyPath = '/_ac/api/workspace/policy'
+const policyPath = '/_ac/api/sandbox/policy'
 const actionErrors = {
-  'workspace-busy': '沙盒暂时无法切换设置，请在唤醒后或任务结束后重试。',
-  'workspace-backup-unavailable': '工作区备份服务尚未配置，无法启用备份。',
-  'workspace-pause-unavailable': '无法恢复原沙盒。为保留未备份文件，请稍后重试。',
-  'workspace-policy-immutable': '当前项目采用平台托管画像，安全与存储策略不可自助修改。',
-  'workspace-busy-or-missing': '只能删除已休眠（未运行/未暂停）的非默认项目。',
-  'workspace-not-found': '目标项目不存在或已被删除。',
-  'workspace-forbidden': '无权访问该项目工作空间。',
-  'invalid-workspace-name': '项目名称不能为空且不能超过 64 个字符。',
+  'sandbox-busy': '沙盒暂时无法切换设置，请在唤醒后或任务结束后重试。',
+  'sandbox-backup-unavailable': '沙盒备份服务尚未配置，无法启用备份。',
+  'sandbox-pause-unavailable': '无法恢复原沙盒。为保留未备份文件，请稍后重试。',
+  'sandbox-policy-immutable': '当前沙盒使用托管模板，安全与存储策略由平台统一管理。',
+  'sandbox-busy-or-missing': '只能删除已休眠（未运行/未暂停）的非默认沙盒。',
+  'sandbox-not-found': '目标沙盒不存在或已被删除。',
+  'sandbox-forbidden': '无权访问该沙盒。',
+  'invalid-sandbox-name': '请输入 1 到 64 个字符的沙盒名称。',
   'sandbox-quota-exceeded': '沙盒配额已用完，请释放其他实例后重试。',
-  'workspace-restore-limit': '同时恢复的工作区过多，请稍后重试。',
+  'sandbox-restore-limit': '同时恢复的沙盒过多，请稍后重试。',
 }
 
 function profileBadge(code) {
@@ -159,13 +160,13 @@ function formatProfileSummary(profile) {
   const cpu = (profile.defaultCpuMcpu / 1000).toFixed(profile.defaultCpuMcpu % 1000 === 0 ? 0 : 1)
   const mem = profile.defaultMemMb >= 1024 ? `${(profile.defaultMemMb / 1024).toFixed(0)}G` : `${profile.defaultMemMb}M`
   const skillText = profile.allowSkillInstall ? '允许自装 Skill/插件' : '仅内置合规 Skill（禁止自装）'
-  const persistText = profile.profilePersist ? '保存对话、项目目录、产物与个人配置' : '仅保存对话、项目目录与产物（按需恢复）'
+  const persistText = profile.profilePersist ? '保存对话、沙盒目录、产物与个人配置' : '仅保存对话、沙盒目录与产物（按需恢复）'
   const mutableText = profile.userPolicyMutable ? '支持自助调整休眠策略' : '安全与生命周期策略由平台统一托管'
   return `${profile.name} · 规格 ${cpu}C/${mem} · ${skillText} · ${persistText} · ${mutableText}`
 }
 
 function renderProfiles() {
-  const select = el('newProjectProfile')
+  const select = el('newSandboxProfile')
   if (!select) return
   const prev = select.value
   select.innerHTML = profilesList
@@ -180,41 +181,41 @@ function renderProfiles() {
   el('profileSummary').textContent = formatProfileSummary(current)
 }
 
-function renderWorkspaces() {
-  const bar = el('workspaceBar')
-  const list = el('workspaceList')
-  const delBtn = el('deleteProjectBtn')
+function renderSandboxes() {
+  const bar = el('sandboxBar')
+  const list = el('sandboxList')
+  const delBtn = el('deleteSandboxBtn')
   if (!bar || !list) return
-  if (!multiWorkspaceSupported || !workspacesList.length) {
+  if (!multiSandboxSupported || !sandboxList.length) {
     bar.classList.add('hidden')
     return
   }
   bar.classList.remove('hidden')
-  const current = activeWorkspace()
-  if (current && selectedWorkspaceId !== current.workspaceId) {
-    selectedWorkspaceId = current.workspaceId
-    syncUrlWorkspace()
+  const current = activeSandbox()
+  if (current && selectedSandboxId !== current.sandbox_id) {
+    selectedSandboxId = current.sandbox_id
+    syncUrlSandbox()
   }
-  list.innerHTML = workspacesList
+  list.innerHTML = sandboxList
     .map((w) => {
-      const isActive = current && w.workspaceId === current.workspaceId
+      const isActive = current && w.sandbox_id === current.sandbox_id
       const stateTitle = STATE_LABELS[w.state] || w.state
-      return `<button type="button" class="workspace-chip ${isActive ? 'active' : ''}" role="tab" aria-selected="${isActive ? 'true' : 'false'}" data-ws="${esc(w.workspaceId)}" title="${esc(stateTitle)}">
-        <span class="ws-dot ${esc(w.state)}" aria-hidden="true"></span>
+      return `<button type="button" class="sandbox-chip ${isActive ? 'active' : ''}" role="tab" aria-selected="${isActive ? 'true' : 'false'}" data-sandbox-id="${esc(w.sandbox_id)}" title="${esc(stateTitle)}">
+        <span class="sandbox-dot ${esc(w.state)}" aria-hidden="true"></span>
         <span>${esc(w.name)}</span>
-        <span class="ws-badge">${esc(profileBadge(w.profileCode))}</span>
+        <span class="sandbox-badge">${esc(profileBadge(w.profileCode))}</span>
       </button>`
     })
     .join('')
-  for (const btn of list.querySelectorAll('.workspace-chip')) {
+  for (const btn of list.querySelectorAll('.sandbox-chip')) {
     btn.addEventListener('click', () => {
-      const nextWs = btn.dataset.ws
-      if (!nextWs || nextWs === selectedWorkspaceId || busyAction) return
-      selectedWorkspaceId = nextWs
+      const nextSandboxId = btn.dataset.sandboxId
+      if (!nextSandboxId || nextSandboxId === selectedSandboxId || busyAction) return
+      selectedSandboxId = nextSandboxId
       selectedSessionId = null
-      syncUrlWorkspace()
+      syncUrlSandbox()
       clearAlert()
-      renderWorkspaces()
+      renderSandboxes()
       void loadPolicy().catch(() => {})
       void refresh().catch((err) => showAlert(`加载失败：${err.message}`, 'error-bar'))
     })
@@ -224,25 +225,23 @@ function renderWorkspaces() {
   delBtn.disabled = busyAction || !canDelete
 }
 
-async function loadWorkspacesAndProfiles() {
-  if (!multiWorkspaceSupported) return
+async function loadSandboxesAndProfiles() {
+  if (!multiSandboxSupported) return
+  const requested = selectedSandboxId
   try {
-    const [{ workspaces }, { profiles }] = await Promise.all([
-      api('/_ac/api/workspaces'),
+    const [{ sandboxes }, { profiles }] = await Promise.all([
+      api('/_ac/api/sandboxes'),
       api('/_ac/api/profiles'),
     ])
-    workspacesList = workspaces || []
+    if (requested !== selectedSandboxId) return
+    sandboxList = sandboxes || []
     profilesList = profiles || []
-    if (selectedWorkspaceId && !workspacesList.some((w) => w.workspaceId === selectedWorkspaceId)) {
-      selectedWorkspaceId = workspacesList[0]?.workspaceId || ''
-      syncUrlWorkspace()
-    }
     renderProfiles()
-    renderWorkspaces()
+    renderSandboxes()
   } catch (err) {
     if (err.status === 404) {
-      multiWorkspaceSupported = false
-      el('workspaceBar')?.classList.add('hidden')
+      multiSandboxSupported = false
+      el('sandboxBar')?.classList.add('hidden')
       return
     }
     throw err
@@ -254,14 +253,14 @@ function updatePolicyHint() {
   const backup = el('policyBackup').checked
   const hint = backup
     ? (pause ? '暂停满 24 小时后销毁，下次从备份恢复。' : '') + '超过 100 MiB 的文件会跳过备份。'
-    : (pause ? '暂停后只能在原节点唤醒。若资源不足，请稍后重试。' : '销毁后，未备份的工作区文件将丢失。')
+    : (pause ? '暂停后只能在原节点唤醒。若资源不足，请稍后重试。' : '销毁后，未备份的沙盒文件将丢失。')
   el('policyHint').textContent = hint
 }
 
 function renderPolicy(policy) {
-  workspacePolicy = policy
-  const ws = activeWorkspace()
-  const mutable = ws ? ws.userPolicyMutable !== false : true
+  sandboxPolicy = policy
+  const selected = activeSandbox()
+  const mutable = selected ? selected.userPolicyMutable !== false : true
   el('policyTab').classList.remove('hidden')
   el('policyMode').value = policy.mode
   el('policyBackup').checked = policy.backupEnabled
@@ -275,102 +274,106 @@ function renderPolicy(policy) {
     locked.classList.toggle('hidden', mutable)
     locked.textContent = mutable
       ? ''
-      : `当前项目使用「${profileBadge(ws?.profileCode)}」画像：内置合规 Skill，不支持自装插件，安全与生命周期策略由平台统一托管，不可自助修改。`
+      : `当前沙盒使用「${profileBadge(selected?.profileCode)}」模板，安全与生命周期策略由平台统一管理。`
   }
   const warning = el('policyWarning')
   warning.classList.toggle('hidden', policy.backupEnabled || policy.idlePolicy !== 'kill')
   warning.textContent = (policy.ephemeral ? '每轮对话结束' : '空闲 30 分钟') +
-    '后沙盒会自动销毁，工作区文件不会保留。' + (mutable ? '可在「工作区设置」中开启备份。' : '')
+    '后沙盒会自动销毁，沙盒文件不会保留。' + (mutable ? '可在「沙盒设置」中开启备份。' : '')
   el('syncBtn').textContent = policy.backupEnabled ? '立即保存' : policy.sessionPersist ? '保存配置和会话' : '保存配置'
   el('sleepBtn').textContent = policy.mode === 'pause' ? '暂停沙盒' : '销毁沙盒'
   updatePolicyHint()
 }
 
 async function loadPolicy() {
+  const requested = selectedSandboxId
   try {
-    renderPolicy(await api(wsPath(policyPath)))
+    const policy = await api(sandboxPath(policyPath))
+    if (requested === selectedSandboxId) renderPolicy(policy)
   } catch (err) {
+    if (requested !== selectedSandboxId) return
     if (err.status !== 404) throw err
-    workspacePolicy = null
+    sandboxPolicy = null
   }
 }
 
-el('newProjectProfile')?.addEventListener('change', () => {
-  const current = profilesList.find((p) => p.code === el('newProjectProfile').value)
+el('newSandboxProfile')?.addEventListener('change', () => {
+  const current = profilesList.find((p) => p.code === el('newSandboxProfile').value)
   el('profileSummary').textContent = formatProfileSummary(current)
 })
 
-el('newProjectToggle')?.addEventListener('click', () => {
-  const form = el('createProjectForm')
+el('newSandboxToggle')?.addEventListener('click', () => {
+  const form = el('createSandboxForm')
   const open = form.classList.toggle('hidden')
-  if (!open) el('newProjectName').focus()
+  if (!open) el('newSandboxName').focus()
 })
 
-el('createProjectCancel')?.addEventListener('click', () => {
-  el('createProjectForm').classList.add('hidden')
-  el('newProjectName').value = ''
+el('createSandboxCancel')?.addEventListener('click', () => {
+  el('createSandboxForm').classList.add('hidden')
+  el('newSandboxName').value = ''
 })
 
-el('createProjectForm')?.addEventListener('submit', (event) => {
+el('createSandboxForm')?.addEventListener('submit', (event) => {
   event.preventDefault()
   if (busyAction) return
-  const name = el('newProjectName').value.trim()
-  const profileCode = el('newProjectProfile').value || 'standard'
+  const name = el('newSandboxName').value.trim()
+  const profileCode = el('newSandboxProfile').value || 'standard'
   if (!name) return
-  void runAction('正在创建新项目…', async () => {
-    const created = await api('/_ac/api/workspaces', {
+  void runAction('正在创建新沙盒…', async () => {
+    const created = await api('/_ac/api/sandboxes', {
       method: 'POST',
       body: JSON.stringify({ name, profileCode }),
     })
-    el('createProjectForm').classList.add('hidden')
-    el('newProjectName').value = ''
-    selectedWorkspaceId = created.workspaceId
+    if (!created.sandbox_id || created.isDefault) throw new Error('未获取到新沙盒 ID')
+    el('createSandboxForm').classList.add('hidden')
+    el('newSandboxName').value = ''
+    selectedSandboxId = created.sandbox_id
     selectedSessionId = null
-    syncUrlWorkspace()
-    await loadWorkspacesAndProfiles()
+    syncUrlSandbox()
+    await loadSandboxesAndProfiles()
     await loadPolicy().catch(() => {})
-    showAlert(`已创建项目「${created.name}」（${profileBadge(created.profileCode)}）。`)
+    showAlert(`已创建沙盒「${created.name}」（${profileBadge(created.profileCode)}）。`)
   })
 })
 
-el('deleteProjectBtn')?.addEventListener('click', () => {
-  const current = activeWorkspace()
+el('deleteSandboxBtn')?.addEventListener('click', () => {
+  const current = activeSandbox()
   if (!current || current.isDefault || busyAction) return
-  if (!window.confirm(`确认删除项目「${current.name}」？此操作会移除项目记录。`)) return
-  void runAction('正在删除项目…', async () => {
-    await api(`/_ac/api/workspaces/${encodeURIComponent(current.workspaceId)}`, { method: 'DELETE' })
-    selectedWorkspaceId = currentUser || ''
+  if (!window.confirm(`确认删除沙盒「${current.name}」？此操作会移除沙盒记录。`)) return
+  void runAction('正在删除沙盒…', async () => {
+    await api(`/_ac/api/sandboxes/${encodeURIComponent(current.sandbox_id)}`, { method: 'DELETE' })
+    selectedSandboxId = currentUser || ''
     selectedSessionId = null
-    syncUrlWorkspace()
-    await loadWorkspacesAndProfiles()
+    syncUrlSandbox()
+    await loadSandboxesAndProfiles()
     await loadPolicy().catch(() => {})
-    showAlert(`已删除项目「${current.name}」。`)
+    showAlert(`已删除沙盒「${current.name}」。`)
   })
 })
 
 el('policyMode').addEventListener('change', () => {
   const mode = el('policyMode').value
-  el('policyBackup').checked = mode === workspacePolicy.mode ? workspacePolicy.backupEnabled : mode !== 'ephemeral'
+  el('policyBackup').checked = mode === sandboxPolicy.mode ? sandboxPolicy.backupEnabled : mode !== 'ephemeral'
   updatePolicyHint()
 })
 el('policyBackup').addEventListener('change', updatePolicyHint)
 el('policyForm').addEventListener('submit', (event) => {
   event.preventDefault()
-  const ws = activeWorkspace()
-  if (!workspacePolicy || busyAction || (ws && ws.userPolicyMutable === false)) return
+  const selected = activeSandbox()
+  if (!sandboxPolicy || busyAction || (selected && selected.userPolicyMutable === false)) return
   const mode = el('policyMode').value
   const backupEnabled = el('policyBackup').checked
   const sessionPersist = el('policySessions').checked
   const confirmDataLoss = !backupEnabled && (mode === 'ephemeral' || mode === 'kill')
-  if (confirmDataLoss && !window.confirm('该模式会自动销毁沙盒。未备份的工作区文件将丢失，确认应用？')) return
-  const body = JSON.stringify({ mode, backupEnabled, sessionPersist, confirmDataLoss, expectedVersion: workspacePolicy.version })
-  void runAction('正在应用工作区设置…', async () => {
+  if (confirmDataLoss && !window.confirm('该模式会自动销毁沙盒。未备份的沙盒文件将丢失，确认应用？')) return
+  const body = JSON.stringify({ mode, backupEnabled, sessionPersist, confirmDataLoss, expectedVersion: sandboxPolicy.version })
+  void runAction('正在应用沙盒设置…', async () => {
     try {
-      renderPolicy(await api(wsPath(policyPath), { method: 'POST', body }))
-      showAlert('工作区设置已应用。')
+      renderPolicy(await api(sandboxPath(policyPath), { method: 'POST', body }))
+      showAlert('沙盒设置已应用。')
     } catch (err) {
-      if (err.message === 'workspace-policy-conflict') {
-        renderPolicy(await api(wsPath(policyPath)))
+      if (err.message === 'sandbox-policy-conflict') {
+        renderPolicy(await api(sandboxPath(policyPath)))
         showAlert('设置已被其他页面修改。已加载最新设置，请核对后重试。', 'error-bar')
       } else throw err
     }
@@ -395,13 +398,14 @@ function renderFiles() {
       (f) => `<tr>
         <td class="mono">${esc(f.path)}</td>
         <td class="mono">${esc(fmtBytes(f.size))}</td>
-        <td><a class="btn btn-secondary" href="${esc(wsPath(`/_ac/api/files/download?path=${encodeURIComponent(f.path)}`))}">下载</a></td>
+        <td><a class="btn btn-secondary" href="${esc(sandboxPath(`/_ac/api/files/download?path=${encodeURIComponent(f.path)}`))}">下载</a></td>
       </tr>`,
     )
     .join('')
 }
 
 async function loadSessionDetail(sessionId) {
+  const requested = selectedSandboxId
   selectedSessionId = sessionId
   for (const node of document.querySelectorAll('.session-item')) {
     node.classList.toggle('active', node.dataset.id === sessionId)
@@ -409,8 +413,8 @@ async function loadSessionDetail(sessionId) {
   const view = el('transcriptView')
   view.innerHTML = '<div class="empty">正在读取存档内容...</div>'
   try {
-    const { session } = await api(wsPath(`/_ac/api/sessions/${encodeURIComponent(sessionId)}`))
-    if (selectedSessionId !== sessionId) return
+    const { session } = await api(sandboxPath(`/_ac/api/sessions/${encodeURIComponent(sessionId)}`))
+    if (selectedSandboxId !== requested || selectedSessionId !== sessionId) return
     const header = `<div><strong>${esc(session.title)}</strong> <span class="muted">· ${esc(fmtTime(session.updatedAt))}</span></div>`
     const body = (session.messages || [])
       .map((m) => {
@@ -427,7 +431,7 @@ async function loadSessionDetail(sessionId) {
       .join('')
     view.innerHTML = header + (body || '<div class="empty">此会话暂无可展示的文本消息。</div>')
   } catch (err) {
-    if (selectedSessionId !== sessionId) return
+    if (selectedSandboxId !== requested || selectedSessionId !== sessionId) return
     view.innerHTML = `<div class="empty">加载失败：${esc(err.message)}</div>`
   }
 }
@@ -437,7 +441,7 @@ let legacyPortal = false
 async function readOverview() {
   if (!legacyPortal) {
     try {
-      return await api(wsPath('/_ac/api/overview'))
+      return await api(sandboxPath('/_ac/api/overview'))
     } catch (err) {
       if (err.status !== 404) throw err
       // Older running gateways can serve the new static files before the next restart.
@@ -445,23 +449,26 @@ async function readOverview() {
     }
   }
   const [state, { sessions }, { files }] = await Promise.all([
-    api(wsPath('/_ac/api/state')), api(wsPath('/_ac/api/sessions')), api(wsPath('/_ac/api/files')),
+    api(sandboxPath('/_ac/api/state')), api(sandboxPath('/_ac/api/sessions')), api(sandboxPath('/_ac/api/files')),
   ])
   return { ...state, sessions, files }
 }
 
 async function refresh() {
-  if (multiWorkspaceSupported) {
-    await loadWorkspacesAndProfiles().catch(() => {})
+  if (multiSandboxSupported) {
+    await loadSandboxesAndProfiles().catch(() => {})
   }
+  const requested = selectedSandboxId
   const state = await readOverview()
+  if (requested !== selectedSandboxId) return
+  if (requested && state.sandbox_id !== requested) throw new Error('返回的沙盒与选择不一致')
   currentUser = state.user || currentUser
-  if (!selectedWorkspaceId && state.workspaceId) selectedWorkspaceId = state.workspaceId
+  if (!selectedSandboxId && state.sandbox_id) selectedSandboxId = state.sandbox_id
   prepareAssets = state.webAssets === true
 
-  const ws = activeWorkspace()
-  const projectSuffix = ws ? ` · 项目：${ws.name}（${profileBadge(ws.profileCode)}）` : ''
-  el('userLabel').textContent = `账号：${state.user} · 在线登录：${state.activeSessions}${projectSuffix}`
+  const selected = activeSandbox()
+  const sandboxSuffix = selected ? ` · 沙盒：${selected.name}（${profileBadge(selected.profileCode)}）` : ''
+  el('userLabel').textContent = `账号：${state.user} · 在线登录：${state.activeSessions}${sandboxSuffix}`
   const sb = state.sandbox
   const pill = el('sandboxPill')
   pill.textContent = STATE_LABELS[sb.state] || sb.state
@@ -472,11 +479,11 @@ async function refresh() {
     const remainSec = Math.max(0, Math.round((sb.idleDeadline - Date.now()) / 1000))
     const mm = Math.floor(remainSec / 60)
     const ss = String(remainSec % 60).padStart(2, '0')
-    el('metricIdle').textContent = `实例 ${sb.id} · 空闲倒计时 ${mm}:${ss}`
-  } else if (sb.id) {
-    el('metricIdle').textContent = `实例 ${sb.id} (${sb.provider || ''})`
+    el('metricIdle').textContent = `沙盒 ${state.sandbox_id} · 空闲倒计时 ${mm}:${ss}`
+  } else if (state.sandbox_id) {
+    el('metricIdle').textContent = `沙盒 ${state.sandbox_id}`
   } else {
-    el('metricIdle').textContent = '仅在进入工作区时创建实例'
+    el('metricIdle').textContent = '进入沙盒后分配计算实例'
   }
 
   const m = state.manifest
@@ -485,8 +492,8 @@ async function refresh() {
   el('metricSessions').textContent = String(m?.sessionCount ?? 0)
   el('metricFiles').textContent = String(m?.fileCount ?? 0)
 
-  el('wakeBtn').textContent = sb.state === 'paused' ? '唤醒原工作区' :
-    sb.state === 'running' ? '回到云工作区 (完整 DSH)' : '进入云工作区 (完整 DSH)'
+  el('wakeBtn').textContent = sb.state === 'paused' ? '唤醒原沙盒' :
+    sb.state === 'running' ? '回到云沙盒 (完整 DSH)' : '进入云沙盒 (完整 DSH)'
   el('syncBtn').disabled = busyAction || sb.state !== 'running'
   el('sleepBtn').disabled = busyAction || sb.state !== 'running'
 
@@ -502,7 +509,7 @@ async function refresh() {
   const sessions = state.sessions || []
   if (sessions.length === 0) {
     sessionList.innerHTML = '<div class="empty">暂无已存档会话。</div>'
-    el('transcriptView').innerHTML = '<div class="empty">暂无已存档会话。点击右上角「进入云工作区」开始对话。</div>'
+    el('transcriptView').innerHTML = '<div class="empty">暂无已存档会话。点击右上角「进入云沙盒」开始对话。</div>'
   } else {
     sessionList.innerHTML = sessions
       .map(
@@ -548,8 +555,8 @@ async function runAction(label, fn) {
   el('syncBtn').disabled = true
   el('sleepBtn').disabled = true
   el('policySave').disabled = true
-  if (el('createProjectSubmit')) el('createProjectSubmit').disabled = true
-  if (el('deleteProjectBtn')) el('deleteProjectBtn').disabled = true
+  if (el('createSandboxSubmit')) el('createSandboxSubmit').disabled = true
+  if (el('deleteSandboxBtn')) el('deleteSandboxBtn').disabled = true
   showAlert(label)
   try {
     await fn()
@@ -559,14 +566,15 @@ async function runAction(label, fn) {
     busyAction = false
     el('wakeBtn').disabled = false
     el('policySave').disabled = false
-    if (el('createProjectSubmit')) el('createProjectSubmit').disabled = false
+    if (el('createSandboxSubmit')) el('createSandboxSubmit').disabled = false
     if (!navigating) await refresh().catch(() => {})
   }
 }
 
 el('wakeBtn').addEventListener('click', () => {
   void runAction('正在唤醒或复用云沙盒，请稍候...', async () => {
-    const pending = api(wsPath('/_ac/api/wake'), { method: 'POST' })
+    const target = selectedSandboxId
+    const pending = api(sandboxPath('/_ac/api/wake'), { method: 'POST' })
     if (prepareAssets) {
       // Only fetch immutable public files. The native Web page still chooses which code to execute.
       void api('/_ac/api/web-assets').then(urls => Promise.allSettled(urls.map(async url => {
@@ -575,6 +583,8 @@ el('wakeBtn').addEventListener('click', () => {
       }))).catch(() => { /* The browser will load missing assets with the native page. */ })
     }
     const res = await pending
+    if (target && res.sandbox_id !== target) throw new Error('返回的沙盒与所选沙盒不一致')
+    if (!res.redirect && target && target !== currentUser) throw new Error('未获取到沙盒地址')
     location.href = res.redirect || '/'
     navigating = true
   })
@@ -582,9 +592,9 @@ el('wakeBtn').addEventListener('click', () => {
 
 el('syncBtn').addEventListener('click', () => {
   void runAction('正在保存…', async () => {
-    const res = await api(wsPath('/_ac/api/sync'), { method: 'POST' })
-    if (workspacePolicy && !workspacePolicy.backupEnabled) {
-      return showAlert(workspacePolicy.sessionPersist ? '已保存配置和会话，工作区文件未备份。' : '已保存配置，工作区文件未备份。')
+    const res = await api(sandboxPath('/_ac/api/sync'), { method: 'POST' })
+    if (sandboxPolicy && !sandboxPolicy.backupEnabled) {
+      return showAlert(sandboxPolicy.sessionPersist ? '已保存配置和会话，沙盒文件未备份。' : '已保存配置，沙盒文件未备份。')
     }
     showAlert(`保存完成：版本 v${res.revision}（${res.fileCount} 个文件，${res.sessionCount} 个会话）`)
   })
@@ -593,21 +603,21 @@ el('syncBtn').addEventListener('click', () => {
 el('sleepBtn').addEventListener('click', () => {
   void runAction('正在处理沙盒…', async () => {
     // A second tab may have changed "pause" to "destroy" since this page opened.
-    if (workspacePolicy !== null) {
-      const latest = await api(wsPath(policyPath))
-      if (latest.version !== workspacePolicy?.version) {
+    if (sandboxPolicy !== null) {
+      const latest = await api(sandboxPath(policyPath))
+      if (latest.version !== sandboxPolicy?.version) {
         renderPolicy(latest)
-        return showAlert('工作区设置已更新，请核对后重新操作。', 'error-bar')
+        return showAlert('沙盒设置已更新，请核对后重新操作。', 'error-bar')
       }
       if (!latest.backupEnabled && latest.mode !== 'pause' &&
-        !window.confirm('未备份的工作区文件将丢失，确认销毁沙盒？')) return clearAlert()
+        !window.confirm('未备份的沙盒文件将丢失，确认销毁沙盒？')) return clearAlert()
     }
-    const res = await api(wsPath('/_ac/api/sleep'), { method: 'POST' })
-    if (workspacePolicy) {
+    const res = await api(sandboxPath('/_ac/api/sleep'), { method: 'POST' })
+    if (sandboxPolicy) {
       return showAlert(res.state === 'paused' ? '原沙盒已暂停，可在原节点唤醒。' : '沙盒已销毁。')
     }
     showAlert(res.state === 'paused'
-      ? `原沙盒已暂停，工作区已保存至 v${res.revision}。唤醒后可继续对话。`
+      ? `原沙盒已暂停，数据已保存至 v${res.revision}。唤醒后可继续对话。`
       : `已安全休眠，存档版本 v${res.revision}，当前零算力消耗。`)
   })
 })
@@ -626,7 +636,7 @@ for (const tab of document.querySelectorAll('.tab')) {
 }
 
 void refresh()
-  .then(() => loadPolicy().catch(() => showAlert('工作区设置加载失败，请刷新页面重试。', 'error-bar')))
+  .then(() => loadPolicy().catch(() => showAlert('沙盒设置加载失败，请刷新页面重试。', 'error-bar')))
   .catch((err) => showAlert(`加载失败：${err.message}`, 'error-bar'))
 setInterval(() => {
   if (!busyAction) void refresh().catch(() => {})

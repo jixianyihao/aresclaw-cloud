@@ -19,9 +19,9 @@ export interface SavedUserState {
   sessions: SessionSummary[]
 }
 
-// Workspace-scoped template options. Older deployments without profiles keep both trees.
+// Sandbox-scoped template options. Older deployments without profiles keep both trees.
 interface StateScope {
-  workspaceId?: string
+  sandboxId?: string
   profilePersist?: boolean
   allowSkillInstall?: boolean
 }
@@ -34,34 +34,38 @@ function keepPersonalPath(path: string, scope: StateScope) {
 }
 
 const segment = /^[a-zA-Z0-9_-]{1,128}$/
-const wsSegment = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/
+const sandboxSegment = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/
 
 function sha256(data: Buffer) {
   return createHash('sha256').update(data).digest('hex')
 }
 
-export function userStateKey(user: string, version: string, sessionId?: string, workspaceId?: string): string {
-  const ws = workspaceId && workspaceId !== user ? workspaceId : undefined
-  const wsPrefix = ws ? `users/${user}/workspaces/${ws}/revs/` : `users/${user}/revs/`
-  if (version.startsWith(wsPrefix)) version = version.slice(wsPrefix.length)
+/** Keep the original S3 layout, including the shorter prefix for the default sandbox. */
+export function userArchiveRoot(user: string, sandboxId = user): string {
+  if (!validUsername(user) || !sandboxSegment.test(sandboxId)) throw new Error('Invalid user state object path')
+  return sandboxId === user ? `users/${user}` : `users/${user}/workspaces/${sandboxId}`
+}
+
+export function userStateKey(user: string, version: string, sessionId?: string, sandboxId?: string): string {
+  const root = userArchiveRoot(user, sandboxId)
+  const revisionPrefix = root + '/revs/'
+  if (version.startsWith(revisionPrefix)) version = version.slice(revisionPrefix.length)
   else if (version.startsWith(`users/${user}/revs/`)) version = version.slice(`users/${user}/revs/`.length)
-  if (!validUsername(user) || !segment.test(version) || (ws && !wsSegment.test(ws)) ||
-      (sessionId !== undefined && !segment.test(sessionId))) {
+  if (!segment.test(version) || (sessionId !== undefined && !segment.test(sessionId))) {
     throw new Error('Invalid user state object path')
   }
-  const root = ws ? `users/${user}/workspaces/${ws}` : `users/${user}`
   const part = sessionId ? `sessions/${sessionId}` : 'profile'
   return `${root}/${part}/${version}.tar.zst`
 }
 
-function ownsPart(user: string, ref: BlobRef, id?: string, workspaceId?: string) {
+function ownsPart(user: string, ref: BlobRef, id?: string, sandboxId?: string) {
   const version = ref.key.split('/').at(-1)!.replace(/\.tar\.zst$/, '')
-  return segment.test(version) && ref.key === userStateKey(user, version, id, workspaceId)
+  return segment.test(version) && ref.key === userStateKey(user, version, id, sandboxId)
 }
 
-function sessionIdFromRef(ref: BlobRef, workspaceId?: string, user?: string): string | undefined {
+function sessionIdFromRef(ref: BlobRef, sandboxId?: string, user?: string): string | undefined {
   const parts = ref.key.split('/')
-  if (workspaceId && user && workspaceId !== user && parts[2] === 'workspaces' && parts[3] === workspaceId && parts[4] === 'sessions') {
+  if (sandboxId && user && sandboxId !== user && parts[2] === 'workspaces' && parts[3] === sandboxId && parts[4] === 'sessions') {
     return parts[5]
   }
   return parts[3]
@@ -86,20 +90,19 @@ type StatePart = { name: string; sessionId?: string; ref: BlobRef }
  * same part, with a matching content digest and a verified immutable object. */
 export async function reusableStateParts(
   storage: StorageBackend, user: string, previous: UserManifest | null | undefined, parts: StatePart[],
-  workspaceId?: string,
+  sandboxId?: string,
 ) {
   const reused = new Map<string, { ref: BlobRef; sessions: SessionSummary[] }>()
   if (!previous?.sessionBlobs || previous.user !== user) return reused
-  const old = new Map(previous.sessionBlobs.map(ref => [sessionIdFromRef(ref, workspaceId, user), ref]))
+  const old = new Map(previous.sessionBlobs.map(ref => [sessionIdFromRef(ref, sandboxId, user), ref]))
   const candidates = parts.filter(({ sessionId, ref }) => {
     const prior = sessionId ? old.get(sessionId) : previous.dshStateBlob
-    return prior && prior.sha256 === ref.sha256 && prior.bytes === ref.bytes && ownsPart(user, prior, sessionId, workspaceId)
+    return prior && prior.sha256 === ref.sha256 && prior.bytes === ref.bytes && ownsPart(user, prior, sessionId, sandboxId)
   })
   const summaries = new Map<string, SessionSummary>()
   if (candidates.some(part => part.sessionId && part.sessionId !== '_attachments')) {
     const indexRef = previous.indexBlob
-    const ws = workspaceId && workspaceId !== user ? workspaceId : undefined
-    const prefix = ws ? `users/${user}/workspaces/${ws}/revs/` : `users/${user}/revs/`
+    const prefix = userArchiveRoot(user, sandboxId) + '/revs/'
     if (!indexRef.key.startsWith(prefix) || !/^[a-zA-Z0-9_-]+\/index\.json$/.test(indexRef.key.slice(prefix.length))) return reused
     const raw = await storage.get(indexRef.key)
     if (!raw || sha256(raw) !== indexRef.sha256) return reused
@@ -153,7 +156,7 @@ export async function saveUserState(
   storage: StorageBackend, user: string, version: string, archive: Buffer, sessionPersist: boolean,
   previous?: UserManifest | null, scope: StateScope = {},
 ): Promise<SavedUserState> {
-  const { workspaceId } = scope
+  const { sandboxId } = scope
   const profile: Buffer[] = []
   const parts = new Map<string, { records: Buffer[]; entries: TarEntry[] }>()
   parseTarEntries(decompressZstdAllFrames(archive), sessionPersist, (entry, record) => {
@@ -170,7 +173,7 @@ export async function saveUserState(
   const sessions: SessionSummary[] = []
   function prepare(records: Buffer[], sessionId?: string) {
     const data = pack(records)
-    const key = userStateKey(user, version, sessionId, workspaceId)
+    const key = userStateKey(user, version, sessionId, sandboxId)
     return { name: key, sessionId, data, ref: { key, bytes: data.length, sha256: sha256(data) } }
   }
   const uploads = [prepare(profile)]
@@ -178,7 +181,7 @@ export async function saveUserState(
     sessions.push(...sessionIndex(part.entries, id))
     uploads.push(prepare(part.records, id))
   }
-  const reused = await reusableStateParts(storage, user, previous, uploads, workspaceId)
+  const reused = await reusableStateParts(storage, user, previous, uploads, sandboxId)
   const refs = await mapArchiveBatches(uploads, async ({ name, data }) => reused.get(name)?.ref ?? storage.put(name, data))
   sessions.sort((a, b) => b.updatedAt - a.updatedAt)
   return { dshStateBlob: refs[0]!, sessionBlobs: refs.slice(1), sessions }
@@ -196,7 +199,7 @@ export async function loadUserState(
   storage: StorageBackend, manifest: UserManifest, sessionPersist: boolean,
   scope: StateScope = {},
 ): Promise<Buffer> {
-  const { workspaceId } = scope
+  const { sandboxId } = scope
   const { user, dshStateBlob, sessionBlobs } = manifest
   const records: Buffer[] = []
   const persist = sessionPersist && manifest.sessionPersist !== false
@@ -219,8 +222,8 @@ export async function loadUserState(
 
   const read = async (ref: BlobRef, id?: string) => {
     // Existing manifests may point to an immutable profile under the original per-user prefix.
-    const legacyProfile = !id && workspaceId && workspaceId !== user && ownsPart(user, ref)
-    if (!legacyProfile && !ownsPart(user, ref, id, workspaceId)) throw new Error('Unexpected DSH state archive owner or path')
+    const legacyProfile = !id && sandboxId && sandboxId !== user && ownsPart(user, ref)
+    if (!legacyProfile && !ownsPart(user, ref, id, sandboxId)) throw new Error('Unexpected DSH state archive owner or path')
     const archive = await verified(storage, ref)
     const part: Buffer[] = []
     parseTarEntries(decompressZstdAllFrames(archive), false, (entry, record) => {
@@ -233,7 +236,7 @@ export async function loadUserState(
   const profile = await read(dshStateBlob)
   if (!persist) return pack(profile)
   const sessions = await mapArchiveBatches(sessionBlobs, ref => {
-    const id = sessionIdFromRef(ref, workspaceId, user)
+    const id = sessionIdFromRef(ref, sandboxId, user)
     if (!id) throw new Error('Missing session id')
     return read(ref, id)
   })

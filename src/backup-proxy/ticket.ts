@@ -1,9 +1,9 @@
 import { jwtVerify, SignJWT } from 'jose'
 import { validUsername } from '../auth/accounts.js'
-import { validWorkspaceId } from './config.js'
+import { validSandboxId } from './config.js'
 
 export type ResticScope = 'init' | 'backup' | 'restore'
-export type ResticTicket = { account: string; workspaceId?: string; epoch: string; scope: ResticScope }
+export type ResticTicket = { account: string; sandboxId?: string; epoch: string; scope: ResticScope }
 
 const issuer = 'aresclaw-gateway'
 const audience = 'aresclaw-restic-proxy'
@@ -29,10 +29,10 @@ export async function issueResticRepository(
   epoch: string | number | bigint,
   scope: ResticScope,
   env: NodeJS.ProcessEnv = process.env,
-  workspaceId = account,
+  sandboxId = account,
 ): Promise<string> {
   const epochText = String(epoch)
-  if (!validUsername(account) || !validWorkspaceId(workspaceId) || !validScope(scope) || !validEpoch(epochText) ||
+  if (!validUsername(account) || !validSandboxId(sandboxId) || !validScope(scope) || !validEpoch(epochText) ||
       (typeof epoch === 'number' && !Number.isSafeInteger(epoch))) throw Error('Invalid restic grant')
   const root = env.ARES_RESTIC_PROXY_URL ?? ''
   if (!/^https:\/\/[^/?#@\\\s]+\/?$/.test(root)) throw Error('ARES_RESTIC_PROXY_URL must be an HTTPS origin')
@@ -42,13 +42,13 @@ export async function issueResticRepository(
   const now = Math.floor(Date.now() / 1000)
   url.username = 'epoch-' + epochText
   const claims: Record<string, string> = { epoch: epochText, scope }
-  if (workspaceId !== account) claims.ws = workspaceId
+  if (sandboxId !== account) claims.sandbox_id = sandboxId
   url.password = await new SignJWT(claims)
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(issuer).setAudience(audience).setSubject(account)
     .setIssuedAt(now).setExpirationTime(now + ttl)
     .sign(resticSigningKey(env))
-  url.pathname = '/' + workspaceId + '/'
+  url.pathname = '/' + sandboxId + '/'
   return 'rest:' + url.href
 }
 
@@ -64,11 +64,13 @@ export async function verifyResticTicket(header: string | undefined, key: Buffer
     })
     if (!validUsername(payload.sub) || !validScope(payload.scope) || payload.epoch !== match[1] ||
         payload.exp! - payload.iat! > maxLifetime) return null
-    if (payload.ws !== undefined && !validWorkspaceId(payload.ws)) return null
-    const workspaceId = typeof payload.ws === 'string' && payload.ws !== payload.sub ? payload.ws : undefined
+    // Guests may still hold a signed pre-migration ticket until their next refresh.
+    if (payload.sandbox_id !== undefined && payload.ws !== undefined) return null
+    const sandboxId = payload.sandbox_id === undefined ? payload.ws : payload.sandbox_id
+    if (sandboxId !== undefined && !validSandboxId(sandboxId)) return null
     return {
       account: payload.sub,
-      ...(workspaceId ? { workspaceId } : {}),
+      ...(sandboxId && sandboxId !== payload.sub ? { sandboxId } : {}),
       epoch: match[1],
       scope: payload.scope,
     }

@@ -13,11 +13,11 @@ import { zstdCompressSync } from 'node:zlib'
 import { S3Client } from '@aws-sdk/client-s3'
 import { Environments, openDatabase, type Database } from '../src/agent/db.js'
 import { BusinessTemplates } from '../src/agent/templates.js'
-import { Workspaces } from '../src/agent/workspaces.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SecretBox } from '../src/auth/seal.js'
 import { SessionStore } from '../src/auth/sessions.js'
-import { nativeRepository, workspacePrefix } from '../src/backup-proxy/config.js'
+import { nativeRepository, sandboxPrefix } from '../src/backup-proxy/config.js'
 import { collectRepositories } from '../src/backup-proxy/gc.js'
 import { createResticProxy } from '../src/backup-proxy/proxy.js'
 import { issueResticRepository, resticSigningKey, verifyResticTicket } from '../src/backup-proxy/ticket.js'
@@ -26,7 +26,7 @@ import { AccountSandboxPool, userManifestKey } from '../src/runtime/pool.js'
 import type { SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
 import { createAresClawServer } from '../src/server/app.js'
 import { GatewayLifecycle } from '../src/server/lifecycle.js'
-import { parseWorkspaceContext, isWorkspaceOriginAllowed } from '../src/server/workspace-route.js'
+import { parseSandboxContext, isSandboxOriginAllowed } from '../src/server/sandbox-route.js'
 import { decompressZstdAllFrames, packDirToTarZst, parseTarEntries } from '../src/storage/archive.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import { loadUserState, saveUserState, userStateKey } from '../src/storage/user-state.js'
@@ -55,8 +55,8 @@ it('enforces profile_persist=false on saveUserState and loadUserState for standa
   const archive = await packDirToTarZst(dshDir)
   const storage = new LocalFsStorage(join(dir, 'store'))
 
-  // Standard profile (profilePersist=false): profiles/ is stripped, sessions/ and attachments/ are kept under workspace path!
-  const standard = { profilePersist: false, allowSkillInstall: false, workspaceId: 'ws-proj1' }
+  // Existing S3 prefixes remain valid for sessions and attachments after the rename.
+  const standard = { profilePersist: false, allowSkillInstall: false, sandboxId: 'ws-proj1' }
   const savedStd = await saveUserState(storage, 'alice', 'rev01', archive, true, null, standard)
   assert.ok(savedStd.sessionBlobs.some(b => b.key.startsWith('users/alice/workspaces/ws-proj1/sessions/sess1/')))
   const stdManifest = {
@@ -72,7 +72,7 @@ it('enforces profile_persist=false on saveUserState and loadUserState for standa
   assert.equal(stdPaths.some(p => p.includes('attachments/input.bin')), true)
 
   // Developer profile (profilePersist=true): profiles/ IS preserved and restored!
-  const developer = { profilePersist: true, allowSkillInstall: true, workspaceId: 'ws-dev1' }
+  const developer = { profilePersist: true, allowSkillInstall: true, sandboxId: 'ws-dev1' }
   const savedDev = await saveUserState(storage, 'alice', 'rev02', archive, true, null, developer)
   const devManifest = {
     ...stdManifest, dshStateBlob: savedDev.dshStateBlob, sessionBlobs: savedDev.sessionBlobs,
@@ -85,12 +85,24 @@ it('enforces profile_persist=false on saveUserState and loadUserState for standa
   assert.equal(userManifestKey('alice', 'ws-dev1'), 'users/alice/workspaces/ws-dev1/manifest.json')
 })
 
-it('supports multi-project CRUD, immutable standard policy, subdomain/path isolation without shared Cookie, and LRU quota eviction', async t => {
+it('routes old and new sandbox values without treating native DSH query parameters as selectors', () => {
+  const route = (path: string, host = 'portal.example.test') => parseSandboxContext(
+    { headers: { host } } as never, new URL(path, 'https://portal.example.test'), 'alice', 'ws.example.test',
+  )
+  assert.equal(route('/_ac/api/state').sandboxId, 'alice')
+  assert.equal(route('/_ac/api/state?sandbox_id=ws-original').sandboxId, 'ws-original')
+  assert.equal(route('/_ac/?sandbox_id=sb-new').sandboxId, 'sb-new')
+  assert.equal(route('/w/ws-original/api/session/list?workspace_id=dsh').upstreamUrl, '/api/session/list?workspace_id=dsh')
+  assert.equal(route('/api/session/list?ws=dsh').sandboxId, 'alice')
+  assert.throws(() => route('/_ac/api/wake?sandbox_id=sb-b', 'sb-a.ws.example.test'), /invalid-sandbox-id/)
+})
+
+it('supports multi-sandbox CRUD, immutable standard policy, subdomain/path isolation without shared Cookie, and LRU quota eviction', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ac-multi-ws-'))
   const db = await openDatabase(dir)
   t.after(async () => { await db.close(); await rm(dir, { recursive: true, force: true }) })
-  const workspaces = new Workspaces(db)
-  await workspaces.ensure()
+  const sandboxes = new Sandboxes(db)
+  await sandboxes.ensure()
 
   // Seed business_templates with both standard (immutable, profile_persist=0) and developer (mutable, profile_persist=1).
   await db.rows(`CREATE TABLE business_templates(
@@ -106,11 +118,11 @@ it('supports multi-project CRUD, immutable standard policy, subdomain/path isola
     ('t1','standard','标准受管沙盒','dsh-standard',1,1,'interactive',0,0,1,1,1,'on_demand','pause',1800,86400,0,1000,2048),
     ('t2','developer','研发自定义沙盒','dsh-dev',1,1,'interactive',1,1,1,1,1,'on_demand','pause',900,86400,1,2000,4096)`)
 
-  // Restrict alice to 1 concurrent running sandbox so opening project B triggers LRU pause eviction of project A!
+  // Starting B at a limit of one running sandbox must pause A.
   await db.rows(`INSERT INTO tenant_quotas(principal_type,principal_id,max_running_sandboxes,max_cpu_mcpu,max_mem_mb)
     VALUES('human','alice',1,8000,16384)`)
 
-  const createdMeta: Array<{ workspaceId?: string; template?: string; profilePersist?: boolean }> = []
+  const createdMeta: Array<{ sandboxId?: string; template?: string; profilePersist?: boolean }> = []
   const pausedIds: string[] = []
   const dshHits: Array<{ host?: string; url?: string; cookie?: string; cubeId?: string }> = []
   const dshServer = createServer((req, res) => {
@@ -159,11 +171,11 @@ it('supports multi-project CRUD, immutable standard policy, subdomain/path isola
     provider: 'cubesandbox',
     async create(user, options) {
       seq++
-      createdMeta.push({ workspaceId: options.workspaceId, template: options.template, profilePersist: options.profilePersist })
+      createdMeta.push({ sandboxId: options.sandboxId, template: options.template, profilePersist: options.profilePersist })
       const handle: SandboxHandle = {
-        id: 'vm-' + seq,
+        id: 'cube-' + seq,
         user,
-        workspaceId: options.workspaceId,
+        sandboxId: options.sandboxId,
         profileCode: options.profileCode,
         profilePersist: options.profilePersist,
         provider: 'cubesandbox',
@@ -177,7 +189,7 @@ it('supports multi-project CRUD, immutable standard policy, subdomain/path isola
         ttlMs: options.ttlMs,
         meta: { cubeTemplate: options.template ?? 'dsh-standard' },
       }
-      handles.set(options.workspaceId ?? user, handle)
+      handles.set(options.sandboxId ?? user, handle)
       return handle
     },
     control: {
@@ -187,25 +199,25 @@ it('supports multi-project CRUD, immutable standard policy, subdomain/path isola
       async exportArchive() { return zstdCompressSync(Buffer.alloc(1024)) },
       async importArchive() {},
     },
-    async pause(handle) { pausedIds.push(handle.workspaceId ?? handle.user); return true },
+    async pause(handle) { pausedIds.push(handle.sandboxId ?? handle.user); return true },
     async connect() { return { connect: 5 } },
     async extend() { return true },
     async destroy() {},
   }
 
-  const backupCalls: Array<{ wsId: string; profilePersist?: boolean }> = []
+  const backupCalls: Array<{ sandboxId: string; profilePersist?: boolean }> = []
   const guestBackup = {
     async init(handle: SandboxHandle, epoch: string | number | bigint) {
-      await workspaces.update(handle.workspaceId ?? handle.user, Number(epoch), { repoInitialized: true })
+      await sandboxes.update(handle.sandboxId ?? handle.user, Number(epoch), { repoInitialized: true })
     },
     async start(handle: SandboxHandle, _e: unknown, _s?: boolean, profilePersist?: boolean) {
-      backupCalls.push({ wsId: handle.workspaceId ?? handle.user, profilePersist })
+      backupCalls.push({ sandboxId: handle.sandboxId ?? handle.user, profilePersist })
     },
     async stop() {},
     async refresh() {},
     async snapshot(handle: SandboxHandle, epoch: string | number | bigint) {
       const snap = (++seq).toString(16).padStart(64, '0')
-      await workspaces.update(handle.workspaceId ?? handle.user, Number(epoch), { lastSnapshotId: snap })
+      await sandboxes.update(handle.sandboxId ?? handle.user, Number(epoch), { lastSnapshotId: snap })
       return { snapshotId: snap, skippedLargeFiles: 0 }
     },
     async restore() {},
@@ -214,12 +226,12 @@ it('supports multi-project CRUD, immutable standard policy, subdomain/path isola
   const templates = new BusinessTemplates(db, 'dsh-standard')
   const storage = new LocalFsStorage(join(dir, 's3'))
   const accounts = new AccountStore()
-  accounts.add('alice', '0'.repeat(64))
+  accounts.addPlaintextForDev('alice', 'fixture-password')
   accounts.add('bob', '0'.repeat(64))
   const sessions = new SessionStore({ ttlMs: 60_000, cookieSecure: false })
   const box = new SecretBox(randomBytes(32).toString('hex'))
   const pool = new AccountSandboxPool({
-    workspaces, templates, guestBackup, sealBox: box, runtime, storage,
+    sandboxes, templates, guestBackup, sealBox: box, runtime, storage,
     getUserSessionState: u => sessions.getUserState(u),
     idleTimeoutMs: 600_000, syncIntervalMs: 0, renewIntervalMs: 60_000,
     native: { environments: new Environments(db, 30_000), enabled: u => accounts.has(u), earlyMs: 1000, batchSize: 10 },
@@ -245,92 +257,156 @@ it('supports multi-project CRUD, immutable standard policy, subdomain/path isola
     headers: { cookie, origin: 'https://portal.example.test', ...init.headers },
   })
 
-  // 1) Portal serves multi-project UI & list profiles + create two separate projects (standard + developer)
+  // Use the same account and two different business templates.
   const portalHtml = await (await reqAs(aliceCookie, '/_ac/')).text()
-  assert.match(portalHtml, /id="workspaceBar"/)
-  assert.match(portalHtml, /id="newProjectProfile"/)
+  assert.match(portalHtml, /id="sandboxBar"/)
+  assert.match(portalHtml, /id="newSandboxProfile"/)
+  assert.match(portalHtml, /新建沙盒/)
+  assert.doesNotMatch(portalHtml, /工作区|删除当前项目/)
   assert.match(portalHtml, /id="policyLockedNotice"/)
   const portalJsRes = await reqAs(aliceCookie, '/_ac/portal.js')
   assert.equal(portalJsRes.status, 200)
+  const portalJs = await portalJsRes.text()
+  assert.match(portalJs, /\/_ac\/api\/sandboxes/)
+  assert.match(portalJs, /data-sandbox-id=/)
+  assert.doesNotMatch(portalJs, /workspaceId|workspace_id|\?ws=/)
+  assert.equal((await reqAs(aliceCookie, '/_ac/api/workspaces')).status, 404)
+  for (const query of ['ws=old', 'workspace_id=old', 'sandboxId=old', 'cube_sandbox_id=vm',
+      'sandbox_id=', 'sandbox_id=a%2Fb', 'sandbox_id=a&sandbox_id=b']) {
+    const rejected = await reqAs(aliceCookie, '/_ac/api/wake?' + query, { method: 'POST' })
+    assert.equal(rejected.status, 400, query)
+    assert.equal((await rejected.json()).error, 'invalid-sandbox-id')
+  }
+  const staleBody = await reqAs(aliceCookie, '/_ac/api/wake', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workspace_id: 'old' }),
+  })
+  assert.equal(staleBody.status, 400)
+  assert.equal(createdMeta.length, 0)
 
   const profRes = await (await reqAs(aliceCookie, '/_ac/api/profiles')).json()
   assert.deepEqual(profRes.profiles.map((p: { code: string }) => p.code), ['developer', 'standard'])
 
-  const projA = await (await reqAs(aliceCookie, '/_ac/api/workspaces', {
+  const sandboxA = await (await reqAs(aliceCookie, '/_ac/api/sandboxes', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: '月度财务报表', profileCode: 'standard' }),
   })).json()
-  assert.equal(projA.profileCode, 'standard')
-  assert.equal(projA.allowSkillInstall, false)
-  assert.equal(projA.userPolicyMutable, false)
-  assert.equal(projA.entryUrl, `https://${projA.workspaceId}.ws.example.test/`)
+  assert.equal(sandboxA.profileCode, 'standard')
+  assert.match(sandboxA.sandbox_id, /^sb-/)
+  assert.equal('sandboxId' in sandboxA || 'workspaceId' in sandboxA || 'cube_sandbox_id' in sandboxA, false)
+  assert.equal(sandboxA.allowSkillInstall, false)
+  assert.equal(sandboxA.userPolicyMutable, false)
+  assert.equal(sandboxA.entryUrl, `https://${sandboxA.sandbox_id}.ws.example.test/`)
 
-  // Visiting a sleeping non-default project redirects to the portal pre-selected to that workspace.
-  const sleepingPath = await reqAs(aliceCookie, `/w/${projA.workspaceId}/`)
+  const target = '/_ac/?sandbox_id=' + sandboxA.sandbox_id
+  const login = '/_ac/login?sandbox_id=' + sandboxA.sandbox_id
+  for (const page of [target, '/w/' + sandboxA.sandbox_id + '/', '/w/' + sandboxA.sandbox_id + '/index.html']) {
+    const expired = await reqAs('acaccess=expired', page)
+    assert.equal(expired.status, 303)
+    assert.equal(expired.headers.get('location'), login)
+  }
+  assert.equal((await reqAs('', '/w/' + sandboxA.sandbox_id + '/api/session/list')).status, 401)
+  assert.equal((await reqAs('', '/_ac/api/state?sandbox_id=' + sandboxA.sandbox_id)).status, 401)
+  assert.equal((await reqAs('', login + '&sandbox_id=sb-other')).status, 400)
+  assert.equal((await reqAs(aliceCookie, login)).headers.get('location'), target)
+  assert.equal((await reqAs(bobCookie, target)).status, 403)
+  const loginForm = await reqAs('', login)
+  assert.match(await loginForm.text(), /<form method="post" class="login-form">/)
+  const signedIn = await reqAs('', login + '&next=https://other.invalid/', {
+    method: 'POST', body: new URLSearchParams({ user: 'alice', pass: 'fixture-password' }),
+  })
+  assert.equal(signedIn.status, 303)
+  assert.equal(signedIn.headers.get('location'), target)
+  assert.equal((await reqAs(signedIn.headers.getSetCookie()[0]!.split(';')[0]!, target)).status, 200)
+  const subLogin = request(baseUrl + '/_ac/login', { headers: { host: `${sandboxA.sandbox_id}.ws.example.test` } })
+  subLogin.end()
+  const [central] = await once(subLogin, 'response')
+  central.resume()
+  assert.equal(central.headers.location, config.publicOrigin + login)
+
+  // Follow an existing sandbox link back to the pre-selected portal.
+  const sleepingPath = await reqAs(aliceCookie, `/w/${sandboxA.sandbox_id}/`)
   assert.equal(sleepingPath.status, 303)
-  assert.equal(sleepingPath.headers.get('location'), `/_ac/?ws=${projA.workspaceId}`)
+  assert.equal(sleepingPath.headers.get('location'), `/_ac/?sandbox_id=${sandboxA.sandbox_id}`)
   const sleepingSubReq = request(baseUrl + '/', {
-    headers: { cookie: aliceCookie, host: `${projA.workspaceId}.ws.example.test` },
+    headers: { cookie: aliceCookie, host: `${sandboxA.sandbox_id}.ws.example.test` },
   })
   sleepingSubReq.end()
   const [sleepingSub] = await once(sleepingSubReq, 'response')
   sleepingSub.resume()
   assert.equal(sleepingSub.statusCode, 303)
-  assert.equal(sleepingSub.headers.location, `https://portal.example.test/_ac/?ws=${projA.workspaceId}`)
+  assert.equal(sleepingSub.headers.location, `https://portal.example.test/_ac/?sandbox_id=${sandboxA.sandbox_id}`)
 
-  const projB = await (await reqAs(aliceCookie, '/_ac/api/workspaces', {
+  // A new sandbox must be launched from the portal host, not the previous sandbox's subdomain.
+  const portalSubReq = request(baseUrl + '/_ac/', {
+    headers: { cookie: aliceCookie, host: `${sandboxA.sandbox_id}.ws.example.test` },
+  })
+  portalSubReq.end()
+  const [portalSub] = await once(portalSubReq, 'response')
+  portalSub.resume()
+  assert.equal(portalSub.statusCode, 303)
+  assert.equal(portalSub.headers.location, `https://portal.example.test/_ac/?sandbox_id=${sandboxA.sandbox_id}`)
+
+  const sandboxB = await (await reqAs(aliceCookie, '/_ac/api/sandboxes', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ name: '研发实验项目', profileCode: 'developer' }),
+    body: JSON.stringify({ name: '研发实验沙盒', profileCode: 'developer' }),
   })).json()
-  assert.equal(projB.profileCode, 'developer')
-  assert.equal(projB.allowSkillInstall, true)
-  assert.equal(projB.userPolicyMutable, true)
+  assert.equal(sandboxB.profileCode, 'developer')
+  assert.equal(sandboxB.allowSkillInstall, true)
+  assert.equal(sandboxB.userPolicyMutable, true)
+  const { sandboxes: listed } = await (await reqAs(aliceCookie, '/_ac/api/sandboxes')).json()
+  assert.deepEqual(listed.map((s: { sandbox_id: string }) => s.sandbox_id).sort(), ['alice', sandboxA.sandbox_id, sandboxB.sandbox_id].sort())
 
-  // 2) Standard workspace policy is immutable (403); developer workspace policy is mutable (200)
-  const stdPolicyDeny = await reqAs(aliceCookie, `/_ac/api/workspace/policy?ws=${projA.workspaceId}`, {
+  // Only the developer sandbox permits overrides.
+  const stdPolicyDeny = await reqAs(aliceCookie, `/_ac/api/sandbox/policy?sandbox_id=${sandboxA.sandbox_id}`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ mode: 'standalone', expectedVersion: 1 }),
   })
   assert.equal(stdPolicyDeny.status, 403)
-  assert.deepEqual(await stdPolicyDeny.json(), { error: 'workspace-policy-immutable' })
+  assert.deepEqual(await stdPolicyDeny.json(), { error: 'sandbox-policy-immutable' })
 
-  const devPolicyOk = await reqAs(aliceCookie, `/_ac/api/workspace/policy?ws=${projB.workspaceId}`, {
+  const devPolicyOk = await reqAs(aliceCookie, `/_ac/api/sandbox/policy?sandbox_id=${sandboxB.sandbox_id}`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ mode: 'pause', expectedVersion: 1 }),
   })
   assert.equal(devPolicyOk.status, 200)
 
-  // 3) Wake Project A (uses dsh-standard, profilePersist=false)
-  const wakeA = await reqAs(aliceCookie, `/_ac/api/wake?ws=${projA.workspaceId}`, { method: 'POST' })
+  const wakeA = await reqAs(aliceCookie, `/_ac/api/wake?sandbox_id=${sandboxA.sandbox_id}`, { method: 'POST' })
   assert.equal(wakeA.status, 200)
+  assert.deepEqual(await wakeA.json(), { state: 'running', sandbox_id: sandboxA.sandbox_id, redirect: sandboxA.entryUrl })
+  const overview = await (await reqAs(aliceCookie, '/_ac/api/overview?sandbox_id=' + sandboxA.sandbox_id)).json()
+  assert.equal(overview.sandbox_id, sandboxA.sandbox_id)
+  assert.equal(overview.sandbox.state, 'running')
+  assert.equal('id' in overview.sandbox, false)
+  assert.doesNotMatch(JSON.stringify(overview), /cube-1|workspaceId|workspace_id|sandboxId/)
   assert.equal(createdMeta[0]!.template, 'dsh-standard')
   assert.equal(createdMeta[0]!.profilePersist, false)
   assert.equal(backupCalls[0]!.profilePersist, false)
 
-  // 4) Access Project A via BOTH path-prefix (/w/{id}/...) AND subdomain Host header, plus WS upgrade!
-  const htmlA = await (await reqAs(aliceCookie, `/w/${projA.workspaceId}/`)).text()
-  assert.match(htmlA, new RegExp(`var B="/w/${projA.workspaceId}"`))
-  assert.match(htmlA, new RegExp(`__ARES_WS_ID="${projA.workspaceId}"`))
-  const redirA = await reqAs(aliceCookie, `/w/${projA.workspaceId}/redirect-test`)
+  // Native DSH assets and socket traffic stay on the selected sandbox.
+  const htmlA = await (await reqAs(aliceCookie, `/w/${sandboxA.sandbox_id}/`)).text()
+  assert.match(htmlA, new RegExp(`var B="/w/${sandboxA.sandbox_id}"`))
+  assert.match(htmlA, new RegExp(`__ARES_SANDBOX_ID="${sandboxA.sandbox_id}"`))
+  assert.match(htmlA, /__ARES_SANDBOX_BASE=B/)
+  const redirA = await reqAs(aliceCookie, `/w/${sandboxA.sandbox_id}/redirect-test`)
   assert.equal(redirA.status, 302)
-  assert.equal(redirA.headers.get('location'), `/w/${projA.workspaceId}/inside`)
+  assert.equal(redirA.headers.get('location'), `/w/${sandboxA.sandbox_id}/inside`)
 
   // Subdomain origin validation + Host routing
-  assert.equal(isWorkspaceOriginAllowed({
-    headers: { origin: `https://${projA.workspaceId}.ws.example.test` }, method: 'POST',
+  assert.equal(isSandboxOriginAllowed({
+    headers: { origin: `https://${sandboxA.sandbox_id}.ws.example.test` }, method: 'POST',
   } as never, 'https://portal.example.test', 'ws.example.test'), true)
-  assert.equal(isWorkspaceOriginAllowed({
+  assert.equal(isSandboxOriginAllowed({
     headers: { origin: 'https://evil.other.test' }, method: 'POST',
   } as never, 'https://portal.example.test', 'ws.example.test'), false)
-  const ctxSub = parseWorkspaceContext(
-    { headers: { host: `${projA.workspaceId}.ws.example.test` } } as never,
+  const ctxSub = parseSandboxContext(
+    { headers: { host: `${sandboxA.sandbox_id}.ws.example.test` } } as never,
     new URL('https://portal.example.test/api/session/list'), 'alice', 'ws.example.test',
   )
-  assert.equal(ctxSub.workspaceId, projA.workspaceId)
+  assert.equal(ctxSub.sandboxId, sandboxA.sandbox_id)
   assert.equal(ctxSub.mode, 'subdomain')
 
-  // WS upgrade over /w/{wsId}/api/remote.mux strips prefix cleanly to /api/remote.mux
-  const wsReq = request(baseUrl + `/w/${projA.workspaceId}/api/remote.mux`, {
+  // WS upgrade over /w/{sandboxId}/api/remote.mux strips prefix cleanly to /api/remote.mux
+  const wsReq = request(baseUrl + `/w/${sandboxA.sandbox_id}/api/remote.mux`, {
     headers: { cookie: aliceCookie, origin: 'https://portal.example.test', connection: 'Upgrade', upgrade: 'websocket' },
   })
   wsReq.end()
@@ -341,37 +417,38 @@ it('supports multi-project CRUD, immutable standard policy, subdomain/path isola
   await new Promise(r => setTimeout(r, 20))
   assert.ok(dshHits.some(h => h.url === 'ws:/api/remote.mux' && h.cubeId === 'cube-1'))
 
-  // 5) Cross-user isolation: bob gets 403 on alice's workspace!
-  assert.equal((await reqAs(bobCookie, `/w/${projA.workspaceId}/api/session/list`)).status, 403)
-  assert.equal((await reqAs(bobCookie, `/_ac/api/state?ws=${projA.workspaceId}`)).status, 403)
+  // The sandbox ID does not grant access to another user.
+  assert.equal((await reqAs(bobCookie, `/w/${sandboxA.sandbox_id}/api/session/list`)).status, 403)
+  assert.equal((await reqAs(bobCookie, `/_ac/api/state?sandbox_id=${sandboxA.sandbox_id}`)).status, 403)
 
-  // 6) Wake Project B when quota=1 -> automatically LRU-pauses Project A and wakes Project B (dsh-dev, profilePersist=true)!
-  const wakeB = await reqAs(aliceCookie, `/_ac/api/wake?ws=${projB.workspaceId}`, { method: 'POST' })
+  const wakeB = await reqAs(aliceCookie, `/_ac/api/wake?sandbox_id=${sandboxB.sandbox_id}`, { method: 'POST' })
   assert.equal(wakeB.status, 200)
-  assert.deepEqual(pausedIds, [projA.workspaceId])
-  assert.equal((await workspaces.get(projA.workspaceId))?.state, 'paused')
-  assert.equal((await workspaces.get(projB.workspaceId))?.state, 'running')
+  assert.deepEqual(pausedIds, [sandboxA.sandbox_id])
+  assert.equal((await sandboxes.get(sandboxA.sandbox_id))?.state, 'paused')
+  assert.equal((await sandboxes.get(sandboxB.sandbox_id))?.state, 'running')
   assert.equal(createdMeta[1]!.template, 'dsh-dev')
   assert.equal(createdMeta[1]!.profilePersist, true)
   assert.equal(backupCalls[1]!.profilePersist, true)
 
-  // Deleting a running project is rejected (409); deleting a newly created terminated project succeeds (200)
-  assert.equal((await reqAs(aliceCookie, `/_ac/api/workspaces/${projB.workspaceId}`, { method: 'DELETE' })).status, 409)
-  const projC = await (await reqAs(aliceCookie, '/_ac/api/workspaces', {
+  // A running sandbox cannot be deleted.
+  assert.equal((await reqAs(aliceCookie, `/_ac/api/sandboxes/${sandboxB.sandbox_id}`, { method: 'DELETE' })).status, 409)
+  const sandboxC = await (await reqAs(aliceCookie, '/_ac/api/sandboxes', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ name: '临时项目', profileCode: 'standard' }),
+    body: JSON.stringify({ name: '临时沙盒', profileCode: 'standard' }),
   })).json()
-  assert.equal((await reqAs(aliceCookie, `/_ac/api/workspaces/${projC.workspaceId}`, { method: 'DELETE' })).status, 200)
+  const deleted = await reqAs(aliceCookie, `/_ac/api/sandboxes/${sandboxC.sandbox_id}`, { method: 'DELETE' })
+  assert.equal(deleted.status, 200)
+  assert.deepEqual(await deleted.json(), { ok: true, sandbox_id: sandboxC.sandbox_id })
 })
 
-it('authorizes backup-proxy and GC by (workspace_id, owner_sub, epoch) triplet with isolated per-project S3 prefixes', async t => {
+it('authorizes backup-proxy and GC by (sandbox_id, owner_sub, epoch) with isolated per-sandbox S3 prefixes', async t => {
   const env = { ARES_RESTIC_PROXY_URL: 'https://proxy.test:8443', ARES_RESTIC_SIGNING_KEY: '34'.repeat(32) }
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
-  db.exec(`CREATE TABLE workspaces(workspace_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
+  db.exec(`CREATE TABLE sandboxes(sandbox_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
             repo_initialized BOOLEAN, last_snapshot_id TEXT, sandbox_state TEXT, updated_at TEXT);
            CREATE TABLE ac_environments(account TEXT PRIMARY KEY, holder TEXT, expires_ms INTEGER);
-           INSERT INTO workspaces VALUES
+           INSERT INTO sandboxes VALUES
              ('ws-proj1','alice','3',TRUE,TRUE,'${'a'.repeat(64)}','terminated',NULL),
              ('ws-proj2','bob','5',TRUE,TRUE,'${'b'.repeat(64)}','terminated',NULL)`)
   const database = {
@@ -381,7 +458,7 @@ it('authorizes backup-proxy and GC by (workspace_id, owner_sub, epoch) triplet w
     },
   }
   const objects = new Map<string, Buffer>()
-  const root1 = workspacePrefix('restic/v1/', 'alice', 'ws-proj1')
+  const root1 = sandboxPrefix('restic/v1/', 'alice', 'ws-proj1')
   assert.equal(root1, 'restic/v1/users/alice/workspaces/ws-proj1/')
   objects.set(root1 + 'config', Buffer.from('cfg'))
 
@@ -414,7 +491,7 @@ it('authorizes backup-proxy and GC by (workspace_id, owner_sub, epoch) triplet w
   assert.equal(parsed.pathname, '/ws-proj1/')
   const auth = 'Basic ' + Buffer.from(parsed.username + ':' + parsed.password).toString('base64')
   const verified = await verifyResticTicket(auth, resticSigningKey(env))
-  assert.deepEqual(verified, { account: 'alice', workspaceId: 'ws-proj1', epoch: '3', scope: 'backup' })
+  assert.deepEqual(verified, { account: 'alice', sandboxId: 'ws-proj1', epoch: '3', scope: 'backup' })
 
   // Valid upload to ws-proj1 lands under users/alice/workspaces/ws-proj1/data/...
   const payload = 'project-1-data'
@@ -425,7 +502,7 @@ it('authorizes backup-proxy and GC by (workspace_id, owner_sub, epoch) triplet w
   assert.equal(ok.status, 200)
   assert.equal(objects.get(`${root1}data/${id.slice(0, 2)}/${id}`)?.toString(), payload)
 
-  // Cross-project access to ws-proj2 using ws-proj1 ticket -> 403
+  // A ticket issued for ws-proj1 cannot access ws-proj2.
   const crossWs = await fetch(`${proxyOrigin}/ws-proj2/config`, { headers: { authorization: auth } })
   assert.equal(crossWs.status, 403)
 
@@ -434,16 +511,16 @@ it('authorizes backup-proxy and GC by (workspace_id, owner_sub, epoch) triplet w
   const bobAuth = 'Basic ' + Buffer.from(bobUrl.username + ':' + bobUrl.password).toString('base64')
   assert.equal((await fetch(`${proxyOrigin}/ws-proj1/config`, { headers: { authorization: bobAuth } })).status, 403)
 
-  // Multi-project GC collects BOTH ws-proj1 (owner alice) and ws-proj2 (owner bob) with separate S3 paths!
+  // GC keeps the two existing S3 repositories separate.
   const adapter: Database['rows'] = async <T>(sql: string, ...values: (string | number | null)[]) =>
     db.prepare(sql.replaceAll('db_now_ms()', '1000')).all(...values) as T[]
   const seenGc: Array<[string, string | undefined]> = []
-  const gc = await collectRepositories(adapter, async (wsId, _args, _sig, ownerSub) => {
-    seenGc.push([wsId, ownerSub])
-    const keepId = wsId === 'ws-proj1' ? 'a'.repeat(64) : 'b'.repeat(64)
+  const gc = await collectRepositories(adapter, async (sandboxId, _args, _sig, ownerSub) => {
+    seenGc.push([sandboxId, ownerSub])
+    const keepId = sandboxId === 'ws-proj1' ? 'a'.repeat(64) : 'b'.repeat(64)
     return JSON.stringify([{ keep: [{ id: keepId }], remove: [] }])
   }, false)
-  assert.equal(gc.workspaces, 2)
+  assert.equal(gc.sandboxes, 2)
   assert.deepEqual(seenGc, [['ws-proj1', 'alice'], ['ws-proj2', 'bob']])
   const repoEnv = nativeRepository('GC', 'alice', {
     GC_S3_ACCESS_KEY: 'gc', GC_S3_SECRET_KEY: 'sec', S3_ENDPOINT: 'https://s3.test', S3_BUCKET: 'bucket', RESTIC_PASSWORD: 'p',

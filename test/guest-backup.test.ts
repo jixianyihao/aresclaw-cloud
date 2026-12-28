@@ -9,11 +9,11 @@ import { resticSigningKey, verifyResticTicket } from '../src/backup-proxy/ticket
 
 const snapshotId = 'd'.repeat(64)
 const key = {
-  sandbox_id: 'test', account: 'alice', provider: 'cubesandbox', cube_sandbox_id: 'vm',
+  sandbox_id: 'alice', account: 'alice', provider: 'cubesandbox', cube_sandbox_id: 'vm',
   envd_token: 'initialized', created_ms: 1, updated_ms: 1, revoked_ms: null,
 }
 const handle: SandboxHandle = {
-  id: 'test', user: key.account, provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy',
+  id: 'vm', user: key.account, provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy',
   serviceToken: 'traffic', cubeSandboxId: 'vm', workDir: '/workspace/project',
   dshHome: '/home/user/.dsh-cloud', createdAt: 1, renewedAt: 1,
 }
@@ -121,7 +121,7 @@ it('rejects stale or mismatched VM bindings and ambiguous restore inputs before 
   for (const snapshot of ['latest', '', 'a'.repeat(12), '-'.repeat(64)]) {
     await assert.rejects(service.restore(handle, 42, snapshot), /full restic snapshot ID/)
   }
-  for (const mismatch of [{ user: 'bob' }, { cubeSandboxId: 'other' }, { serviceUrl: 'https://other.test' },
+  for (const mismatch of [{ user: 'bob' }, { sandboxId: 'ws-another' }, { cubeSandboxId: 'other' }, { serviceUrl: 'https://other.test' },
     { serviceToken: '' }, { id: 'other' }, { provider: 'aliyun-e2b' as const }]) {
     await assert.rejects(service.start({ ...handle, ...mismatch }, 42), /binding/)
   }

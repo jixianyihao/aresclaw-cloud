@@ -7,7 +7,7 @@ import { randomUUID, createHash } from 'node:crypto'
 import { SignJWT, generateKeyPair } from 'jose'
 import { Environments, openDatabase, OwnerBusy, SandboxKeys, type Database } from '../src/agent/db.js'
 import { Clients } from '../src/agent/auth.js'
-import { Tasks, parseInput, type Run } from '../src/agent/tasks.js'
+import { Tasks, parseInput, runView, scheduleView, type Run } from '../src/agent/tasks.js'
 import { AgentWorker } from '../src/agent/worker.js'
 
 async function testDb(work: (db: Database) => Promise<void>) {
@@ -25,6 +25,9 @@ const input = { mode: 'batch' as const, prompt: 'Summarize.', inputs: [], output
 it('scope comes from server configuration, never IDs in the body', async () => {
   assert.throws(() => parseInput({ prompt: 'go', user: 'demo1' }, false, false))
   assert.throws(() => parseInput({ prompt: 'go', session_id: 'foo' }, false, false))
+  assert.throws(() => parseInput({ prompt: 'go', sandbox_id: 'ws-a', mode: 'batch' }, true, false))
+  assert.throws(() => parseInput({ prompt: 'go', sandbox_id: ':invalid' }, true, false))
+  assert.throws(() => parseInput({ prompt: 'go', workspace_id: 'ws-a' }, true, true))
   assert.throws(() => parseInput({ prompt: 'go', mode: 'personal' }, false, false))
   for (const name of [
     '../bad',
@@ -84,7 +87,9 @@ it('only one of eight contenders owns an environment and stale holders cannot pu
     const attempts = await Promise.allSettled(Array.from({ length: 8 }, () => env.acquire(account)))
     assert.equal(attempts.filter((r) => r.status === 'fulfilled').length, 1)
     const old = attempts.find((r) => r.status === 'fulfilled')!.value
-    await old.checkpoint(Date.now() - 500, 2)
+    // due() compares against the database clock, which can differ from the test host's.
+    const now = Number((await db.rows('SELECT db_now_ms() AS ms'))[0]!.ms)
+    await old.checkpoint(now - 500, 2)
     await db.rows('UPDATE ac_environments SET expires_ms=0 WHERE account=?', account)
     assert.equal(
       (await env.due(10, 10)).some((row) => row.account === account),
@@ -92,14 +97,14 @@ it('only one of eight contenders owns an environment and stale holders cannot pu
     )
     const fresh = await env.acquire(account)
     await assert.rejects(old.check())
-    await assert.rejects(old.reserveAlarm(Date.now()))
+    await assert.rejects(old.reserveAlarm(now))
     await assert.rejects(old.checkpoint(null, 3))
     await old.release()
     await fresh.check()
     await assert.rejects(fresh.checkpoint(null, 1))
     await assert.rejects(env.acquire(account), OwnerBusy)
     await fresh.checkpoint(null, 3)
-    const next = Date.now() - 100
+    const next = now - 100
     await fresh.reserveAlarm(next)
     await fresh.reserveAlarm(next + 86400000)
     await db.rows('UPDATE ac_environments SET expires_ms=0 WHERE account=?', account)
@@ -117,29 +122,33 @@ it('only one of eight contenders owns an environment and stale holders cannot pu
 it('persists, reassigns, and revokes per-sandbox envd keys in the database', () =>
   testDb(async (db) => {
     const keys = new SandboxKeys(db)
-    const id = randomUUID().slice(0, 12)
+    const id = 'cube-' + randomUUID()
     await keys.record({
-      sandboxId: id,
       account: '_standby',
       provider: 'cubesandbox',
-      cubeSandboxId: 'cube-' + id,
+      cubeSandboxId: id,
       envdToken: 'tok-' + id,
     })
     const initial = await keys.getActive(id)
     assert.equal(initial?.account, '_standby')
+    assert.equal(initial?.sandbox_id, '_standby')
     assert.equal(initial?.envd_token, 'tok-' + id)
-    assert.equal(initial?.cube_sandbox_id, 'cube-' + id)
+    assert.equal(initial?.cube_sandbox_id, id)
     assert.equal(initial?.revoked_ms, null)
 
-    await keys.assign(id, 'demo1')
+    const logical = 'sb-' + randomUUID().slice(0, 8)
+    await keys.assign(id, 'demo1', logical)
     const assigned = await keys.getActive(id)
     assert.equal(assigned?.account, 'demo1')
+    assert.equal(assigned?.sandbox_id, logical)
+    assert.equal(assigned?.cube_sandbox_id, id)
+    assert.deepEqual((await keys.activeCubeBindings('demo1', logical)).map(row => row.cube_sandbox_id), [id])
     assert.equal(assigned?.envd_token, 'tok-' + id)
 
     await keys.revoke(id)
     assert.equal(await keys.getActive(id), null)
     const rows = await db.rows<{ revoked_ms: number | string | null }>(
-      'SELECT revoked_ms FROM ac_sandbox_keys WHERE sandbox_id=?',
+      'SELECT revoked_ms FROM ac_sandbox_keys WHERE cube_sandbox_id=?',
       id,
     )
     assert.ok(Number(rows[0]?.revoked_ms) > 0)
@@ -175,6 +184,31 @@ it('concurrent SDK submissions and plan scans are idempotent, scoped and cancell
     assert.equal(new Date(Number(repeat.next_ms)).getUTCHours(), 1)
     await assert.rejects(tasks.plan(owner, 'bad', { ...input, cron: '* * * * *', timezone: 'bogus' }))
     await tasks.change(owner, repeat.id, 'delete')
+  }))
+
+it('reuses pre-upgrade tickets and dispatches historical schedules to the original sandbox', () =>
+  testDb(async db => {
+    const owner = randomUUID()
+    const tasks = new Tasks(db)
+    const target = { ...input, mode: 'personal' as const, sessionId: 'prior-turn', sandboxId: 'ws-prior' }
+    const { sandboxId, ...rest } = target
+    const legacy = { workspaceId: sandboxId, ...rest }
+    const run = await tasks.enqueue(owner, 'old-run', target)
+    await db.rows('UPDATE ac_runs SET payload=? WHERE id=?', JSON.stringify(legacy), run.id)
+    const retry = await tasks.enqueue(owner, 'old-run', target)
+    assert.equal(retry.id, run.id)
+    assert.equal(runView(retry).sandbox_id, sandboxId)
+    await assert.rejects(tasks.enqueue(owner, 'old-run', { ...target, sandboxId: 'ws-other' }), { status: 409 })
+
+    const timing = { at: new Date(0).toISOString(), timezone: 'UTC' }
+    const plan = await tasks.plan(owner, 'old-plan', { ...target, ...timing })
+    await db.rows('UPDATE ac_schedules SET payload=? WHERE id=?', JSON.stringify({ ...legacy, ...timing }), plan.id)
+    const retried = await tasks.plan(owner, 'old-plan', { ...target, ...timing })
+    assert.equal(retried.id, plan.id)
+    assert.equal(scheduleView(retried).sandbox_id, sandboxId)
+    await tasks.fireDue()
+    const [dispatched] = await db.rows<Run>('SELECT * FROM ac_runs WHERE schedule_id=?', plan.id)
+    assert.deepEqual(JSON.parse(dispatched!.payload), target)
   }))
 
 it('after worker loss dispatched tasks are never automatically resubmitted', () =>

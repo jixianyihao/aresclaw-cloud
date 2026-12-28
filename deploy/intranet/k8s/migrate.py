@@ -38,6 +38,13 @@ INSERT INTO public.ac_schema_migrations(version,sha256) VALUES ('{path.stem}','{
 """)
     lines.append("""SELECT id,name,cube_template_id,default_model,config,enabled,code,visible
 FROM public.business_templates LIMIT 0;
+SELECT sandbox_id,cube_sandbox_id,owner_sub,sandbox_state,profile_code,lease_epoch,
+       repo_initialized,backup_enabled,last_snapshot_id,session_count,s3_bytes
+FROM public.sandboxes LIMIT 0;
+SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0;
+SELECT sandbox_id,cube_sandbox_id FROM public.ac_sandbox_keys LIMIT 0;
+SELECT sandbox_id,cube_sandbox_id FROM public.ac_paused_sandboxes LIMIT 0;
+SELECT max_sandboxes FROM public.user_policies LIMIT 0;
 COMMIT;
 """)
     return "\n".join(lines)

@@ -13,7 +13,7 @@ export interface AdminPluginOpts {
   adminToken?: string
 }
 
-const SANDBOX_STATES = ['stopped', 'creating', 'running', 'pausing', 'paused', 'waking', 'stopping'] as const
+const SANDBOX_STATES = ['running', 'pausing', 'paused', 'restoring', 'terminated'] as const
 const IDLE_POLICIES = ['none', 'pause', 'kill'] as const
 const AUDIT_TARGETS = ['tier', 'user', 'profile'] as const
 
@@ -103,7 +103,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
       idlePauseSec?: number | null
       pauseRetentionSec?: number | null
       s3QuotaBytes?: number
-      maxProjects?: number
+      maxSandboxes?: number
       defaultCpuMcpu?: number | null
       defaultMemMb?: number | null
       scheduleEnabled?: boolean
@@ -126,7 +126,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
           idlePauseSec: { type: ['integer', 'null'], minimum: 1 },
           pauseRetentionSec: { type: ['integer', 'null'], minimum: 0 },
           s3QuotaBytes: { type: 'integer', minimum: 1 },
-          maxProjects: { type: 'integer', minimum: 1 },
+          maxSandboxes: { type: 'integer', minimum: 1 },
           defaultCpuMcpu: { type: ['integer', 'null'], minimum: 1 },
           defaultMemMb: { type: ['integer', 'null'], minimum: 1 },
           scheduleEnabled: { type: 'boolean' },
@@ -143,7 +143,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
       idlePauseSec: b.idlePauseSec ?? null,
       pauseRetentionSec: b.pauseRetentionSec ?? null,
       s3QuotaBytes: b.s3QuotaBytes ?? (10 * 1024 * 1024 * 1024),
-      maxProjects: b.maxProjects ?? 20,
+      maxSandboxes: b.maxSandboxes ?? 20,
       defaultCpuMcpu: b.defaultCpuMcpu ?? null,
       defaultMemMb: b.defaultMemMb ?? null,
       scheduleEnabled: b.scheduleEnabled ?? false,
@@ -180,7 +180,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
       cpuMcpu?: number | null
       memMb?: number | null
       s3QuotaBytes?: number | null
-      maxProjects?: number | null
+      maxSandboxes?: number | null
       scheduleEnabled?: boolean | null
       warmStandbyEnabled?: boolean | null
       remark?: string | null
@@ -200,7 +200,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
           cpuMcpu: { type: ['integer', 'null'], minimum: 1 },
           memMb: { type: ['integer', 'null'], minimum: 1 },
           s3QuotaBytes: { type: ['integer', 'null'], minimum: 1 },
-          maxProjects: { type: ['integer', 'null'], minimum: 1 },
+          maxSandboxes: { type: ['integer', 'null'], minimum: 1 },
           scheduleEnabled: { type: ['boolean', 'null'] },
           warmStandbyEnabled: { type: ['boolean', 'null'] },
           remark: { type: ['string', 'null'], maxLength: 500 },
@@ -220,7 +220,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
       cpuMcpu: b.cpuMcpu,
       memMb: b.memMb,
       s3QuotaBytes: b.s3QuotaBytes,
-      maxProjects: b.maxProjects,
+      maxSandboxes: b.maxSandboxes,
       scheduleEnabled: b.scheduleEnabled,
       warmStandbyEnabled: b.warmStandbyEnabled,
       remark: b.remark !== undefined ? (b.remark?.trim() || null) : undefined,

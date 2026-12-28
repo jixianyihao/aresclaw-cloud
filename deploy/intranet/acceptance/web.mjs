@@ -33,15 +33,16 @@ export class Gateway {
   async state() {
     const s = await this.api('/_ac/api/state')
     requireCheck(s.user === this.account, 'wrong-account')
-    return s.sandbox
+    requireCheck(s.sandbox_id === this.account, 'wrong-default-sandbox')
+    return { ...s.sandbox, sandbox_id: s.sandbox_id }
   }
 
   async wake() {
     const started = performance.now()
     const data = await this.api('/_ac/api/wake', {})
-    requireCheck(data.state === 'running' && data.sandboxId, 'wake-failed')
+    requireCheck(data.state === 'running' && data.sandbox_id === this.account, 'wake-failed')
     report({ stage: 'wake', seconds: elapsed(started) })
-    return data.sandboxId
+    return data.sandbox_id
   }
 
   async rpc(method, request) {
@@ -125,8 +126,10 @@ export class Gateway {
   }
 }
 
-export async function continuity(web, rolling) {
+export async function continuity(web, rolling, currentInstance) {
   const id = await web.wake()
+  const instance = await currentInstance?.()
+  if (currentInstance) requireCheck(instance, 'missing-instance')
   const sessionId = await web.create()
   const marker = randomBytes(6).toString('hex').toUpperCase()
   const initial = web.follow(sessionId, '记住验证码 ' + marker + '，不要用工具，本轮只回复 OK。')
@@ -155,14 +158,16 @@ export async function continuity(web, rolling) {
       await sleep(500)
     }
   }
-  requireCheck(await web.wake() === id, 'instance-replaced')
+  requireCheck(await web.wake() === id, 'sandbox-changed')
   const resume = elapsed(start)
   const { response, first, seconds, firstSeconds } = await web.chat(sessionId,
     '请仅回复本次会话第一条用户消息中的验证码，保持原样，不要调用工具。')
+  const totalSeconds = elapsed(start)
   requireCheck(response.includes(marker), 'context-lost')
-  requireCheck((await web.state()).id === id, 'instance-replaced')
-  report({ stage: 'continuation', sameInstance: true, sameSession: true, resumeSeconds: resume,
-    firstSeconds, seconds, totalFirstSeconds: Number(((first - start) / 1000).toFixed(3)), totalSeconds: elapsed(start) })
+  requireCheck((await web.state()).sandbox_id === id, 'sandbox-changed')
+  if (currentInstance) requireCheck(await currentInstance() === instance, 'instance-replaced')
+  report({ stage: 'continuation', sameSandbox: true, sameInstance: currentInstance ? true : null, sameSession: true, resumeSeconds: resume,
+    firstSeconds, seconds, totalFirstSeconds: Number(((first - start) / 1000).toFixed(3)), totalSeconds })
 }
 
 // A queued SDK run invokes session/wait. Here there is no follow socket, state request
@@ -178,7 +183,7 @@ export async function longTask(web, delay = sleep) {
   await delay(900_000)
   const quietSeconds = elapsed(quiet)
   const status = await web.state()
-  requireCheck(status.id === id && status.state === 'running', 'instance-no-longer-running')
+  requireCheck(status.sandbox_id === id && status.state === 'running', 'sandbox-no-longer-running')
   // Observe liveness before the end of a turn can legitimately recycle the sandbox.
   let state = await web.rpc('session/state', { sessionId })
   requireCheck(state.running, 'not-running-after-quiet-window')

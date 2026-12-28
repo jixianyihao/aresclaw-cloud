@@ -33,8 +33,8 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 - `computeCidrs` 填独立计算节点经 SNAT 后的真实源地址，`podCidrs` 填集群 Pod 地址，使用互不重叠的 RFC1918 网段。Master 8089 和 Ops 3010 的 LB 仅放行两类地址，Pod 入口进一步限制到计算节点和 Cube 控制面。计算节点防火墙仅向 Master 放行 9999、Ops 放行 8890、Proxy 放行 20000–29999。必须按真实路由和源地址核对。若计算节点 SNAT 统一为集群节点 IP，需先解决网络隔离，不能把全内网加入白名单。
 - CubeAPI 3000、CubeProxy 80 仅允许业务网关访问。Master 单独访问 Proxy 8082 以失效路由缓存。TemplateCenter 仅接受 Master。WebUI 禁止普通 Pod 入站，运维经授权的 `kubectl port-forward` 访问。Cube 控制面到 PG、Redis、计算节点及网关到 Cube 使用上游协议，需隔离管理网络、启用受信传输通道。未开启集群 CoreDNS 修改或 Proxy Ingress。
 - 选择支持 NGINX 注解、WebSocket Upgrade、上游 TLS 验证的内网 Ingress Controller。匹配 `ingressClass`、`ingressNamespace` 及 `ingressLabels`。网站对外 HTTPS，后端再次建立 TLS，使用网站域名做 SNI 校验。读写超时均为 3600 秒，关闭请求和响应缓冲。代理链的空闲超时与上传限制也需匹配。Ingress 将请求发送到 `ac-gateway:4318` 的任一就绪副本。副本经 CubeProxy 直连目标沙盒，无需会话粘滞或网关间转发。WebSocket 断线后客户端需重新连接。
-- `workspaceDomain` 留空时，其他沙盒使用 `/w/{workspace_id}/`。启用独立子域名时，准备 `*.workspaceDomain` 的 DNS 和覆盖该通配域及 `publicHost` 的证书。将 `cookieDomain` 设为门户和沙盒共同使用的受控父域。检查所有可接收该 Cookie 的子域都属于受信服务。
-- PostgreSQL 15 预建两个逻辑库，业务库 `aresclaw` 归 `aresclaw` 所有，控制库 `aresclaw_cube` 归 `cube` 所有。使用稳定的读写主地址，预留连接，确认备份可恢复。Cube 自行迁移控制库，业务库重放 [迁移目录](../sql/migrations)，含 business_templates、workspaces、sandbox_runs、tenant_quotas。详见 [SQL 说明](../sql/README.md)。
+- `workspaceDomain` 留空时，其他沙盒使用 `/w/{sandbox_id}/`。启用独立子域名时，准备 `*.workspaceDomain` 的 DNS 和覆盖该通配域及 `publicHost` 的证书。将 `cookieDomain` 设为门户和沙盒共同使用的受控父域。检查所有可接收该 Cookie 的子域都属于受信服务。
+- PostgreSQL 15 预建两个逻辑库，业务库 `aresclaw` 归 `aresclaw` 所有，控制库 `aresclaw_cube` 归 `cube` 所有。使用稳定的读写主地址，预留连接，确认备份可恢复。Cube 自行迁移控制库，业务库重放 [迁移目录](../sql/migrations)，含 business_templates、sandboxes、sandbox_runs、tenant_quotas。详见 [SQL 说明](../sql/README.md)。
 - 配置至少三个不同的 Sentinel 地址。Cube 和网关都读取 `redisMaster` 和 `sentinels`，默认使用 DB 0。分别为控制面和网关提供数据面及 Sentinel 的认证信息。S3 预建四个独立桶并启用路径寻址。计算节点也要能访问 S3 和 `resticHost`。确认桶访问策略、证书链及备份恢复可用，验证 Ops、Master 所用镜像对内网 CA 的信任。
 - 按 [构建说明](../FROM-GIT.md) 导入镜像并用 `bash gateway/build.sh` 构建发布。构建的 `REGISTRY`、`GATEWAY_TAG` 与本站点的 `registry`、`gatewayTag` 一致，标签不可复用。确认镜像包含 `dist/index.js` 和 `dist/backup-proxy/index.js`。生产清单启用 DSH 插件模式，模型配置由插件维护。按现场配置 `allowOut` 的 DNS、镜像源及插件所需出站目标。程序自动加入 `resticHost:443` 和预签名地址所在的 S3 入口，未指定预签名地址时使用 `s3Endpoint`。
 
@@ -84,9 +84,9 @@ python3 production/deploy.py control --site "$site"
 ```sql
 GRANT CONNECT ON DATABASE aresclaw TO ac_restic;
 GRANT USAGE ON SCHEMA public TO ac_restic;
-GRANT SELECT (workspace_id, owner_sub, lease_epoch, repo_initialized, backup_enabled),
+GRANT SELECT (sandbox_id, owner_sub, lease_epoch, repo_initialized, backup_enabled),
       UPDATE (repo_initialized, last_snapshot_id, updated_at)
-ON public.workspaces TO ac_restic;
+ON public.sandboxes TO ac_restic;
 ```
 
 `control` 先应用网络隔离和 PDB，再调用 Helm upgrade --install --atomic。release 为 `ac`。原版 Chart 处理 Master、Ops、API、TemplateCenter、Proxy、WebUI 各两副本，CLI 保持单副本。后处理器补 LB 限源、禁止业务 NodePort、限制权限和节点分布，不修改原版 Chart。管理口仅作内网用途。通过站点配置对应的 context 和 namespace 查询入口。
@@ -117,6 +117,8 @@ python3 production/deploy.py status --site "$site"
 站点示例默认关闭 SDK 客户端（`sdkClients: false`）。启用后，`runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。治理管理接口需单独配置 `ARES_ADMIN_TOKEN`。
 
 ## 五、升级与回退
+
+**从 006 及更早版本升级时不能混跑新旧网关。** 按[业务库迁移说明](../sql/README.md#保留已有沙盒和会话)排空业务，停旧网关、备份代理和 GC 后执行 `migrate`，再核对上面的代理授权。使用同版本的网关、备份代理和 SDK，GC 及导出工具也要同步更新。迁移提交后如需回到旧表结构，先恢复对应的业务库恢复点，再发布旧程序。
 
 1. 保存上一版 Git 提交、镜像标签、站点配置、模板 ID、Helm revision、Secret 版本和两库恢复点。先在预发核对数据兼容性和非空桶读写。迁移只追加版本。发布前先执行 `check` 和 `render`。
 2. 存在新增迁移时先执行 `migrate`。控制面有变动才运行 `control`。应用升级更新不可变标签，再执行 `apps`、`status`。模板按双池分别切换别名，保留上一版 ID。更换共享状态密钥或仓库密码需要专项数据迁移，不能当作普通配置滚动。

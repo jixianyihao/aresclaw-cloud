@@ -7,6 +7,7 @@ import { MAX_WORKSPACE_FILE } from '../runtime/user-actions.js'
 import {
   ApiError,
   parseInput,
+  readPayload,
   requireField,
   runView,
   scheduleView,
@@ -64,10 +65,11 @@ async function body(req: IncomingMessage, max: number) {
   }
   return Buffer.concat(chunks)
 }
-async function json(req: IncomingMessage) {
+async function json(req: IncomingMessage, allowEmpty = false) {
+  const data = await body(req, 128 * 1024)
+  if (!data.length && allowEmpty) return {}
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? ''))
     throw new ApiError(415, 'expected-json')
-  const data = await body(req, 128 * 1024)
   try {
     const value: unknown = JSON.parse(data.toString('utf8'))
     requireField(value && typeof value === 'object' && !Array.isArray(value))
@@ -118,7 +120,7 @@ export class AgentApi {
         if (!account) throw new ApiError(403, 'account-required')
         if (!this.actions) throw new ApiError(404, 'sandbox-api-disabled')
         return await this.actions.serve(route, owner, account, verb ?? '', url.searchParams, res,
-          () => json(req), () => body(req, MAX_WORKSPACE_FILE))
+          () => json(req, route.resource === 'wake'), () => body(req, MAX_WORKSPACE_FILE))
       }
       const token = req.headers['idempotency-key'] ?? randomUUID()
       requireField(typeof token === 'string' && /^[\w.:-]{1,128}$/.test(token), 'invalid-idempotency-key')
@@ -137,6 +139,7 @@ export class AgentApi {
         /^\/v1\/agent\/(runs|schedules)(?:\/([0-9a-f-]{36})(?:\/(cancel|pause|resume|run|runs))?)?$/,
       )
       if (!path) throw new ApiError(404, 'unknown-endpoint')
+      requireField(url.searchParams.size === 0, 'invalid-query')
       const [, resource, id, action] = path
       const runs = resource === 'runs'
       if (!id && verb === 'POST') {
@@ -183,7 +186,7 @@ export class AgentApi {
           return sendJson(res, 200, { items: list.map(runView) })
         }
         if (verb === 'POST' && action === 'run') {
-          const { at, cron, timezone, ...input } = JSON.parse(row.payload) as Plan
+          const { at, cron, timezone, ...input } = readPayload<Plan>(row.payload)
           return sendJson(
             res,
             202,

@@ -5,10 +5,10 @@ import type { SandboxRuntime } from '../runtime/types.js'
 import { authenticateDsh } from '../proxy/dsh-client.js'
 import { OwnerBusy } from './db.js'
 import { followSession, type RunFeed } from './follow.js'
-import { ApiError, Tasks, type Input, type Run } from './tasks.js'
+import { ApiError, readPayload, Tasks, type Input, type Run } from './tasks.js'
 import { createDshSession, rpc, type Active } from './native.js'
 import type { Files } from './files.js'
-import type { Workspaces } from './workspaces.js'
+import type { Sandboxes } from './sandboxes.js'
 
 type SessionState = { cursor: number; running: boolean; pendingInput: string[]; queue: unknown[] | null }
 type Event = {
@@ -72,12 +72,12 @@ type WorkerOptions = {
   tasks: Tasks
   files: Files
   account(owner: string): string | null | undefined
-  revoke?(sandboxId: string): void
+  revoke?(cubeSandboxId: string): void
   concurrency: number
   renewMs: number
   maxRunMs: number
   batchRuntime?: SandboxRuntime
-  workspaces?: Pick<Workspaces, 'reserve'>
+  sandboxes?: Pick<Sandboxes, 'reserve'>
   batchTtlMs?: number
 }
 
@@ -140,7 +140,7 @@ export class AgentWorker {
     const { tasks } = this.opts
     const work = tasks.enqueue(owner, ticket, input, null, worker).then(async row => {
       if (row.worker !== worker) return row
-      feed.emit('run.started', { run_id: row.id, workspace_id: input.workspaceId, session_id: input.sessionId })
+      feed.emit('run.started', { run_id: row.id, sandbox_id: input.sandboxId, session_id: input.sessionId })
       await this.executeRun(row, worker, feed)
       return tasks.get(owner, row.id)
     }).finally(() => this.inFlight.delete(work))
@@ -166,7 +166,7 @@ export class AgentWorker {
     const { tasks, account, pool } = this.opts
     const { db } = tasks
     let follow: Awaited<ReturnType<typeof followSession>>
-    const input = JSON.parse(row.payload) as Input
+    const input = readPayload(row.payload)
     const user = account(row.owner)
     let dispatched = false
     let complete = false
@@ -190,7 +190,10 @@ export class AgentWorker {
       )
       if (!claimed.length) throw new ApiError(409, 'cancelled')
       checkBatch?.()
-      feed?.emit('session.ready', { session_id: sessionId, workspace_id: active.handle.workspaceId ?? user ?? undefined })
+      feed?.emit('session.ready', {
+        session_id: sessionId,
+        sandbox_id: input.mode === 'personal' ? active.handle.sandboxId ?? input.sandboxId ?? user : undefined,
+      })
       dispatched = true
       const sent = await rpc<{ accepted: boolean }>(active, 'session/prompt', {
         sessionId,
@@ -222,7 +225,7 @@ export class AgentWorker {
           const result = await turnResult(active, sessionId, row.id, state.cursor, status.state.cursor)
           await follow?.drain()
           const artifacts = await this.opts.files.collect(row.owner, input.outputs, runtime, active.handle)
-          if (input.mode === 'personal' && user && !this.opts.workspaces) await pool.sync(user, 'manual', input.workspaceId)
+          if (input.mode === 'personal' && user && !this.opts.sandboxes) await pool.sync(user, 'manual', input.sandboxId)
           complete = true
           return { ...result, artifacts }
         }
@@ -244,11 +247,11 @@ export class AgentWorker {
         throw new ApiError(403, 'authorization-revoked')
       const result =
         input.mode === 'personal' && user
-          ? await pool.use(user, (active) => execute(active, this.opts.runtime), !row.schedule_id, input.workspaceId)
+          ? await pool.use(user, (active) => execute(active, this.opts.runtime), !row.schedule_id, input.sandboxId)
           : await this.batch(row, worker, input, execute)
-      // Only the pool may decide whether to save or destroy a personal workspace.
+      // Only the pool may decide whether to save or destroy a personal sandbox.
       // Release this run's pin first so simultaneous turns still protect the VM.
-      if (input.mode === 'personal' && user && this.opts.workspaces) await pool.turnCompleted(input.workspaceId ?? user)
+      if (input.mode === 'personal' && user && this.opts.sandboxes) await pool.turnCompleted(input.sandboxId ?? user)
       await db.rows(
         `UPDATE ac_runs SET state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'succeeded' END,
         output=CASE WHEN state='cancelling' THEN NULL ELSE ? END,error=NULL,worker=NULL,updated_ms=db_now_ms()
@@ -298,16 +301,16 @@ export class AgentWorker {
     input: Input,
     execute: (active: Active, runtime: SandboxRuntime, checkBatch: () => void) => Promise<T>,
   ) {
-    const { batchRuntime, workspaces, batchTtlMs = 300_000 } = this.opts
-    if (workspaces && this.opts.runtime.provider === 'cubesandbox' &&
+    const { batchRuntime, sandboxes, batchTtlMs = 300_000 } = this.opts
+    if (sandboxes && this.opts.runtime.provider === 'cubesandbox' &&
         (!batchRuntime || batchRuntime === this.opts.runtime || batchRuntime.provider !== 'cubesandbox')) {
       throw new ApiError(503, 'batch-template-unavailable')
     }
     const runtime = batchRuntime ?? this.opts.runtime
     const data = await this.opts.files.prepare(row.owner, input.inputs)
     // Authentication supplies "clientId:optionalWebsiteAccount". Charge the
-    // SDK client even when it also has access to a personal workspace.
-    const reservation = await workspaces?.reserve({
+    // SDK client even when it also has access to a personal sandbox.
+    const reservation = await sandboxes?.reserve({
       principalType: 'sdk_client', principalId: row.owner.split(':', 1)[0]!,
       requestId: row.id, workerId, poolLabel: 'sdk-batch', ttlMs: batchTtlMs,
     }).catch(error => {

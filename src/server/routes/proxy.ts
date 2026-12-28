@@ -4,7 +4,8 @@ import type { FastifyInstance } from 'fastify'
 import { proxyHttpToSandbox, proxyWsToSandbox } from '../../proxy/reverse-proxy.js'
 import { writeDomainError, type ServerContext } from '../context.js'
 import { watchTurns } from '../fleet-events.js'
-import { isWorkspaceOriginAllowed, parseWorkspaceContext } from '../workspace-route.js'
+import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
+import { loginRequired } from './auth.js'
 
 /**
  * Streaming pass-through plugin for machine Agent API (`/v1/agent/*`, `/v1/artifacts/*`),
@@ -37,18 +38,12 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
   app.all('/*', async (req, reply) => {
     const rawUrl = req.raw.url || '/'
     const expectedOrigin = ctx.resolveExpectedOrigin(req.raw)
-    if (!isWorkspaceOriginAllowed(req.raw, expectedOrigin, config.workspaceDomain)) {
+    if (!isSandboxOriginAllowed(req.raw, expectedOrigin, config.workspaceDomain)) {
       return reply.code(403).send('')
     }
 
     const session = await ctx.resolveSession(req.raw)
-    const url = new URL(rawUrl, expectedOrigin)
-    if (!session) {
-      if (req.method === 'GET' && url.pathname === '/') {
-        return reply.code(303).header('location', '/_ac/login').send('')
-      }
-      return reply.code(401).send({ error: 'login-required' })
-    }
+    if (!session) return loginRequired(req.raw, reply, ctx)
 
     if (!session.oauth?.expired() && ctx.serveWebAsset(req.raw, reply.raw)) {
       reply.hijack()
@@ -61,7 +56,7 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
       } catch {
         await sessions.revoke(session.token)
         reply.raw.setHeader('set-cookie', sessions.buildClearCookie())
-        return reply.code(401).send({ error: 'login-required' })
+        return loginRequired(req.raw, reply, ctx)
       }
     }
 
@@ -70,19 +65,18 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
       return
     }
 
-    const wsCtx = parseWorkspaceContext(req.raw, url, session.user, config.workspaceDomain)
-    const workspaceId = wsCtx.workspaceId
-    if (workspaceId !== session.user && typeof pool.assertOwnedWorkspace === 'function') {
-      await pool.assertOwnedWorkspace(session.user, workspaceId)
+    const url = new URL(rawUrl, expectedOrigin)
+    const route = parseSandboxContext(req.raw, url, session.user, config.workspaceDomain)
+    const sandboxId = route.sandboxId
+    if (sandboxId !== session.user && typeof pool.assertOwnedSandbox === 'function') {
+      await pool.assertOwnedSandbox(session.user, sandboxId)
     }
 
-    const active = await ctx.resolveActive(session, workspaceId)
+    const active = await ctx.resolveActive(session, sandboxId)
     if (!active) {
-      const innerPath = wsCtx.upstreamUrl.split('?', 1)[0]
-      const portalSuffix = workspaceId !== session.user ? `/_ac/?ws=${encodeURIComponent(workspaceId)}` : '/_ac/'
-      const portalUrl = wsCtx.mode === 'subdomain' && config.publicOrigin
-        ? config.publicOrigin.replace(/\/+$/, '') + portalSuffix
-        : portalSuffix
+      const innerPath = route.upstreamUrl.split('?', 1)[0]
+      const origin = route.mode === 'subdomain' ? config.publicOrigin : undefined
+      const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined, origin)
       if (req.method === 'GET' && (innerPath === '/' || innerPath === '/index.html')) {
         return reply.code(303).header('location', portalUrl).send('')
       }
@@ -91,14 +85,14 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
 
     reply.hijack()
     proxyHttpToSandbox(req.raw, reply.raw, active.handle, active.dshCookie, {
-      targetUrl: wsCtx.mode === 'path' ? wsCtx.upstreamUrl : undefined,
-      workspaceBasePath: wsCtx.basePath || undefined,
-      workspaceId: workspaceId !== session.user ? workspaceId : undefined,
+      targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
+      sandboxBasePath: route.basePath || undefined,
+      sandboxId: sandboxId !== session.user ? sandboxId : undefined,
       onActivity: (key) => {
         sessions.touch(session.user)
         pool.recordActivity?.(key)
       },
-      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie, workspaceId),
+      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie, sandboxId),
     })
   })
 }
@@ -118,7 +112,7 @@ export function createUpgradeHandler(ctx: ServerContext) {
       req.method !== 'GET' ||
       /^\/v1\/(agent|artifacts)(\/|$)/.test(rawUrl) ||
       req.headers.upgrade?.toLowerCase() !== 'websocket' ||
-      !isWorkspaceOriginAllowed(req, expectedOrigin, config.workspaceDomain) ||
+      !isSandboxOriginAllowed(req, expectedOrigin, config.workspaceDomain) ||
       (lifecycle && !lifecycle.ready)
     ) {
       socket.destroy()
@@ -130,26 +124,26 @@ export function createUpgradeHandler(ctx: ServerContext) {
       return
     }
     const wsUrl = new URL(rawUrl, expectedOrigin)
-    const wsCtx = parseWorkspaceContext(req, wsUrl, session.user, config.workspaceDomain)
-    const workspaceId = wsCtx.workspaceId
-    if (workspaceId !== session.user && typeof pool.assertOwnedWorkspace === 'function') {
-      await pool.assertOwnedWorkspace(session.user, workspaceId)
+    const route = parseSandboxContext(req, wsUrl, session.user, config.workspaceDomain)
+    const sandboxId = route.sandboxId
+    if (sandboxId !== session.user && typeof pool.assertOwnedSandbox === 'function') {
+      await pool.assertOwnedSandbox(session.user, sandboxId)
     }
     lifecycle?.trackSocket(socket)
-    const active = await ctx.resolveActive(session, workspaceId)
+    const active = await ctx.resolveActive(session, sandboxId)
     if (!active || socket.destroyed || (lifecycle && !lifecycle.ready)) {
       socket.destroy()
       return
     }
     proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
-      targetUrl: wsCtx.mode === 'path' ? wsCtx.upstreamUrl : undefined,
+      targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
       onDshFrame: ctx.observeTurns ? watchTurns(
         () => {
           sessions.touch(session.user)
-          pool.recordActivity?.(workspaceId)
+          pool.recordActivity?.(sandboxId)
         },
         () => {
-          void pool.turnCompleted(workspaceId).catch(() => console.error('TURN_SYNC_FAILED', workspaceId))
+          void pool.turnCompleted(sandboxId).catch(() => console.error('TURN_SYNC_FAILED', sandboxId))
         },
       ) : undefined,
       onWsCountChange: (key, delta) => {
@@ -159,7 +153,7 @@ export function createUpgradeHandler(ctx: ServerContext) {
           pool.recordActivity?.(key)
         }
       },
-      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie, workspaceId),
+      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie, sandboxId),
     })
   }
 }

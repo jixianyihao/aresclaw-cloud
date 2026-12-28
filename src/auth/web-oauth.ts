@@ -13,6 +13,7 @@ export interface WebGrant {
 }
 
 interface Authorization {
+  sandboxId?: string
   state: string
   nonce: string
   verifier: string
@@ -142,9 +143,9 @@ export class WebOAuth {
       (this.cookie.startsWith('__Host-') ? '; Secure' : '')
   }
 
-  async begin(res: ServerResponse) {
+  async begin(res: ServerResponse, sandboxId?: string) {
     const url = new URL((await this.endpoints()).authorize)
-    const flow = { state: random(), nonce: random(), verifier: random(), expires: Date.now() + lifetime * 1000 }
+    const flow = { state: random(), nonce: random(), verifier: random(), expires: Date.now() + lifetime * 1000, sandboxId }
     const key = this.box.seal(JSON.stringify(flow), 'flow:' + this.context)
     const params = {
       response_type: 'code', client_id: this.clientId, redirect_uri: this.redirect, scope: this.scope,
@@ -205,7 +206,7 @@ export class WebOAuth {
       sub, nonce: flow.nonce, access: tokens.access_token, refresh: tokens.refresh_token,
       expires: Date.now() + (tokens.expires_in ?? 3600) * 1000, revision: 0,
     })
-    return { grant, clearCookie: this.flowCookie('', 0) }
+    return { grant, clearCookie: this.flowCookie('', 0), sandboxId: flow.sandboxId }
   }
 
   sealSession({ token, user, epoch, createdAt, expiresAt, oauth }: UserSession) {

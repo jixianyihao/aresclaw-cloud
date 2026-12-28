@@ -8,7 +8,7 @@ import { collectRepositories } from '../src/backup-proxy/gc.js'
 const current = 'a'.repeat(64)
 const older = 'b'.repeat(64)
 
-test('GC only receives its own S3 credentials and canonical per-workspace repository', () => {
+test('GC only receives its own S3 credentials and canonical per-sandbox repository', () => {
   const env = {
     GC_S3_ACCESS_KEY: 'collector', GC_S3_SECRET_KEY: 'only-gc', S3_ACCESS_KEY: 'proxy',
     S3_ENDPOINT: 'https://store:8443/', S3_BUCKET: 'restic-test', RESTIC_PASSWORD: 'test',
@@ -25,14 +25,14 @@ test('GC only receives its own S3 credentials and canonical per-workspace reposi
   assert.throws(() => nativeRepository('GC', 'alice', { ...env, S3_PREFIX: '/other/../' }))
 })
 
-test('GC protects running, leased and changing workspaces and defaults to dry-run', async t => {
+test('GC protects running, leased and changing sandboxes and defaults to dry-run', async t => {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
-  db.exec(`CREATE TABLE workspaces(workspace_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
+  db.exec(`CREATE TABLE sandboxes(sandbox_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
              repo_initialized BOOLEAN, last_snapshot_id TEXT, sandbox_state TEXT);
            CREATE TABLE ac_environments(account TEXT PRIMARY KEY, holder TEXT, expires_ms INTEGER);
            INSERT INTO ac_environments VALUES ('bob', 'owner', 9999999999999);
-           INSERT INTO workspaces VALUES
+           INSERT INTO sandboxes VALUES
              ('alice','alice','7',TRUE,TRUE,'${current}','terminated'),
              ('bob','bob','8',TRUE,TRUE,'${current}','terminated'),
              ('cal','cal','9',TRUE,TRUE,'${current}','running'),
@@ -49,7 +49,7 @@ test('GC protects running, leased and changing workspaces and defaults to dry-ru
     return JSON.stringify([{ keep: [{ id: current }], remove: [{ id: older }] }])
   }
   assert.deepEqual(await collectRepositories(adapter, run),
-    { workspaces: 2, planned: 1, removed: 0, skipped: 1, failed: 0 })
+    { sandboxes: 2, planned: 1, removed: 0, skipped: 1, failed: 0 })
   assert.deepEqual(calls, [
     ['alice', 'forget', '--keep-last', '20', '--keep-hourly', '24', '--keep-daily', '7', '--dry-run', '--json'],
   ])
@@ -60,7 +60,7 @@ test('GC protects running, leased and changing workspaces and defaults to dry-ru
     JSON.stringify([{ keep: [{ id: older }], remove: [{ id: current }] }]), true)
   assert.equal(denied.failed, 1)
   const raced = await collectRepositories(adapter, async (account, args) => {
-    db.exec("UPDATE workspaces SET lease_epoch = '10' WHERE workspace_id = 'alice'")
+    db.exec("UPDATE sandboxes SET lease_epoch = '10' WHERE sandbox_id = 'alice'")
     return run(account, args)
   }, true)
   assert.equal(raced.skipped, 2)

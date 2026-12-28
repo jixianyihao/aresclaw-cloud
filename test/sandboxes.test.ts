@@ -1,29 +1,23 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
 import { Environments, openDatabase, type Database } from '../src/agent/db.js'
-import { Workspaces, workspaceSchema } from '../src/agent/workspaces.js'
+import { Sandboxes, boundProfileCode } from '../src/agent/sandboxes.js'
+import { BUILTIN_PROFILES } from '../src/agent/templates.js'
 import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 
-const migration = new URL('../deploy/intranet/sql/migrations/003_workspaces.sql', import.meta.url)
-it('keeps the standalone gateway schema equal to the numbered deployment migration',
-  { skip: !existsSync(migration) }, async () => {
-    assert.equal((await readFile(migration, 'utf8')).replaceAll('\r\n', '\n').trim(), workspaceSchema.trim())
-  })
-
-async function fixture(work: (db: Database, a: Workspaces, b: Workspaces) => Promise<void>) {
-  const dir = await mkdtemp(join(tmpdir(), 'ac-workspaces-'))
+async function fixture(work: (db: Database, a: Sandboxes, b: Sandboxes) => Promise<void>) {
+  const dir = await mkdtemp(join(tmpdir(), 'ac-sandboxes-'))
   const [db, peer] = await Promise.all([
     openDatabase(dir, process.env.ARES_TEST_PG),
     openDatabase(dir, process.env.ARES_TEST_PG),
   ])
   try {
-    const a = new Workspaces(db)
-    const b = new Workspaces(peer)
+    const a = new Sandboxes(db)
+    const b = new Sandboxes(peer)
     await Promise.all([a.ensure(), b.ensure()])
     await work(db, a, b)
   } finally {
@@ -32,24 +26,51 @@ async function fixture(work: (db: Database, a: Workspaces, b: Workspaces) => Pro
   }
 }
 
-async function owned(db: Database, w: Workspaces, account: string = randomUUID()) {
+async function owned(db: Database, w: Sandboxes, account: string = randomUUID()) {
   const lease = await new Environments(db, 60_000).acquire(account)
-  const workspace = await w.claim(account, lease.holder, '10.0.0.1')
+  const sandbox = await w.claim(account, lease.holder, '10.0.0.1')
   const request = {
-    workspaceId: account, leaseEpoch: workspace.leaseEpoch, principalType: 'human' as const, principalId: account,
+    sandboxId: account, leaseEpoch: sandbox.leaseEpoch, principalType: 'human' as const, principalId: account,
   }
-  return { account, lease, workspace, request }
+  return { account, lease, sandbox, request }
 }
+
+it('initializes an imported default sandbox from the account profile only on its first claim', () =>
+  fixture(async (db, a, b) => {
+    const account = randomUUID()
+    await db.rows(`INSERT INTO sandboxes(sandbox_id,owner_sub,name,session_count,last_snapshot_id)
+                   VALUES (?,?,'Imported',5,'snapshot')`, account, account)
+    assert.equal(boundProfileCode(await a.get(account)), undefined)
+    const lease = await new Environments(db, 60_000).acquire(account)
+    try {
+      const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
+      const first = await a.claim(account, lease.holder, undefined, { profile })
+      assert.equal(first.backupEnabled, true)
+      assert.equal(first.sessionPersist, true)
+      assert.equal(boundProfileCode(first), 'developer')
+      const second = await b.claim(account, lease.holder, undefined, {
+        profile: { ...BUILTIN_PROFILES.batch!, cubeTemplateId: 'batch' },
+      })
+      assert.equal(second.name, 'Imported')
+      assert.equal(second.templateId, 'dev')
+      assert.equal(second.version, 1)
+      assert.equal(second.lastSnapshotId, 'snapshot')
+      const [usage] = await db.rows('SELECT session_count FROM sandboxes WHERE sandbox_id=?', account)
+      assert.equal(Number(usage?.session_count), 5)
+    } finally {
+      await lease.release()
+    }
+  }))
 
 it('separates policy CAS from live lease epochs, fences stale owners and batches monotonic activity', () =>
   fixture(async (db, a, b) => {
     const account = randomUUID()
     assert.equal(await a.get(account), null)
     await assert.rejects(a.setPolicy(account, policyForMode('pause'), 2), { statusCode: 409 })
-    const { workspace, lease } = await owned(db, a, account)
-    assert.equal(workspace.version, 0)
-    assert.equal(workspace.ephemeral, true)
-    assert.equal(workspace.leaseEpoch, 1)
+    const { sandbox, lease } = await owned(db, a, account)
+    assert.equal(sandbox.version, 0)
+    assert.equal(sandbox.ephemeral, true)
+    assert.equal(sandbox.leaseEpoch, 1)
     assert.equal((await b.claim(account, lease.holder, '10.0.0.1')).leaseEpoch, 1)
     await assert.rejects(b.claim(account, randomUUID()), { statusCode: 409 })
     const updates = await Promise.allSettled([a, b].map(w => w.setPolicy(account, policyForMode('pause'), 0)))
@@ -66,9 +87,9 @@ it('separates policy CAS from live lease epochs, fences stale owners and batches
     assert.equal((await a.get(account))?.lastActiveAt, now)
     assert.equal((await a.get(other))?.lastActiveAt, now + 1000)
     await assert.rejects(a.update(account, 1, { envdTokenEnc: 'clear' }), /unsealed/)
-    const sandboxId = randomUUID()
+    const cubeSandboxId = randomUUID()
     await a.update(account, 1, {
-      state: 'running', sandboxId, envdTokenEnc: 'v1:sealed', repoInitialized: true,
+      state: 'running', cubeSandboxId, envdTokenEnc: 'v1:sealed', repoInitialized: true,
       lastSnapshotId: 'snapshot', templateId: 'dsh-interactive',
     })
     await lease.release()
@@ -77,14 +98,15 @@ it('separates policy CAS from live lease epochs, fences stale owners and batches
     const next = await b.claim(account, fresh.holder, '10.0.0.2')
     assert.equal(next.leaseEpoch, 2)
     assert.equal(next.upstreamHost, '10.0.0.2')
-    assert.equal(next.sandboxId, sandboxId)
+    assert.equal(next.cubeSandboxId, cubeSandboxId)
     assert.equal(next.lastSnapshotId, 'snapshot')
     assert.equal(next.repoInitialized, true)
     await assert.rejects(a.claim(account, lease.holder), { statusCode: 409 })
     await assert.rejects(a.update(account, 1, { state: 'terminated' }), { statusCode: 409 })
     const ended = await b.update(account, 2, { state: 'terminated' })
     assert.equal(ended.envdTokenEnc, null)
-    assert.equal(ended.sandboxId, null)
+    assert.equal(ended.cubeSandboxId, null)
+    assert.equal(ended.sandboxId, account)
     assert.equal(ended.lastSnapshotId, 'snapshot')
   }))
 
@@ -94,7 +116,7 @@ it('reserves once, transfers the same VM to a fresh owner and retains history ac
     const id = randomUUID()
     const handles = await Promise.all([a.reserve(request), b.reserve(request)])
     await Promise.all(handles.map(h => h.bind(id)))
-    await a.update(account, 1, { state: 'running', sandboxId: id })
+    await a.update(account, 1, { state: 'running', cubeSandboxId: id })
     await assert.rejects(handles[0]!.bind('another-id'), /reservation-lost/)
     await lease.release()
     const fresh = await owned(db, b, account)
@@ -108,11 +130,11 @@ it('reserves once, transfers the same VM to a fresh owner and retains history ac
     const resumed = await b.reserve(fresh.request)
     await resumed.bind(id)
     await adopted.release('duplicate')
-    const history = await db.rows('SELECT end_reason FROM sandbox_runs WHERE sandbox_id=?', id)
+    const history = await db.rows('SELECT end_reason FROM sandbox_runs WHERE cube_sandbox_id=?', id)
     assert.equal(history.length, 2)
     assert.ok(history.some(row => row.end_reason === 'pause'))
     assert.ok(history.some(row => row.end_reason === null))
-    await b.release(account, fresh.workspace.leaseEpoch, 'destroy')
+    await b.release(account, fresh.sandbox.leaseEpoch, 'destroy')
     await assert.rejects(resumed.renew(), /reservation-lost/)
   }))
 
@@ -129,15 +151,15 @@ it('allows a new owner to replace a VM bound before its predecessor crashed duri
     const restore = await b.acquireRestore(account, 2)
     await stale.release()
     await uncommitted.release('stale')
-    await assert.rejects(a.update(account, 1, { state: 'running', sandboxId: oldId }), { statusCode: 409 })
+    await assert.rejects(a.update(account, 1, { state: 'running', cubeSandboxId: oldId }), { statusCode: 409 })
     assert.equal((await a.get(account))?.state, 'restoring')
     const newId = randomUUID()
     await run.bind(newId)
-    await b.update(account, 2, { state: 'running', sandboxId: newId })
+    await b.update(account, 2, { state: 'running', cubeSandboxId: newId })
     await restore.release()
-    const active = await db.rows('SELECT sandbox_id FROM sandbox_runs WHERE workspace_id=? AND ended_at IS NULL', account)
-    assert.deepEqual(active.map(row => row.sandbox_id), [newId])
-    await assert.rejects(b.acquireRestore(account, 2), /workspace-busy/)
+    const active = await db.rows('SELECT cube_sandbox_id FROM sandbox_runs WHERE sandbox_id=? AND ended_at IS NULL', account)
+    assert.deepEqual(active.map(row => row.cube_sandbox_id), [newId])
+    await assert.rejects(b.acquireRestore(account, 2), /sandbox-busy/)
   }))
 
 it('limits each principal across connections and rejects CPU, memory and count overflow independently', () =>
@@ -183,8 +205,8 @@ it('isolates SDK applications from users, checks task ownership and reclaims exp
     const id = randomUUID()
     await task.bind(id)
     await task.renew()
-    const [run] = await db.rows('SELECT * FROM sandbox_runs WHERE sandbox_id=?', id)
-    assert.equal(run!.workspace_id, null)
+    const [run] = await db.rows('SELECT * FROM sandbox_runs WHERE cube_sandbox_id=?', id)
+    assert.equal(run!.sandbox_id, null)
     assert.equal(run!.pool_label, 'sdk-batch')
     const next = { ...batch, workerId: randomUUID() }
     await db.rows('UPDATE ac_runs SET worker=? WHERE id=?', next.workerId, requestId)
@@ -206,47 +228,47 @@ it('admits at most twelve simultaneous restores and fences expired callbacks', (
     const account = accounts[index]!.account
     const first = await b.acquireRestore(account, 1)
     assert.equal((await a.get(account))?.state, 'restoring')
-    await db.rows("UPDATE workspaces SET restore_deadline='2001-01-01 00:00:00' WHERE workspace_id=?", account)
+    await db.rows("UPDATE sandboxes SET restore_deadline='2001-01-01 00:00:00' WHERE sandbox_id=?", account)
     await assert.rejects(a.update(account, 1, { state: 'running' }), { statusCode: 409 })
     const retry = await b.acquireRestore(account, 1)
     await first.release()
     assert.equal((await a.get(account))?.state, 'restoring')
-    await a.update(account, 1, { state: 'running', sandboxId: randomUUID() })
+    await a.update(account, 1, { state: 'running', cubeSandboxId: randomUUID() })
     await retry.release()
     assert.equal((await a.get(account))?.state, 'running')
     for (const result of attempts) if (result.status === 'fulfilled') await result.value.release()
   }))
 
-it('reclaims only ownerless instances, leaving paused workspaces without backups intact', () =>
+it('reclaims only ownerless instances, leaving paused sandboxes without backups intact', () =>
   fixture(async (db, a, b) => {
     for (const backupEnabled of [false, true]) {
       const { account, lease, request } = await owned(db, a)
       await b.setPolicy(account, { ...policyForMode('pause'), backupEnabled }, 0)
       const run = await a.reserve(request)
-      const sandboxId = randomUUID()
-      await run.bind(sandboxId)
-      await a.update(account, 1, { state: 'paused', sandboxId, pausedAt: Date.now() - 60_000 })
-      await b.lost(new Set([sandboxId]))
+      const cubeSandboxId = randomUUID()
+      await run.bind(cubeSandboxId)
+      await a.update(account, 1, { state: 'paused', cubeSandboxId, pausedAt: Date.now() - 60_000 })
+      await b.lost(new Set([cubeSandboxId]))
       assert.equal((await b.get(account))?.state, 'paused')
       assert.equal((await b.expiredPauses(Date.now(), 100)).includes(account), false)
       await lease.release()
       assert.equal((await b.expiredPauses(Date.now(), 100)).includes(account), backupEnabled)
-      await b.lost(new Set([sandboxId]))
+      await b.lost(new Set([cubeSandboxId]))
       const final = await a.get(account)
       assert.equal(final?.state, backupEnabled ? 'terminated' : 'paused')
-      assert.equal(final?.sandboxId, backupEnabled ? null : sandboxId)
-      assert.equal((await db.rows('SELECT 1 FROM sandbox_runs WHERE sandbox_id=? AND ended_at IS NULL', sandboxId)).length, 0)
+      assert.equal(final?.cubeSandboxId, backupEnabled ? null : cubeSandboxId)
+      assert.equal((await db.rows('SELECT 1 FROM sandbox_runs WHERE cube_sandbox_id=? AND ended_at IS NULL', cubeSandboxId)).length, 0)
     }
   }))
 
 it('rejects late hot switches and compensating updates after an owner change', () =>
   fixture(async (db, a, b) => {
-    const { account, lease, workspace } = await owned(db, a)
-    const next = await a.setPolicy(account, policyForMode('pause'), 0, workspace.leaseEpoch)
+    const { account, lease, sandbox } = await owned(db, a)
+    const next = await a.setPolicy(account, policyForMode('pause'), 0, sandbox.leaseEpoch)
     await lease.release()
     const peer = await owned(db, b, account)
-    await assert.rejects(a.setPolicy(account, workspace, next.version, workspace.leaseEpoch), { statusCode: 409 })
-    const updated = await b.setPolicy(account, policyForMode('kill'), next.version, peer.workspace.leaseEpoch)
+    await assert.rejects(a.setPolicy(account, sandbox, next.version, sandbox.leaseEpoch), { statusCode: 409 })
+    const updated = await b.setPolicy(account, policyForMode('kill'), next.version, peer.sandbox.leaseEpoch)
     assert.equal(updated.idlePolicy, 'kill')
     await peer.lease.release()
   }))

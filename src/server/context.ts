@@ -42,12 +42,12 @@ export function writeDomainError(res: ServerResponse, err: unknown): void {
       sendJson(res, statusCode, { error: err.message })
       return
     }
-    if (err.message === 'sandbox-quota-exceeded' || err.message === 'workspace-restore-limit') {
+    if (err.message === 'sandbox-quota-exceeded' || err.message === 'sandbox-restore-limit') {
       res.setHeader('Retry-After', '5')
       sendJson(res, 429, { error: err.message })
       return
     }
-    if (err.message === 'workspace-pause-unavailable') {
+    if (err.message === 'sandbox-pause-unavailable') {
       sendJson(res, 409, { error: err.message })
       return
     }
@@ -121,22 +121,22 @@ export function createServerContext(deps: AppServerDeps) {
     return session ?? getOrRefreshAutoSession()
   }
 
-  const resolveActive = async (session: UserSession, workspaceId = session.user) => {
-    if (typeof pool.resolveActive === 'function') return pool.resolveActive(session.user, session.oauth, workspaceId)
-    return pool.getActive(session.user, session.oauth, workspaceId)
+  const resolveActive = async (session: UserSession, sandboxId = session.user) => {
+    if (typeof pool.resolveActive === 'function') return pool.resolveActive(session.user, session.oauth, sandboxId)
+    return pool.getActive(session.user, session.oauth, sandboxId)
   }
 
-  const resolveStatus = async (user: string, workspaceId = user) => {
-    if (typeof pool.getSharedStatus === 'function') return pool.getSharedStatus(user, workspaceId)
-    return pool.getStatus(workspaceId)
+  const resolveStatus = async (user: string, sandboxId = user) => {
+    if (typeof pool.getSharedStatus === 'function') return pool.getSharedStatus(user, sandboxId)
+    return pool.getStatus(sandboxId)
   }
 
-  const reconnect = async (session: UserSession, workspaceId = session.user) => {
+  const reconnect = async (session: UserSession, sandboxId = session.user) => {
     const { user, oauth: grant } = session
-    if (typeof pool.rebindRunning === 'function') return pool.rebindRunning(user, grant, workspaceId)
-    const status = await resolveStatus(user, workspaceId)
+    if (typeof pool.rebindRunning === 'function') return pool.rebindRunning(user, grant, sandboxId)
+    const status = await resolveStatus(user, sandboxId)
     if (status.state !== 'running') return null
-    return pool.getActive(user, grant, workspaceId) ?? pool.rebindExisting(user, grant, workspaceId)
+    return pool.getActive(user, grant, sandboxId) ?? pool.rebindExisting(user, grant, sandboxId)
   }
 
   const resolveExpectedOrigin = (req: IncomingMessage): string => {

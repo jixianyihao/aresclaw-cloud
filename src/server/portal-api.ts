@@ -5,9 +5,9 @@ import type { WebGrant } from '../auth/web-oauth.js'
 import { extractFileFromTarZst, normalizeArchivePath } from '../storage/archive.js'
 import type { StorageBackend, UserIndex, UserManifest } from '../storage/types.js'
 import { isEmptyWorkspace } from '../storage/user-state.js'
-import { userManifestKey, type AccountSandboxPool } from '../runtime/pool.js'
-import { handleWorkspacePolicy } from './workspace-policy.js'
-import { isValidWorkspaceId, workspaceEntryUrl } from './workspace-route.js'
+import { userManifestKey, type AccountSandboxPool, type SandboxSummaryView } from '../runtime/pool.js'
+import { handleSandboxPolicy } from './sandbox-policy.js'
+import { isValidSandboxId, sandboxEntryUrl } from './sandbox-route.js'
 
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
   if (res.destroyed || res.writableEnded) return
@@ -26,12 +26,12 @@ export interface PortalApiDeps {
   sessions: SessionStore
   oauth?: WebGrant
   webAssets?: boolean
-  workspaceId?: string
+  sandboxId?: string
   publicOrigin?: string
   workspaceDomain?: string
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes = 8192): Promise<Record<string, unknown>> {
+export async function readJsonBody(req: IncomingMessage, maxBytes = 8192): Promise<Record<string, unknown>> {
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
     throw Object.assign(new Error('expected-json'), { statusCode: 415 })
   }
@@ -58,9 +58,9 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 8192): Promise<Reco
 async function loadUserIndex(
   storage: StorageBackend,
   user: string,
-  workspaceId = user,
+  sandboxId = user,
 ): Promise<{ manifest: UserManifest | null; index: UserIndex | null }> {
-  const manifest = await storage.getJson<UserManifest>(userManifestKey(user, workspaceId))
+  const manifest = await storage.getJson<UserManifest>(userManifestKey(user, sandboxId))
   if (!manifest || manifest.user !== user) return { manifest: null, index: null }
   const index = await storage.getJson<UserIndex>(manifest.indexBlob.key)
   return { manifest, index }
@@ -77,6 +77,15 @@ function sessionSummaries(index: UserIndex | null) {
   }))
 }
 
+function portalSandbox(item: SandboxSummaryView, user: string, deps: PortalApiDeps) {
+  const { sandboxId, ...summary } = item
+  return {
+    sandbox_id: sandboxId,
+    ...summary,
+    entryUrl: sandboxEntryUrl(sandboxId, user, deps.publicOrigin, deps.workspaceDomain),
+  }
+}
+
 export async function handlePortalApi(
   req: IncomingMessage,
   res: ServerResponse,
@@ -86,7 +95,7 @@ export async function handlePortalApi(
 ): Promise<boolean> {
   const { pathname, searchParams } = url
   const method = req.method || 'GET'
-  const wsId = deps.workspaceId ?? user
+  const sandboxId = deps.sandboxId ?? user
 
   if (pathname === '/_ac/api/profiles' && method === 'GET') {
     const profiles = (await deps.pool.listProfiles()).map((p) => ({
@@ -120,27 +129,25 @@ export async function handlePortalApi(
     return true
   }
 
-  if (pathname === '/_ac/api/workspaces' && method === 'GET') {
-    const items = (await deps.pool.listWorkspaces(user)).map((w) => ({
-      ...w,
-      entryUrl: workspaceEntryUrl(w.workspaceId, user, deps.publicOrigin, deps.workspaceDomain),
-    }))
-    sendJson(res, 200, { workspaces: items })
+  if (pathname === '/_ac/api/sandboxes' && method === 'GET') {
+    const sandboxes = await deps.pool.listSandboxes(user)
+    sendJson(res, 200, { sandboxes: sandboxes.map(item => portalSandbox(item, user, deps)) })
     return true
   }
 
-  if (pathname === '/_ac/api/workspaces' && method === 'POST') {
+  if (pathname === '/_ac/api/sandboxes' && method === 'POST') {
     try {
       const body = await readJsonBody(req)
+      if (Object.keys(body).some(key => key !== 'name' && key !== 'profileCode')) {
+        sendJson(res, 400, { error: 'invalid-sandbox-request' })
+        return true
+      }
       const name = typeof body.name === 'string' ? body.name : ''
       const profileCode = typeof body.profileCode === 'string' && body.profileCode.trim()
         ? body.profileCode.trim()
         : 'standard'
-      const created = await deps.pool.createWorkspace(user, name, profileCode)
-      sendJson(res, 201, {
-        ...created,
-        entryUrl: workspaceEntryUrl(created.workspaceId, user, deps.publicOrigin, deps.workspaceDomain),
-      })
+      const created = await deps.pool.createSandbox(user, name, profileCode)
+      sendJson(res, 201, portalSandbox(created, user, deps))
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode
       if (code && err instanceof Error) return sendJson(res, code, { error: err.message }), true
@@ -152,16 +159,16 @@ export async function handlePortalApi(
     return true
   }
 
-  const wsDeleteMatch = /^\/_ac\/api\/workspaces\/([^/]+)$/.exec(pathname)
-  if (wsDeleteMatch && method === 'DELETE') {
-    const targetId = decodeURIComponent(wsDeleteMatch[1]!)
-    if (!isValidWorkspaceId(targetId)) {
-      sendJson(res, 400, { error: 'invalid-workspace-id' })
+  const deleteMatch = /^\/_ac\/api\/sandboxes\/([^/]+)$/.exec(pathname)
+  if (deleteMatch && method === 'DELETE') {
+    const targetId = decodeURIComponent(deleteMatch[1]!)
+    if (!isValidSandboxId(targetId) || (searchParams.has('sandbox_id') && targetId !== sandboxId)) {
+      sendJson(res, 400, { error: 'invalid-sandbox-id' })
       return true
     }
     try {
-      await deps.pool.deleteWorkspace(user, targetId)
-      sendJson(res, 200, { ok: true, workspaceId: targetId })
+      await deps.pool.deleteSandbox(user, targetId)
+      sendJson(res, 200, { ok: true, sandbox_id: targetId })
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode
       if (code && err instanceof Error) return sendJson(res, code, { error: err.message }), true
@@ -170,8 +177,8 @@ export async function handlePortalApi(
     return true
   }
 
-  if (pathname === '/_ac/api/workspace/policy') {
-    const { status, body } = await handleWorkspacePolicy(req, user, deps.pool, wsId)
+  if (pathname === '/_ac/api/sandbox/policy') {
+    const { status, body } = await handleSandboxPolicy(req, user, deps.pool, sandboxId)
     if (status === 405) res.setHeader('Allow', 'GET, POST')
     sendJson(res, status, body)
     return true
@@ -179,7 +186,7 @@ export async function handlePortalApi(
 
   if (pathname === '/_ac/api/activity' && method === 'POST') {
     deps.sessions.touch(user)
-    deps.pool.recordActivity?.(wsId)
+    deps.pool.recordActivity?.(sandboxId)
     res.writeHead(204, { 'cache-control': 'no-store' })
     res.end()
     return true
@@ -187,13 +194,14 @@ export async function handlePortalApi(
 
   const overview = pathname === '/_ac/api/overview'
   if ((overview || pathname === '/_ac/api/state') && method === 'GET') {
-    const { manifest, index } = await loadUserIndex(deps.storage, user, wsId)
+    const { manifest, index } = await loadUserIndex(deps.storage, user, sandboxId)
     const sessionState = deps.sessions.getUserState(user)
+    const { id: _instance, ...sandbox } = await deps.pool.portalStatus(user, manifest, sandboxId)
     sendJson(res, 200, {
       user,
-      workspaceId: wsId,
+      sandbox_id: sandboxId,
       activeSessions: sessionState.activeCount,
-      sandbox: await deps.pool.portalStatus(user, manifest, wsId),
+      sandbox,
       manifest: manifest
         ? {
             revision: manifest.revision,
@@ -205,7 +213,7 @@ export async function handlePortalApi(
             dshStateBytes: (manifest.sessionBlobs ?? []).reduce((total, blob) => total + blob.bytes, manifest.dshStateBlob.bytes),
           }
         : null,
-      events: deps.pool.getEvents(wsId),
+      events: deps.pool.getEvents(sandboxId),
       ...(overview && deps.webAssets ? { webAssets: true } : {}),
       ...(overview ? { sessions: sessionSummaries(index), files: index?.files ?? [] } : {}),
     })
@@ -213,7 +221,7 @@ export async function handlePortalApi(
   }
 
   if (pathname === '/_ac/api/sessions' && method === 'GET') {
-    const { manifest, index } = await loadUserIndex(deps.storage, user, wsId)
+    const { manifest, index } = await loadUserIndex(deps.storage, user, sandboxId)
     const list = sessionSummaries(index)
     sendJson(res, 200, {
       revision: manifest?.revision ?? 0,
@@ -229,7 +237,7 @@ export async function handlePortalApi(
       sendJson(res, 400, { error: 'invalid-session-id' })
       return true
     }
-    const { index } = await loadUserIndex(deps.storage, user, wsId)
+    const { index } = await loadUserIndex(deps.storage, user, sandboxId)
     const found = index?.sessions.find((s) => s.sessionId === sessionId)
     if (!found) {
       sendJson(res, 404, { error: 'session-not-found' })
@@ -240,7 +248,7 @@ export async function handlePortalApi(
   }
 
   if (pathname === '/_ac/api/files' && method === 'GET') {
-    const { manifest, index } = await loadUserIndex(deps.storage, user, wsId)
+    const { manifest, index } = await loadUserIndex(deps.storage, user, sandboxId)
     sendJson(res, 200, {
       revision: manifest?.revision ?? 0,
       updatedAt: manifest?.updatedAt ?? null,
@@ -262,21 +270,21 @@ export async function handlePortalApi(
       sendJson(res, 400, { error: 'missing-path' })
       return true
     }
-    const manifest = await deps.storage.getJson<UserManifest>(userManifestKey(user, wsId))
+    const manifest = await deps.storage.getJson<UserManifest>(userManifestKey(user, sandboxId))
     if (!manifest || manifest.user !== user) {
       sendJson(res, 404, { error: 'no-archive' })
       return true
     }
     if (isEmptyWorkspace(manifest.workspaceBlob)) {
-      sendJson(res, 404, { error: 'workspace-archive-unavailable' })
+      sendJson(res, 404, { error: 'sandbox-archive-unavailable' })
       return true
     }
-    const wsArchive = await deps.pool.readWorkspace(manifest, user)
-    if (!wsArchive) {
+    const archive = await deps.pool.readWorkspace(manifest, user)
+    if (!archive) {
       sendJson(res, 404, { error: 'archive-missing' })
       return true
     }
-    const fileBuf = extractFileFromTarZst(wsArchive, relPath)
+    const fileBuf = extractFileFromTarZst(archive, relPath)
     if (!fileBuf) {
       sendJson(res, 404, { error: 'file-not-found' })
       return true
@@ -294,20 +302,19 @@ export async function handlePortalApi(
 
   if (pathname === '/_ac/api/wake' && method === 'POST') {
     deps.sessions.touch(user)
-    deps.pool.recordActivity?.(wsId)
-    const active = await deps.pool.wake(user, deps.oauth, wsId)
+    deps.pool.recordActivity?.(sandboxId)
+    await deps.pool.wake(user, deps.oauth, sandboxId)
     sendJson(res, 200, {
       state: 'running',
-      workspaceId: wsId,
-      sandboxId: active.handle.id,
-      redirect: workspaceEntryUrl(wsId, user, deps.publicOrigin, deps.workspaceDomain),
+      sandbox_id: sandboxId,
+      redirect: sandboxEntryUrl(sandboxId, user, deps.publicOrigin, deps.workspaceDomain),
     })
     return true
   }
 
   if (pathname === '/_ac/api/sync' && method === 'POST') {
     deps.sessions.touch(user)
-    const manifest = await deps.pool.sync(user, 'manual', wsId)
+    const manifest = await deps.pool.sync(user, 'manual', sandboxId)
     if (manifest && manifest.user !== user) {
       sendJson(res, 404, { error: 'no-archive' })
       return true
@@ -323,9 +330,9 @@ export async function handlePortalApi(
   }
 
   if (pathname === '/_ac/api/sleep' && method === 'POST') {
-    const manifest = await deps.pool.sleep(user, 'sleep', undefined, wsId)
+    const manifest = await deps.pool.sleep(user, 'sleep', undefined, sandboxId)
     sendJson(res, 200, {
-      state: deps.pool.getStatus(wsId).state,
+      state: deps.pool.getStatus(sandboxId).state,
       revision: manifest?.revision ?? 0,
       updatedAt: manifest?.updatedAt ?? null,
     })

@@ -14,28 +14,28 @@ const httpsProxyAgent = new https.Agent({ keepAlive: true, maxSockets: 256, maxF
 const WS_HANDSHAKE_TIMEOUT_MS = 15_000
 
 export interface ReverseProxyCallbacks {
-  onActivity?: (workspaceKey: string) => void
-  onWsCountChange?: (workspaceKey: string, delta: number) => void
+  onActivity?: (sandboxKey: string) => void
+  onWsCountChange?: (sandboxKey: string, delta: number) => void
   onDshFrame?: (chunk: Buffer) => void
   onUnauthorized?: () => void
-  onProxyError?: (workspaceKey: string, err: Error) => void
+  onProxyError?: (sandboxKey: string, err: Error) => void
   /** Stripped upstream path+query when proxying a path-prefixed workspace (/w/{id}/...). */
   targetUrl?: string
   /** Browser path prefix ('/w/{id}') for client-side fetch/WS rewrite and Location rewriting. */
-  workspaceBasePath?: string
-  /** Explicit workspaceId injected into the page for activity.mjs multi-tab isolation. */
-  workspaceId?: string
+  sandboxBasePath?: string
+  /** Explicit sandboxId injected into the page for activity.mjs multi-tab isolation. */
+  sandboxId?: string
 }
 
-function buildWorkspaceBootstrapTag(workspaceId?: string, basePath?: string): string {
-  if (!workspaceId && !basePath) return ''
-  const idJson = JSON.stringify(workspaceId ?? '')
+function buildSandboxBootstrapTag(sandboxId?: string, basePath?: string): string {
+  if (!sandboxId && !basePath) return ''
+  const idJson = JSON.stringify(sandboxId ?? '')
   const baseJson = JSON.stringify(basePath ?? '')
   if (!basePath) {
-    return `<script>window.__ARES_WS_ID=${idJson};window.__ARES_WS_BASE="";</script>`
+    return `<script>window.__ARES_SANDBOX_ID=${idJson};window.__ARES_SANDBOX_BASE="";</script>`
   }
-  // Transparently prefix root-relative DSH API / WebSocket URLs with /w/{workspaceId} without changing DSH source.
-  return `<script>(function(){var B=${baseJson};window.__ARES_WS_ID=${idJson};window.__ARES_WS_BASE=B;` +
+  // Transparently prefix root-relative DSH API / WebSocket URLs with /w/{sandboxId} without changing DSH source.
+  return `<script>(function(){var B=${baseJson};window.__ARES_SANDBOX_ID=${idJson};window.__ARES_SANDBOX_BASE=B;` +
     `function rw(u){if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith('/_ac/')&&!u.startsWith(B+'/')&&u!==B)return B+u;return u;}` +
     `var F=window.fetch;if(F){window.fetch=function(i,o){if(typeof i==='string')return F.call(this,rw(i),o);if(i&&typeof i.url==='string'){var p=new URL(i.url,location.href);if(p.origin===location.origin){var n=rw(p.pathname+p.search);if(n!==p.pathname+p.search)return F.call(this,new Request(n,i),o);}}return F.call(this,i,o);};}` +
     `var W=window.WebSocket;if(W){window.WebSocket=function(u,p){if(typeof u==='string'){var parsed=new URL(u,location.href);if(parsed.host===location.host){parsed.pathname=rw(parsed.pathname);u=parsed.href;}}return p!==undefined?new W(u,p):new W(u);};window.WebSocket.prototype=W.prototype;Object.assign(window.WebSocket,W);}` +
@@ -118,7 +118,7 @@ export function proxyHttpToSandbox(
     return
   }
   const reqPath = reqUrl.split('?', 1)[0]
-  const activityKey = handle.workspaceId ?? handle.user
+  const activityKey = handle.sandboxId ?? handle.user
   if (req.method === 'POST' && reqPath === '/api/session/prompt') {
     callbacks.onActivity?.(activityKey)
   }
@@ -154,8 +154,8 @@ export function proxyHttpToSandbox(
     if (typeof outHeaders.location === 'string') {
       if (!/^\/(?!\/)/.test(outHeaders.location)) {
         delete outHeaders.location
-      } else if (callbacks.workspaceBasePath && !outHeaders.location.startsWith(callbacks.workspaceBasePath + '/')) {
-        outHeaders.location = callbacks.workspaceBasePath + outHeaders.location
+      } else if (callbacks.sandboxBasePath && !outHeaders.location.startsWith(callbacks.sandboxBasePath + '/')) {
+        outHeaders.location = callbacks.sandboxBasePath + outHeaders.location
       }
     }
 
@@ -167,7 +167,7 @@ export function proxyHttpToSandbox(
       upRes.on('data', (chunk: Buffer) => chunks.push(chunk))
       upRes.once('end', () => {
         const rawHtml = Buffer.concat(chunks).toString('utf8')
-        const headInject = `${buildWorkspaceBootstrapTag(callbacks.workspaceId, callbacks.workspaceBasePath)}${HTTP_COMPAT_TAG}`
+        const headInject = `${buildSandboxBootstrapTag(callbacks.sandboxId, callbacks.sandboxBasePath)}${HTTP_COMPAT_TAG}`
         const withCompat = /<head(?:\s[^>]*)?>/i.test(rawHtml)
           ? rawHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${headInject}`)
           : `${headInject}${rawHtml}`
@@ -240,7 +240,7 @@ export function proxyWsToSandbox(
   }, WS_HANDSHAKE_TIMEOUT_MS)
   handshakeTimer.unref()
 
-  const activityKey = handle.workspaceId ?? handle.user
+  const activityKey = handle.sandboxId ?? handle.user
   upstream.on('upgrade', (upRes, remote, rest) => {
     clearTimeout(handshakeTimer)
     if (socket.destroyed || socket.writableEnded) {

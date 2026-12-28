@@ -3,8 +3,8 @@ import { inspectWorkspaceTarZst, parseDshStateTarZst } from '../storage/archive.
 import type { Restic } from '../storage/restic.js'
 import { reusableArchives, type ArchiveCheckpoint } from '../storage/reuse.js'
 import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
-import { emptyWorkspaceRef, saveUserState } from '../storage/user-state.js'
-import type { WorkspacePolicy } from './lifecycle-policy.js'
+import { emptyWorkspaceRef, saveUserState, userArchiveRoot } from '../storage/user-state.js'
+import type { SandboxPolicy } from './lifecycle-policy.js'
 import type { ArchiveFingerprint, GuestControl, SandboxHandle } from './types.js'
 
 interface CheckpointInput {
@@ -18,7 +18,7 @@ interface CheckpointInput {
   prevManifest: UserManifest | null
   nextWakeAt?: number | null
   updatedAt: number
-  policy?: WorkspacePolicy
+  policy?: SandboxPolicy
   profilePersist?: boolean
   guestSnapshot?: string
 }
@@ -27,7 +27,7 @@ interface CheckpointInput {
 export async function buildCheckpoint(input: CheckpointInput) {
   const { storage, control, handle, restic, checkpoint, fp, reason, prevManifest, nextWakeAt, updatedAt, policy } = input
   const user = handle.user
-  const workspaceId = handle.workspaceId && handle.workspaceId !== user ? handle.workspaceId : undefined
+  const sandboxId = handle.sandboxId ?? user
   const profilePersist = input.profilePersist ?? handle.profilePersist ?? true
   if (prevManifest && prevManifest.user !== user) throw new Error('Unexpected archive owner')
   const guestSnapshot = policy?.backupEnabled === false ? undefined : input.guestSnapshot
@@ -43,7 +43,7 @@ export async function buildCheckpoint(input: CheckpointInput) {
 
   const expectedRevision = prevManifest?.revision ?? 0
   const revision = expectedRevision + 1
-  const revRoot = workspaceId ? `users/${user}/workspaces/${workspaceId}/revs` : `users/${user}/revs`
+  const revRoot = userArchiveRoot(user, sandboxId) + '/revs'
   const revPrefix = `${revRoot}/${String(revision).padStart(6, '0')}-${randomBytes(4).toString('hex')}`
   const workspace = async () => {
     if (!saveWorkspace) return { ref: emptyWorkspaceRef(), files: [] }
@@ -67,7 +67,7 @@ export async function buildCheckpoint(input: CheckpointInput) {
       : undefined
     const saved = direct ?? await saveUserState(
       storage, user, revPrefix, await control.exportArchive(handle, 'dsh-state'), policy.sessionPersist,
-      prevManifest, { workspaceId, profilePersist, allowSkillInstall: handle.allowSkillInstall },
+      prevManifest, { sandboxId, profilePersist, allowSkillInstall: handle.allowSkillInstall },
     )
     if (!policy.sessionPersist && (saved.sessionBlobs.length || saved.sessions.length)) {
       throw new Error('Unexpected session data with session persistence disabled')
@@ -77,7 +77,8 @@ export async function buildCheckpoint(input: CheckpointInput) {
   const [ws, dsh] = await Promise.all([workspace(), state()])
   const index: UserIndex = { revision, updatedAt, files: ws.files, sessions: dsh.sessions }
   const manifest: UserManifest = {
-    schemaVersion: 1, user, revision, updatedAt, reason, nextWakeAt, sandboxId: handle.id,
+    schemaVersion: 1, user, revision, updatedAt, reason, nextWakeAt,
+    sandboxId, cubeSandboxId: handle.cubeSandboxId ?? handle.id,
     workspaceBlob: ws.ref, dshStateBlob: dsh.ref,
     ...(guestSnapshot ? { guestSnapshot } : {}),
     ...(policy ? { sessionPersist: policy.sessionPersist, sessionBlobs: dsh.sessionBlobs } : {}),
@@ -85,7 +86,7 @@ export async function buildCheckpoint(input: CheckpointInput) {
   }
   const workspaceStatus = guestSnapshot ? 'guest' : !saveWorkspace ? 'disabled' : reuse.workspace ? 'reused' : 'saved'
   const skipped = saveWorkspace && !reuse.workspace ? fp.oversizedFiles?.length : 0
-  if (skipped) console.warn('CUBE_BACKUP_SKIPPED_LARGE_FILES', handle.id, skipped)
+  if (skipped) console.warn('CUBE_BACKUP_SKIPPED_LARGE_FILES', sandboxId, skipped)
   const detail = `rev=${revision} files=${ws.files.length} sessions=${dsh.sessions.length} reason=${reason}` +
     ` workspace=${workspaceStatus} dsh=${reuse.dsh ? 'reused' : 'saved'}` +
     (skipped ? ` 跳过${skipped === 20 ? '至少' : ''}${skipped} 个超过 100 MiB 的文件` : '')

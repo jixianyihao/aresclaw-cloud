@@ -1,6 +1,6 @@
 # AresClaw Cloud 4+1 架构视图
 
-网关负责认证、路由和沙盒生命周期，CubeSandbox 管理微虚机，DSH 在沙盒内处理对话和工具调用。**用户选择的是逻辑沙盒，计算实例可以更换。** 业务系统用 `workspace_id` 定位沙盒，用 `session_id` 继续其中的一条对话。
+网关负责认证、路由和沙盒生命周期，CubeSandbox 管理微虚机，DSH 在沙盒内处理对话和工具调用。**用户选择的是沙盒，计算实例可以更换。** 业务系统用 `sandbox_id` 定位沙盒，用 `session_id` 继续其中的一条对话。
 
 | 视图 | 回答的问题 |
 | --- | --- |
@@ -10,27 +10,27 @@
 | [物理视图](#physical) | 网关、Cube 控制面、计算节点和数据服务如何连接？ |
 | [场景视图（+1）](#scenarios) | 登录、创建、续聊、接管、暂停唤醒和销毁重建分别经过哪些组件？ |
 
-各视图以开启工作区策略的内网 CubeSandbox 部署为主。接口参数见[接口手册](api/README.md)，其他运行模式和故障定位见[运行参考](#reference)。
+各视图以开启沙盒策略的内网 CubeSandbox 部署为主。接口参数见[接口手册](api/README.md)，其他运行模式和故障定位见[运行参考](#reference)。
 
 <a id="logical"></a>
 ## 1. 逻辑视图
 
-`workspace_id` 对应门户中的一个沙盒，在业务库中是一条 `workspaces` 记录。每个沙盒有独立的模板、生命周期和备份。图中的数量均以箭头起点为单位。
+`sandboxes` 以 `sandbox_id` 为主键，按 `owner_sub` 查找一个账号的全部沙盒。每个沙盒有独立的模板、生命周期和备份。图中的数量均以箭头起点为单位。
 
 ```mermaid
 flowchart TB
-    U["站点账号"] -->|拥有 0 到多个| W["逻辑沙盒 · workspace_id"]
+    U["站点账号"] -->|拥有 0 到多个| W["沙盒 · sandbox_id"]
     T["业务模板 · code"] -->|供多个沙盒选用| W
     T -->|指定 ID 或别名| I["Cube 模板"]
     W -->|同时绑定 0 或 1 台| V["计算实例 · cube_sandbox_id"]
-    W -->|按策略保存| S["工作区备份"]
+    W -->|按策略保存| S["文件与配置备份"]
     W -->|包含 0 到多条| D["DSH 对话 · session_id"]
     D -->|关联 0 到多次| R["SDK 个人任务 · run_id"]
     R -->|成功后可产出多个| F["任务产物 · id"]
 ```
 
 - **选择模板**　门户列出启用且可见的模板，结果为空时显示内置的 `standard` 和 `developer`。使用业务模板表时，按编码创建仍需对应的启用记录。`profile_code` 引用业务编码，`cube_template_id` 决定新实例使用的 Cube 模板。切换模板别名不会替换运行中或已暂停的实例。
-- **识别实例**　默认沙盒的 `workspace_id` 与账号同名。原生唤醒保留完整的 `cube_sandbox_id` 和网关短标识 `sandbox_id`。销毁后重建会更换实例标识，逻辑沙盒沿用原 ID。
+- **识别实例**　默认沙盒的 `sandbox_id` 与账号同名。网关在同一行通过 `cube_sandbox_id` 记录当前 CubeSandbox 实例。原生唤醒沿用原实例。确认销毁后清空该字段，重建时写入新实例 ID，`sandbox_id` 不变。
 - **区分数据**　DSH 管理对话和模型选择。个人任务可复用对话，批任务使用独立的临时实例。SDK 按客户端、沙盒和会话查询成功任务的产物，下载无需唤醒沙盒。
 
 模板策略、配额和存储路径见[业务模型](business-domain-model.md)。[可编辑图第 1 页](sandbox-lifecycle-fsm.drawio)给出单个沙盒的状态转换，数据库字段见[业务库表速查](../deploy/intranet/sql/README.md)。
@@ -53,7 +53,7 @@ flowchart TB
     Worker -->|个人任务| Pool
     Worker -->|批处理| Runtime["SandboxRuntime · 运行时适配"]
     Pool --> Runtime
-    Pool --> DB["agent · 工作区、配额与租约"]
+    Pool --> DB["agent · 沙盒、配额与租约"]
     Pool --> Save["runtime/checkpoint · 归档"]
     Save --> Storage["storage · 本地文件或 S3"]
 ```
@@ -61,11 +61,11 @@ flowchart TB
 | 位置 | 职责 | 代码入口 |
 | --- | --- | --- |
 | 网关 | Fastify 注册门户、认证、管理和 SDK 路由，底层 Node.js 服务处理 WebSocket 升级 | [服务入口](../src/server/app.ts) · [鉴权与上下文](../src/server/context.ts) |
-| 沙盒调度 | 核对归属与配额，决定是否复用、暂停或重建。管理操作也经过同一套生命周期逻辑 | [沙盒池](../src/runtime/pool.ts) · [工作区管理](../src/runtime/workspace-manager.ts) · [后台治理](../src/runtime/governance-loop.ts) |
+| 沙盒调度 | 核对归属与配额，决定是否复用、暂停或重建。管理操作也经过同一套生命周期逻辑 | [沙盒池](../src/runtime/pool.ts) · [沙盒管理](../src/runtime/sandbox-manager.ts) · [后台治理](../src/runtime/governance-loop.ts) |
 | CubeSandbox | 提供实例的创建、连接、暂停、续期、销毁和原生状态查询。envd 负责来宾中的受控启动和文件操作 | [Cube 适配器](../src/runtime/cubesandbox.ts) · [来宾控制](../src/runtime/envd-control.ts) |
 | 来宾 DSH | 原版 Web、对话上下文、模型选择、工具、Skill 和插件在同一台 VM 中运行。内网模板通过 `ARES_DSH_PLUGIN_MODE=1` 让企业插件接管模型配置 | [模板](../deploy/intranet/template/README.md) · [DSH 调用](../src/proxy/dsh-client.ts) |
 | SDK 任务 | 校验客户端、任务排队与去重、执行、计划调度、会话和产物查询 | [入口](../src/agent/http.ts) · [执行器](../src/agent/worker.ts) · [任务存储](../src/agent/tasks.ts) |
-| 治理统计 | 沙盒池通过 `PoolLifecycleObserver` 发布生命周期事件，统计运行时长和存储用量 | [治理观察者](../src/runtime/governance-observer.ts) · [统计存储](../src/agent/governance.ts) |
+| 治理统计 | 沙盒池通过 `PoolLifecycleObserver` 发布生命周期事件。运行时长和存储用量按沙盒记录，按账号汇总 | [治理观察者](../src/runtime/governance-observer.ts) · [统计存储](../src/agent/sandbox-catalog.ts) |
 | 归档 | 业务网关保存 DSH 分片和清单，独立代理处理来宾 Restic 仓库 | [归档流程](../src/runtime/checkpoint.ts) · [备份代理](../src/backup-proxy/proxy.ts) |
 
 [网页代理](../src/server/routes/proxy.ts)通过[路由协调器](../src/runtime/route-cache.ts)取得目标实例和 DSH Cookie，再由 [reverse-proxy](../src/proxy/reverse-proxy.ts)转发。SDK 的[会话接口](../src/agent/sessions.ts)与任务执行器通过 [DSH 客户端](../src/proxy/dsh-client.ts)调用原生方法。[备份代理](../src/backup-proxy/index.ts)有独立启动入口，接收来宾通过 HTTPS 发起的 Restic 请求。
@@ -94,8 +94,8 @@ flowchart LR
 
 | 路径 | 并发与故障边界 |
 | --- | --- |
-| 访问运行中的 DSH | 校验登录与沙盒归属，核对本地句柄和共享状态。Redis 路由加密缓存 30 秒，未命中时从 PG 的 `workspaces` 和 `ac_paused_sandboxes` 解析运行绑定。正常转发无需获取状态变更租约 |
-| 显式唤醒和个人 SDK 调用 | `wake` 和 `pool.use` 复用已校验的本地实例。缺少可用句柄时按 `workspace_id` 申请 PG 租约，优先挂接原实例，再根据绑定决定连接或创建 |
+| 访问运行中的 DSH | 校验登录与沙盒归属，核对本地句柄和共享状态。Redis 路由加密缓存 30 秒，未命中时从 PG 的 `sandboxes` 和 `ac_paused_sandboxes` 解析运行绑定。正常转发无需获取状态变更租约 |
+| 显式唤醒和个人 SDK 调用 | `wake` 和 `pool.use` 复用已校验的本地实例。缺少可用句柄时按 `sandbox_id` 申请 PG 租约，优先挂接原实例，再根据绑定决定连接或创建 |
 | 暂停、归档和销毁 | 同一沙盒的状态变更互斥。`ARES_TRANSITION_LOCK_MS` 默认 30 秒，执行期间续期，正常结束即释放。持有者异常退出时，冲突操作可能需要等待租约失效 |
 | 后台治理 | 每个副本为本地实例续期。生产清单通过 Redis 选主并用 PG 租约保护全局扫描，Redis 不可达时可降级到 PG。主副本核对 Cube 列表、分页续期、唤醒到期计划并清理过期暂停实例 |
 | 定时任务 | DSH 原生计划由网关按最近到期时间提前唤醒，DSH 在原会话执行。SDK 计划从 `ac_schedules` 生成 `ac_runs`，普通任务可由任一副本领取 |
@@ -196,10 +196,10 @@ sequenceDiagram
     participant D as 沙盒内 DSH
     B->>G: GET /_ac/api/profiles
     G-->>B: 可选业务模板
-    B->>G: POST /_ac/api/workspaces<br/>name、profileCode
-    G->>P: 校验模板与上限<br/>登记逻辑沙盒
-    G-->>B: 201 · workspaceId、entryUrl
-    B->>G: POST /_ac/api/wake<br/>ws=workspaceId
+    B->>G: POST /_ac/api/sandboxes<br/>name、profileCode
+    G->>P: 校验模板与上限<br/>登记沙盒
+    G-->>B: 201 · sandbox_id=sb-0123456789ab、entryUrl
+    B->>G: POST /_ac/api/wake?sandbox_id=sb-0123456789ab
     G->>P: 核对归属与绑定
     alt 实例运行中
         G->>D: 复用或挂接原进程
@@ -220,14 +220,14 @@ sequenceDiagram
     G->>D: 转发原生 HTTP 或 WebSocket
 ```
 
-[创建接口](../src/server/portal-api.ts)只登记逻辑沙盒。热备需启用 `CUBE_WARM_STANDBY=1` 并匹配目标模板。首次启动会查找归档清单，无可恢复数据时跳过导入。门户使用 `?ws=`，原生 DSH 请求使用 `redirect` 中的路径或子域名。原生 API 直接访问未运行的沙盒时，首页跳转门户，普通动态请求返回 503，WebSocket 升级连接关闭。
+[创建接口](../src/server/portal-api.ts)只登记沙盒。热备需启用 `CUBE_WARM_STANDBY=1` 并匹配目标模板。首次启动会查找归档清单，无可恢复数据时跳过导入。门户使用 `?sandbox_id=…`，原生 DSH 请求使用 `redirect` 中的路径或子域名。直接访问未运行的沙盒时，首页跳转门户，普通动态请求返回 503，WebSocket 升级连接关闭。
 
 <a id="chat"></a>
 ### 5.3 创建会话、流式续聊和下载产物
 
 网页通过原生 `/api/session/create` 创建对话，续聊沿用 `sessionId`。浏览器可先通过 `/api/remote.mux` 订阅 `session/follow`，再发 `/api/session/prompt`。
 
-下图是个人 SDK 任务的成功路径。网关通过 `pool.use` 打开指定沙盒。DSH 为沙盒内的目录分配自己的 ID，业务系统使用 AresClaw 的 `workspace_id`，省略时选择默认沙盒。
+下图是个人 SDK 任务的成功路径。网关通过 `pool.use` 打开指定沙盒。DSH 为沙盒内的目录分配自己的 ID，业务系统使用 AresClaw 的 `sandbox_id`，省略时选择默认沙盒。
 
 ```mermaid
 sequenceDiagram
@@ -237,10 +237,10 @@ sequenceDiagram
     participant P as 业务 PG
     participant S as S3 归档桶
     opt 创建新对话
-        B->>G: POST /v1/agent/sessions<br/>指定 workspace_id
+        B->>G: POST /v1/agent/sessions<br/>指定 sandbox_id
         G->>D: 绑定项目目录<br/>调用 session/create
         G->>G: 同步会话
-        G-->>B: workspace_id 和 session_id
+        G-->>B: sandbox_id 和 session_id
     end
     B->>G: POST /v1/agent/runs<br/>两个 ID、prompt，接收 SSE
     G->>P: 按幂等键写入并认领任务
@@ -287,7 +287,7 @@ sequenceDiagram
     alt 缓存命中
         R-->>G: 原实例连接信息
     else 缓存不可用或未命中
-        G->>P: 读取工作区和加密绑定<br/>核对实例 ID
+        G->>P: 按 sandbox_id 读取沙盒和加密绑定<br/>核对 cube_sandbox_id
         P-->>G: 运行中的原实例绑定
     end
     opt 需要新的 DSH 登录态
@@ -310,7 +310,7 @@ sequenceDiagram
     participant P as 业务 PG
     participant C as CubeSandbox
     participant D as 原 DSH 进程
-    B->>G: POST /_ac/api/sleep<br/>沙盒策略为 pause
+    B->>G: POST /_ac/api/sleep?sandbox_id=sb-0123456789ab<br/>沙盒策略为 pause
     G->>P: 取得该沙盒的状态变更租约
     G->>G: 检查在途任务和近期计划
     G->>G: 按策略同步并清除路由缓存
@@ -318,7 +318,7 @@ sequenceDiagram
     C-->>G: 确认暂停
     G->>P: 保存暂停绑定和归档版本<br/>标记 paused 并释放配额
     G-->>B: 休眠完成
-    B->>G: POST /_ac/api/wake<br/>指定原沙盒
+    B->>G: POST /_ac/api/wake?sandbox_id=sb-0123456789ab
     G->>P: 取得租约并核对绑定<br/>重新预占配额
     G->>C: connect 原实例
     C-->>G: 原 cube_sandbox_id
@@ -344,14 +344,14 @@ sequenceDiagram
     participant P as 业务 PG
     G->>V: 确认空闲，停止 DSH 并请求最终快照
     V->>A: 上传 Restic 仓库对象
-    A->>S: 写入工作区仓库
+    A->>S: 写入沙盒的 Restic 仓库
     A->>P: 发布 last_snapshot_id
     G->>P: 核对快照 ID 与写入代次
     G->>S: 按策略保存 DSH 分片、索引和清单
     G->>C: 清除路由缓存后销毁原实例
     C-->>G: 确认销毁
-    G->>P: 释放配额，标记 terminated
-    Note over G,P: 再次打开同一个 workspace_id，以下来宾为新实例
+    G->>P: 释放配额，清空 cube_sandbox_id<br/>标记 terminated
+    Note over G,P: 再次打开同一个 sandbox_id，以下来宾为新实例
     G->>P: 读取模板绑定和恢复点，申请配额
     G->>S: 读取归档清单
     G->>C: 分配新实例
@@ -362,7 +362,7 @@ sequenceDiagram
     A-->>V: 转发仓库对象
     V->>V: Restic 解密<br/>按策略恢复项目和 DSH 数据
     G->>V: 按需补入匹配的归档，再启动 DSH
-    G->>P: 保存新实例绑定，标记 running
+    G->>P: 写入新的 cube_sandbox_id<br/>标记 running
 ```
 
 - 最终同步失败会中止销毁。暂停实例到期回收使用暂停时的归档，要求启用文件备份且有快照指针。
@@ -386,8 +386,8 @@ sequenceDiagram
 
 | 启用条件 | 备份方式 |
 | --- | --- |
-| 开启工作区策略，配置 `ARES_RESTIC_PROXY_URL` | 来宾的 `ac-backupd` 备份项目与 DSH 目录，代理核验账号、工作区和写入代次并发布快照 ID |
-| 关闭工作区策略，配置 `ARES_RESTIC_BIN` | 网关执行 Restic 归档 |
+| 开启沙盒策略，配置 `ARES_RESTIC_PROXY_URL` | 来宾的 `ac-backupd` 备份项目与 DSH 目录，代理核验账号、沙盒 ID 和写入代次并发布快照 ID |
+| 关闭沙盒策略，配置 `ARES_RESTIC_BIN` | 网关执行 Restic 归档 |
 
 网关单独保存会话索引、配置分片和 SDK 产物。目录、权限、导出和恢复要求见[备份手册](../deploy/intranet/backup-proxy/README.md)。
 
@@ -395,19 +395,19 @@ sequenceDiagram
 
 | 现象 | 先查什么 |
 | --- | --- |
-| 登录成功但打不开沙盒 | 核对 `workspace_id` 归属、子域名与 `ARES_PUBLIC_ORIGIN`，再查 `business_templates` 的启用记录和实际 Cube 模板。核对插件收到令牌的时机，日志不要输出令牌 |
-| 另一副本返回 503 | 区分 `gateway-draining`、状态变更租约冲突、PG 连接和密封绑定解析故障。对照 `workspaces` 记录与 Cube 原生状态。控制面超时不足以确认旧实例已丢失 |
+| 登录成功但打不开沙盒 | 核对 `sandbox_id` 归属、子域名与 `ARES_PUBLIC_ORIGIN`，再查 `business_templates` 的启用记录和实际 Cube 模板。核对插件收到令牌的时机，日志不要输出令牌 |
+| 另一副本返回 503 | 区分 `gateway-draining`、状态变更租约冲突、PG 连接和密封绑定解析故障。对照 `sandboxes` 记录与 Cube 原生状态。控制面超时不足以确认旧实例已丢失 |
 | 返回 429 | 区分运行配额和并发恢复上限，查看响应错误码和 `Retry-After`。创建数量上限与同时运行数量分开计算 |
 | 备份很慢，或有目录却没有文件 | 核对代理能删除 `locks/*`，并在目标镜像检查普通文件的实际内容。Cube 的 OverlayFS 上目录和文件可能有不同设备号，不能依赖 `--one-file-system` 过滤挂载点 |
-| 恢复后找不到文件 | 对照逻辑沙盒、`backup_enabled`、`last_snapshot_id` 及备份排除项。门户的 tar 下载接口不能读取 Restic 仓库。默认沙盒可用[单文件导出](../deploy/intranet/backup-proxy/README.md)核对快照，其他沙盒需核对相应仓库 |
+| 恢复后找不到文件 | 对照沙盒、`backup_enabled`、`last_snapshot_id` 及备份排除项。门户的 tar 下载接口不能读取 Restic 仓库。默认沙盒可用[单文件导出](../deploy/intranet/backup-proxy/README.md)核对快照，其他沙盒需核对相应仓库 |
 | 主题或插件无法修改 | 先查模板的 `profile_persist`、`allow_skill_install` 和来宾配置目录权限。标准模板保护受管配置，需要个人设置时使用可写的开发者模板 |
 
 ### 耗时指标与静态资源
 
-`GET /_ac/api/state?ws=<workspace_id>` 返回当前副本记录的事件。`dsh-ready` 用于新建，`sandbox-resumed` 用于恢复。`elapsedMs` 各字段均为毫秒，按实际路径出现。`create` 或 `standby` 表示分配，`import` 表示导入或快照恢复，`dshWait` 表示等待 DSH 就绪，`connect` 和 `dshProbe` 常见于唤醒。`total` 仅表示网关处理耗时，不含浏览器渲染和模型回复耗时。
+`GET /_ac/api/state?sandbox_id=<sandbox_id>` 返回当前副本记录的事件。`dsh-ready` 用于新建，`sandbox-resumed` 用于恢复。`elapsedMs` 各字段均为毫秒，按实际路径出现。`create` 或 `standby` 表示分配，`import` 表示导入或快照恢复，`dshWait` 表示等待 DSH 就绪，`connect` 和 `dshProbe` 常见于唤醒。`total` 仅表示网关处理耗时，不含浏览器渲染和模型回复耗时。
 
 `ARES_WEB_ASSETS` 可指向由 [prepare-web-assets.mjs](../scripts/prepare-web-assets.mjs) 采集的同模板静态资源。该脚本需要编译产物和已配置的云环境，会创建临时实例。切换默认模板后重新采集，核对 `assets.json` 中的模板标识与每个文件的 SHA-256。网关能直接响应路径匹配的已缓存资源。`GET /_ac/api/web-assets` 由门户路由处理，返回 404。缓存命中情况以实际静态资源请求为准。
 
 ### 阿里云 E2B 配置
 
-先运行 `node template/aliyun.mjs --check` 检查构建输入。创建模板需要阿里云 CLI 和 `SANDBOX_TEAM_ID`，命令为 `node template/aliyun.mjs`。在运行环境设置 `ARES_MODE=aliyun-e2b`、`E2B_API_KEY`、`E2B_TEMPLATE` 及账号、模型配置。Cube 的工作区策略和来宾备份代理不适用于此模式。
+先运行 `node template/aliyun.mjs --check` 检查构建输入。创建模板需要阿里云 CLI 和 `SANDBOX_TEAM_ID`，命令为 `node template/aliyun.mjs`。在运行环境设置 `ARES_MODE=aliyun-e2b`、`E2B_API_KEY`、`E2B_TEMPLATE` 及账号、模型配置。Cube 的沙盒策略和来宾备份代理不适用于此模式。

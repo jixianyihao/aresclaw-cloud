@@ -1,13 +1,13 @@
 export type LifecycleMode = 'ephemeral' | 'standalone' | 'pause' | 'kill'
 
-export interface WorkspacePolicy {
+export interface SandboxPolicy {
   ephemeral: boolean
   idlePolicy: 'none' | 'pause' | 'kill'
   backupEnabled: boolean
   sessionPersist: boolean
 }
 
-export function policyForMode(mode: LifecycleMode): WorkspacePolicy {
+export function policyForMode(mode: LifecycleMode): SandboxPolicy {
   return {
     ephemeral: mode === 'ephemeral',
     idlePolicy: mode === 'standalone' ? 'none' : mode === 'pause' ? 'pause' : 'kill',
@@ -16,7 +16,7 @@ export function policyForMode(mode: LifecycleMode): WorkspacePolicy {
   }
 }
 
-export function modeOf(policy: WorkspacePolicy): LifecycleMode {
+export function modeOf(policy: SandboxPolicy): LifecycleMode {
   if (policy.ephemeral) return 'ephemeral'
   return policy.idlePolicy === 'none' ? 'standalone' : policy.idlePolicy
 }
@@ -29,7 +29,7 @@ export interface LifecycleTimingOverrides {
 }
 
 // Cube's timeout is a safety net, in seconds. Gateway idle decisions use milliseconds.
-export function lifecycleTiming(policy: WorkspacePolicy, overrides?: LifecycleTimingOverrides) {
+export function lifecycleTiming(policy: SandboxPolicy, overrides?: LifecycleTimingOverrides) {
   const minute = 60_000
   const customIdleMs = overrides?.idlePauseSec != null && overrides.idlePauseSec > 0
     ? overrides.idlePauseSec * 1000

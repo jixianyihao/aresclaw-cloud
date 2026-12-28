@@ -120,12 +120,18 @@ it('requires new permissions even for account-bound clients and never returns pr
   }
   assert.equal((await call('/files?path=a', 'GET', undefined, other)).status, 403)
   assert.equal((await call('/ports/49983')).status, 404)
-  assert.deepEqual(await (await call('')).json(), { id: null, state: 'sleeping' })
-  assert.deepEqual(await (await call('/wake', 'POST')).json(), { id: 'opaque', state: 'running' })
-  assert.equal((await call('/destroy', 'POST', { sandboxId: 'wrong' })).status, 409)
-  const body = { sandboxId: handle.id }
-  assert.deepEqual(await (await call('/pause', 'POST', body)).json(), { id: 'opaque', state: 'paused' })
-  assert.deepEqual(await (await call('/destroy', 'POST', body)).json(), { id: null, state: 'sleeping' })
+  const body = { sandbox_id: 'alice' }
+  assert.deepEqual(await (await call('')).json(), { ...body, state: 'sleeping' })
+  assert.deepEqual(await (await call('/wake', 'POST')).json(), { ...body, state: 'running' })
+  assert.equal((await call('/destroy', 'POST', { sandboxId: handle.id })).status, 400)
+  assert.equal((await call('/destroy', 'POST', { sandbox_id: 'wrong' })).status, 403)
+  assert.equal((await call('/destroy', 'POST', {})).status, 400)
+  assert.equal((await call('/wake', 'POST', { workspace_id: 'ws-b' })).status, 400)
+  assert.equal((await call('/commands?workspace_id=ws-b', 'POST', { command: 'id' })).status, 400)
+  assert.equal((await call('/files?path=a&sandbox_id=alice&sandbox_id=ws-b')).status, 400)
+  assert.deepEqual(await (await call('/pause', 'POST', body)).json(), { ...body, state: 'paused' })
+  assert.deepEqual(await (await call('/destroy', 'POST', body)).json(), { ...body, state: 'sleeping' })
+  assert.equal((await call('/destroy', 'POST', body)).status, 409)
   handle.user = 'bob'
   assert.equal((await call('/commands', 'POST', { command: 'id' })).status, 403)
   assert.equal((await call('/commands', 'POST', { command: 'id', mode: 'background' })).status, 403)
@@ -162,7 +168,7 @@ it('pins background jobs and binds opaque results to the issuing client, even on
   assert.deepEqual(job, { id: job.id, state: 'running' })
   assert.equal(pins(), 1)
   assert.equal((await call(path, 'GET', undefined, other)).status, 404)
-  assert.equal((await call('/pause', 'POST', { sandboxId: 'opaque' })).status, 409)
+  assert.equal((await call('/pause', 'POST', { sandbox_id: 'alice' })).status, 409)
   finish()
   const result = await (await call(path)).json()
   assert.equal(result.state, 'succeeded')
@@ -228,5 +234,5 @@ it('Node SDK follows the deployed HTTP contract without exposing a guest id or U
   const events = []
   for await (const event of client.stream('id')) events.push(event)
   assert.equal(events.at(-1)?.type, 'exit')
-  assert.equal((await client.control('pause', status.id!)).state, 'paused')
+  assert.equal((await client.control('pause', status.sandbox_id)).state, 'paused')
 })

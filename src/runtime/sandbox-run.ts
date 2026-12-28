@@ -1,20 +1,20 @@
 import type { SandboxProfile } from '../agent/templates.js'
-import type { Reservation, Workspace, Workspaces } from '../agent/workspaces.js'
+import type { Reservation, SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
 import type { GuestBackup } from './guest-backup.js'
-import { lifecycleTiming, type WorkspacePolicy } from './lifecycle-policy.js'
+import { lifecycleTiming, type SandboxPolicy } from './lifecycle-policy.js'
 import type { SandboxHandle, SandboxRuntime } from './types.js'
 
 export type BackupControl = Pick<GuestBackup, 'start' | 'stop' | 'refresh' | 'snapshot' | 'restore' | 'init'>
 
-// One instance per workspace transition/run. The DB fences quota and restore commits by (workspaceId, leaseEpoch).
-export class WorkspaceRun {
+// The DB fences quota and restore commits by (sandboxId, leaseEpoch).
+export class SandboxRun {
   private reservation?: Reservation
   private slot?: { release(): Promise<void> }
   skippedLargeFiles = 0
 
   constructor(
-    readonly store: Workspaces,
-    public row: Workspace,
+    readonly store: Sandboxes,
+    public row: SandboxRecord,
     private readonly backup?: BackupControl,
     readonly profile?: SandboxProfile,
   ) {}
@@ -36,17 +36,17 @@ export class WorkspaceRun {
   get profilePersist() { return this.profile ? this.profile.profilePersist : true }
 
   private requireBackup() {
-    if (!this.backup) throw Error('workspace-backup-unavailable')
+    if (!this.backup) throw Error('sandbox-backup-unavailable')
     return this.backup
   }
 
   async reserve() {
     if (this.row.backupEnabled) this.requireBackup()
-    const { workspaceId, ownerSub, leaseEpoch, poolLabel } = this.row
+    const { sandboxId, ownerSub, leaseEpoch, poolLabel } = this.row
     this.reservation ??= await this.store.reserve({
       principalType: 'human',
       principalId: ownerSub,
-      workspaceId,
+      sandboxId,
       leaseEpoch,
       poolLabel: this.profile?.poolLabel ?? poolLabel,
       ...(this.profile ? { cpuMcpu: this.profile.defaultCpuMcpu, memMb: this.profile.defaultMemMb } : {}),
@@ -55,30 +55,30 @@ export class WorkspaceRun {
   }
 
   async beginCreation() {
-    const { workspaceId, leaseEpoch, sandboxId, state } = this.row
-    if (state === 'paused' && this.protectedPause) throw Error('workspace-pause-unavailable')
-    if (sandboxId) {
+    const { sandboxId, leaseEpoch, cubeSandboxId, state } = this.row
+    if (state === 'paused' && this.protectedPause) throw Error('sandbox-pause-unavailable')
+    if (cubeSandboxId) {
       await this.end('lost')
       await this.reserve()
     }
-    this.slot = await this.store.acquireRestore(workspaceId, leaseEpoch)
+    this.slot = await this.store.acquireRestore(sandboxId, leaseEpoch)
   }
 
   async restore(handle: SandboxHandle) {
     const { backupEnabled, repoInitialized, leaseEpoch, lastSnapshotId, sessionPersist } = this.row
     if (!backupEnabled || !lastSnapshotId) return false
-    if (!repoInitialized) throw Error('workspace-repository-unavailable')
+    if (!repoInitialized) throw Error('sandbox-repository-unavailable')
     await this.requireBackup().restore(handle, leaseEpoch, lastSnapshotId, sessionPersist, this.profilePersist)
     return true
   }
 
   private async startBackup(handle: SandboxHandle) {
-    const { workspaceId, leaseEpoch, repoInitialized, sessionPersist } = this.row
+    const { sandboxId, leaseEpoch, repoInitialized, sessionPersist } = this.row
     const backup = this.requireBackup()
     if (!repoInitialized) {
       await backup.init(handle, leaseEpoch)
-      const current = await this.store.get(workspaceId)
-      if (!current?.repoInitialized || current.leaseEpoch !== leaseEpoch) throw Error('workspace-init-unconfirmed')
+      const current = await this.store.get(sandboxId)
+      if (!current?.repoInitialized || current.leaseEpoch !== leaseEpoch) throw Error('sandbox-init-unconfirmed')
       this.row = current
     }
     await backup.start(handle, leaseEpoch, sessionPersist, this.profilePersist)
@@ -91,15 +91,15 @@ export class WorkspaceRun {
   ) {
     if (handle.ttlMs !== this.ttlMs) {
       handle.ttlMs = this.ttlMs
-      if (!await runtime.extend(handle)) throw Error('workspace-sandbox-lost')
+      if (!await runtime.extend(handle)) throw Error('sandbox-lost')
     }
     if (!this.reservation) await this.reserve()
-    await this.reservation!.bind(handle.id)
+    const cubeSandboxId = handle.cubeSandboxId ?? handle.id
+    await this.reservation!.bind(cubeSandboxId)
     if (this.row.backupEnabled) await this.startBackup(handle)
-    this.row = await this.store.update(this.row.workspaceId, this.row.leaseEpoch, {
+    this.row = await this.store.update(this.row.sandboxId, this.row.leaseEpoch, {
       state: 'running',
-      sandboxId: handle.id,
-      ...(handle.cubeSandboxId ? { cubeSandboxId: handle.cubeSandboxId } : {}),
+      cubeSandboxId,
       templateId: String(handle.meta?.cubeTemplate ?? ''),
       ...(secrets?.trafficTokenEnc !== undefined ? { trafficTokenEnc: secrets.trafficTokenEnc } : {}),
       ...(secrets?.dshCookieEnc !== undefined ? { dshCookieEnc: secrets.dshCookieEnc } : {}),
@@ -115,39 +115,39 @@ export class WorkspaceRun {
 
   async snapshot(handle: SandboxHandle, periodic: boolean) {
     if (!this.row.backupEnabled) return
-    const { workspaceId, leaseEpoch, sessionPersist } = this.row
+    const { sandboxId, leaseEpoch, sessionPersist } = this.row
     // The guest daemon debounces normal writes. Only force a snapshot at explicit barriers.
     if (periodic) {
-      const current = await this.store.get(workspaceId)
+      const current = await this.store.get(sandboxId)
       if (current?.leaseEpoch !== leaseEpoch) throw Error('environment-lease-lost')
       this.row = current
       if (current.lastSnapshotId) return current.lastSnapshotId
     }
     const result = await this.requireBackup().snapshot(handle, leaseEpoch, sessionPersist, this.profilePersist)
     this.skippedLargeFiles = result.skippedLargeFiles
-    const saved = await this.store.get(workspaceId)
+    const saved = await this.store.get(sandboxId)
     if (saved?.leaseEpoch !== leaseEpoch || saved.lastSnapshotId !== result.snapshotId)
-      throw Error('workspace-snapshot-unconfirmed')
+      throw Error('sandbox-snapshot-unconfirmed')
     this.row = saved
     return saved.lastSnapshotId
   }
 
-  async change(handle: SandboxHandle, runtime: SandboxRuntime, policy: WorkspacePolicy, expectedVersion: number) {
+  async change(handle: SandboxHandle, runtime: SandboxRuntime, policy: SandboxPolicy, expectedVersion: number) {
     const previous = this.row
-    if (previous.version !== expectedVersion) throw Error('workspace-policy-conflict')
+    if (previous.version !== expectedVersion) throw Error('sandbox-policy-conflict')
     if (policy.backupEnabled) this.requireBackup()
     if (previous.backupEnabled && !policy.backupEnabled) await this.snapshot(handle, false)
-    this.row = await this.store.setPolicy(previous.workspaceId, policy, expectedVersion, previous.leaseEpoch)
+    this.row = await this.store.setPolicy(previous.sandboxId, policy, expectedVersion, previous.leaseEpoch)
     try {
       if (previous.backupEnabled && !policy.backupEnabled)
         await this.requireBackup().stop(handle, previous.leaseEpoch)
       if (policy.backupEnabled) await this.startBackup(handle)
       handle.ttlMs = this.ttlMs
-      if (!await runtime.extend(handle)) throw Error('workspace-sandbox-lost')
+      if (!await runtime.extend(handle)) throw Error('sandbox-lost')
       return this.row
     } catch (error) {
       // Revert only the policy generation that failed. Never overwrite a later edit.
-      this.row = await this.store.setPolicy(previous.workspaceId, previous, this.row.version, previous.leaseEpoch)
+      this.row = await this.store.setPolicy(previous.sandboxId, previous, this.row.version, previous.leaseEpoch)
       handle.ttlMs = this.ttlMs
       if (previous.backupEnabled) await this.startBackup(handle)
       else if (policy.backupEnabled) await this.requireBackup().stop(handle, previous.leaseEpoch)
@@ -157,9 +157,9 @@ export class WorkspaceRun {
   }
 
   async paused() {
-    this.row = await this.store.update(this.row.workspaceId, this.row.leaseEpoch, { state: 'paused' })
+    this.row = await this.store.update(this.row.sandboxId, this.row.leaseEpoch, { state: 'paused' })
     await this.release('paused')
-    await this.store.release(this.row.workspaceId, this.row.leaseEpoch, 'paused')
+    await this.store.release(this.row.sandboxId, this.row.leaseEpoch, 'paused')
   }
 
   async release(reason: string) {
@@ -170,10 +170,10 @@ export class WorkspaceRun {
   }
 
   async end(reason: string) {
-    const { workspaceId, leaseEpoch } = this.row
+    const { sandboxId, leaseEpoch } = this.row
     if (!(reason === 'lost' && this.protectedPause && this.row.state === 'paused'))
-      this.row = await this.store.update(workspaceId, leaseEpoch, { state: 'terminated' })
-    await this.store.release(workspaceId, leaseEpoch, reason)
+      this.row = await this.store.update(sandboxId, leaseEpoch, { state: 'terminated' })
+    await this.store.release(sandboxId, leaseEpoch, reason)
     this.reservation = undefined
     this.slot = undefined
   }

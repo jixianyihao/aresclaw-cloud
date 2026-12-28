@@ -49,7 +49,7 @@ def read_site(path, online):
         need(re.fullmatch(HOST, s[k]), "主机名格式错误 " + k)
     if s["workspaceDomain"]:
         need(re.fullmatch(HOST, s["workspaceDomain"]) and s["workspaceDomain"] != s["publicHost"],
-             "多项目子域名格式错误")
+             "沙盒子域名格式错误")
     if s["cookieDomain"]:
         need(s["workspaceDomain"] and re.fullmatch(rf"\.?{HOST}", s["cookieDomain"]),
              "Cookie 域需配合 workspaceDomain 使用")

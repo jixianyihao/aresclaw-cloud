@@ -8,7 +8,7 @@
 | 入口 | 常用功能 | 如何调用 |
 | --- | --- | --- |
 | **网站功能** | [登录与沙盒](#s1-1) · [发消息与选模型](#s1-2) · [会话记录与导出](#s1-3) · [文件与工作区](#s1-4) · [网页定时任务](#s1-5) | 登录网站后沿用 Cookie |
-| **外部系统接入** | [会话与历史](#s2-4) · [执行任务](#s2-1) · [任务输入与结果文件](#s2-2) · [定时计划](#s2-3) · [默认沙盒操作](#s2-5) | 使用单独的 Bearer 令牌 |
+| **外部系统接入** | [会话与历史](#s2-4) · [执行任务](#s2-1) · [任务输入与结果文件](#s2-2) · [定时计划](#s2-3) · [沙盒操作](#s2-5) | 使用单独的 Bearer 令牌 |
 | **开发与维护** | [智能体与工具](#s3-1) · [终端与后台进程](#s3-2) · [模型服务与设置](#s3-3) · [账号与设备](#s3-4) · [插件管理](#s3-5) · [客户端与桌面](#s3-6) · [健康检查与网页资源](#s3-7) | 按功能查看权限及运行条件 |
 | **管理与治理** | [用量与审计](#s4-1) · [治理策略](#s4-2) | 管理员单独使用 `ARES_ADMIN_TOKEN` |
 
@@ -16,16 +16,19 @@
 
 | 接口 | 路由方式 |
 | --- | --- |
-| 门户 `/_ac/api/*` | `GET /_ac/api/profiles` 选择模板。用 `POST /_ac/api/workspaces` 提交 `{"name":"项目分析","profileCode":"developer"}`，从响应或列表读取 `workspaceId`。访问 `POST /_ac/api/wake?ws=<workspaceId>` |
-| 原生 DSH HTTP 和 WebSocket | 在唤醒响应的 `redirect` 入口下调用。例如 `/w/<workspaceId>/api/session/create`、`/w/<workspaceId>/api/remote.mux`。启用子域名时使用返回的主机，子域名优先。DSH 路径不会读取门户的 `?ws=` |
-| SDK 会话、个人任务和计划 | 对 `/v1/agent/sessions` 系列 GET 使用查询参数 `workspace_id`，POST 使用 JSON。个人任务和计划在 JSON 中传入同一 `workspace_id`，续聊同时传 `session_id`。省略沙盒 ID 时操作账号默认沙盒 |
-| 直接执行命令和管理文件 | `/v1/agent/sandbox` 仅操作绑定账号的默认沙盒。暂停或销毁必须提交最近取得的计算实例 `sandboxId`。实例销毁重建后该值会改变 |
+| 门户 `/_ac/api/*` | 用 `GET /_ac/api/profiles` 选择模板。向 `POST /_ac/api/sandboxes` 提交 `{"name":"数据分析","profileCode":"developer"}`，从响应或 `GET /_ac/api/sandboxes` 列表读取 `sandbox_id`。唤醒使用 `POST /_ac/api/wake?sandbox_id=<ID>` |
+| 原生 DSH HTTP 和 WebSocket | 在唤醒响应的 `redirect` 入口下调用。例如 `/w/<ID>/api/session/create`、`/w/<ID>/api/remote.mux`。启用子域名时使用返回的主机。DSH 通过入口路径或子域名选择沙盒 |
+| SDK 会话、个人任务和计划 | 对 `/v1/agent/sessions` 系列 GET 使用查询参数 `sandbox_id`，POST 使用 JSON。个人任务和计划在 JSON 中传入同一 `sandbox_id`，续聊同时传 `session_id`。省略沙盒 ID 时操作账号默认沙盒 |
+| 沙盒状态、命令和文件 | `GET /v1/agent/sandbox`、`POST /v1/agent/sandbox/commands` 和 `/v1/agent/sandbox/files` 用查询参数 `sandbox_id` 选择目标，省略时使用默认沙盒 |
+| 唤醒、暂停与销毁实例 | 在 `/v1/agent/sandbox/` 下调用 `wake`、`pause` 或 `destroy`，POST 请求体使用 `{"sandbox_id":"sb-0123456789ab"}`。只有唤醒允许省略 ID |
 
-`workspaceId` 与 SDK 的 `workspace_id` 标识同一个逻辑沙盒。DSH 自身的工作区和会话由该沙盒内的 DSH 管理。业务系统接入见 [SDK 用法](../../sdk/SANDBOX.md)。
+**同一用户可拥有多个沙盒。** 门户和 SDK 都用 `sandbox_id`。计算实例重建后仍用原值，续聊保存同一沙盒的 `session_id`。管理列表中的 `cube_sandbox_id` 供运维定位当前计算实例。DSH 原生方法中的 `workspaceId` 标识该沙盒内部的工作目录。业务系统接入见 [SDK 用法](../../sdk/SANDBOX.md)。
+
+直接使用服务端返回的 ID，包括已有的 `ws-` 前缀。不要根据名称或前缀推算 ID。门户收到重复、无效或与沙盒子域名冲突的选择参数时返回 400。调用客户端接口前确认令牌绑定的账号拥有目标沙盒。
 
 ## 常用调用顺序
 
-将 `baseUrl` 设为实际网关地址。`http://127.0.0.1:14318` 是内网端口转发示例。本地开发默认使用 `http://127.0.0.1:4318`。浏览器同源请求的 Origin 需匹配站点地址。在 Postman 中，业务客户端使用 `agentToken`，管理员使用 `adminToken`。指定沙盒时把逻辑 ID 填入 `targetWorkspace`，并启用门户请求的 `ws` 参数。
+将 `baseUrl` 设为实际网关地址。`http://127.0.0.1:14318` 是内网端口转发示例。本地开发默认使用 `http://127.0.0.1:4318`。浏览器同源请求的 Origin 需匹配站点地址。在 Postman 中，业务客户端使用 `agentToken`，管理员使用 `adminToken`。把目标 ID 填入集合变量 `sandbox_id`。成功创建沙盒后集合自动保存该值。操作默认沙盒时，可在支持省略 ID 的请求中移除对应字段或查询参数。
 
 | 目的 | 顺序 | 要点 |
 | --- | --- | --- |
@@ -35,7 +38,7 @@
 | 查已同步内容 | 登录 → [会话列表](#s1-3) 或 [文件列表](#s1-4) → 查看详情或下载 | 仅返回归档索引。来宾 Restic 快照中的文件需在实例恢复后读取 |
 | 外部系统执行任务 | 可选上传文件 → 提交任务 → 按 `run_id` 查询结果 → 按需下载 | [查看接入示例](#sdk)。有定时需求时用[外部定时计划](#s2-3) |
 
-**如何区分同名功能**　网页定时任务由沙盒执行，外部定时计划由客户端凭据管理。工作区的“隐藏会话”只改变列表显示，手动同步用 `POST /_ac/api/sync`。会话、工作区和用户配置的持久化范围取决于模板与沙盒策略。
+**如何区分同名功能**　网页定时任务由沙盒执行，外部定时计划由客户端凭据管理。DSH 工作区的“隐藏会话”只改变列表显示，手动同步用 `POST /_ac/api/sync`。会话、文件和用户配置的持久化范围取决于模板与沙盒策略。
 
 下表按用途列出全部请求。WS 行表示同一个 `/api/remote.mux` 连接里的订阅名。每个调用的请求体示例见 [离线目录](index.html)。
 
@@ -51,14 +54,14 @@
 <a id="s1-1"></a>
 ### 登录与沙盒
 
-网站使用登录 Cookie。创建逻辑沙盒后，通过 ws 选择目标，唤醒结果中的 redirect 是 DSH 访问入口。
+网站使用登录 Cookie。通过 sandbox_id 选择沙盒，唤醒响应中的 redirect 是 DSH 入口。
 
 **登录与退出**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 打开登录页或发起 OAuth 登录 | `GET /_ac/login` | 无必填参数 |
-| 使用账号和密码登录 | `POST /_ac/login` | 表单 user、pass |
+| 打开登录页或发起 OAuth 登录 | `GET /_ac/login` | 查询 sandbox_id（可选） |
+| 使用账号和密码登录 | `POST /_ac/login` | 查询 sandbox_id（可选），表单 user、pass |
 | 接收 OAuth 登录回调 | `GET /_ac/oauth/callback` | 查询 code，查询 state，查询 iss（可选） |
 | 退出网站并清除 Cookie | `POST /_ac/logout` | 无必填参数 |
 
@@ -67,29 +70,29 @@
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 列出可选业务模板 | `GET /_ac/api/profiles` | 无必填参数 |
-| 列出当前账号的沙盒 | `GET /_ac/api/workspaces` | 无必填参数 |
-| 按业务模板新建沙盒 | `POST /_ac/api/workspaces` | JSON 必填 name |
-| 删除已终止的非默认沙盒记录 | `DELETE /_ac/api/workspaces/{workspaceId}` | 路径 workspaceId |
-| 查询沙盒回收与备份策略 | `GET /_ac/api/workspace/policy` | 查询 ws（可选） |
-| 调整沙盒回收与备份策略 | `POST /_ac/api/workspace/policy` | 查询 ws（可选），JSON 必填 mode，expectedVersion |
+| 列出当前账号的沙盒 | `GET /_ac/api/sandboxes` | 无必填参数 |
+| 按业务模板新建沙盒 | `POST /_ac/api/sandboxes` | JSON 必填 name |
+| 删除已终止的非默认沙盒记录 | `DELETE /_ac/api/sandboxes/{sandbox_id}` | 路径 sandbox_id |
+| 查询沙盒回收与备份策略 | `GET /_ac/api/sandbox/policy` | 查询 sandbox_id（可选） |
+| 调整沙盒回收与备份策略 | `POST /_ac/api/sandbox/policy` | 查询 sandbox_id（可选），JSON 必填 mode，expectedVersion |
 
 **查看运行情况**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 查看账号、沙盒和最近同步的内容 | `GET /_ac/api/overview` | 查询 ws（可选） |
-| 查询沙盒状态和最近同步时间 | `GET /_ac/api/state` | 查询 connection（可选），查询 ws（可选） |
-| 记录用户活动，更新空闲时间 | `POST /_ac/api/activity` | 查询 ws（可选） |
+| 查看账号、沙盒和最近同步的内容 | `GET /_ac/api/overview` | 查询 sandbox_id（可选） |
+| 查询沙盒状态和最近同步时间 | `GET /_ac/api/state` | 查询 connection（可选），查询 sandbox_id（可选） |
+| 记录用户活动，更新空闲时间 | `POST /_ac/api/activity` | 查询 sandbox_id（可选） |
 | 查看账号的用量与配额 | `GET /_ac/api/account/summary` | 无必填参数 |
 
 **唤醒、同步与休眠**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 唤醒或复用当前用户的沙盒 | `POST /_ac/api/wake` | 查询 ws（可选） |
-| 立即同步会话和工作区文件 | `POST /_ac/api/sync` | 查询 ws（可选） |
-| 保存数据并休眠沙盒 | `POST /_ac/api/sleep` | 查询 ws（可选） |
-| 重连运行中的沙盒 | `POST /_ac/api/reconnect` | 查询 ws（可选） |
+| 唤醒或复用当前用户的沙盒 | `POST /_ac/api/wake` | 查询 sandbox_id（可选） |
+| 立即同步会话和沙盒文件 | `POST /_ac/api/sync` | 查询 sandbox_id（可选） |
+| 保存数据并休眠沙盒 | `POST /_ac/api/sleep` | 查询 sandbox_id（可选） |
+| 重连运行中的沙盒 | `POST /_ac/api/reconnect` | 查询 sandbox_id（可选） |
 
 <a id="s1-2"></a>
 ### 发消息与选模型
@@ -141,8 +144,8 @@
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 列出上次同步的会话 | `GET /_ac/api/sessions` | 查询 ws（可选） |
-| 读取已同步的消息与工具记录 | `GET /_ac/api/sessions/{sessionId}` | 路径 sessionId，查询 ws（可选） |
+| 列出上次同步的会话 | `GET /_ac/api/sessions` | 查询 sandbox_id（可选） |
+| 读取已同步的消息与工具记录 | `GET /_ac/api/sessions/{sessionId}` | 路径 sessionId，查询 sandbox_id（可选） |
 
 **查找与导出在线记录**
 
@@ -182,20 +185,20 @@
 <a id="s1-4"></a>
 ### 文件与工作区
 
-归档下载只针对包含工作区归档包的版本。来宾 Restic 快照需要在恢复后的实例里读取。在线文件方法使用 DSH 会话。
+归档下载只针对包含文件归档包的版本。来宾 Restic 快照需要在恢复后的实例里读取。在线文件方法使用 DSH 会话。
 
 **上次同步的文件 · 无需唤醒**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 列出上次同步的文件 | `GET /_ac/api/files` | 查询 ws（可选） |
-| 按工作区相对路径下载已同步文件 | `GET /_ac/api/files/download` | 查询 path，查询 ws（可选） |
+| 列出上次同步的文件 | `GET /_ac/api/files` | 查询 sandbox_id（可选） |
+| 按相对路径下载已同步文件 | `GET /_ac/api/files/download` | 查询 path，查询 sandbox_id（可选） |
 
 **网页会话文件**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 申请网页会话文件的 S3 签名 | `POST /_ac/api/artifacts/presign` | 查询 ws（可选），请求头 Origin，JSON 必填 sessionId、name、bytes、sha256 或 sessionId、id |
+| 申请网页会话文件的 S3 签名 | `POST /_ac/api/artifacts/presign` | 查询 sandbox_id（可选），请求头 Origin，JSON 必填 sessionId、name、bytes、sha256 或 sessionId、id |
 
 **查看在线文件**
 
@@ -282,14 +285,14 @@
 <a id="s2-2"></a>
 ### 任务输入与结果文件
 
-用 outputs 指定工作区根目录文件名。成功的 personal 任务按客户端、沙盒和会话保留产物，销毁计算实例后仍可下载。
+用 outputs 指定沙盒工作目录文件名。成功的 personal 任务按客户端、沙盒和会话保留产物，销毁计算实例后仍可下载。
 
 **会话产物**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 查询 DSH 会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts` | 路径 sessionId，查询 workspace_id（可选） |
-| 下载 DSH 会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts/{artifactId}` | 路径 sessionId，路径 artifactId，查询 workspace_id（可选） |
+| 查询 DSH 会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts` | 路径 sessionId，查询 sandbox_id（可选） |
+| 下载 DSH 会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts/{artifactId}` | 路径 sessionId，路径 artifactId，查询 sandbox_id（可选） |
 
 **上传与下载**
 
@@ -325,46 +328,46 @@
 <a id="s2-4"></a>
 ### DSH 会话与历史
 
-仅限绑定账号的业务客户端。workspace_id 指定逻辑沙盒，GET 用查询参数，POST 用 JSON，省略时使用账号默认沙盒。会话读写按需唤醒实例。
+仅限绑定账号的业务客户端。GET 使用查询参数 sandbox_id，POST 使用 JSON，省略时使用账号默认沙盒。会话读写按需唤醒实例。
 
 **会话管理**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 在指定沙盒创建 DSH 会话 | `POST /v1/agent/sessions` | JSON 对象，workspace_id 可选 |
-| 查询指定沙盒的会话列表 | `GET /v1/agent/sessions` | 查询 workspace_id（可选） |
-| 查询 DSH 会话状态 | `GET /v1/agent/sessions/{sessionId}` | 路径 sessionId，查询 workspace_id（可选） |
-| 分页读取 DSH 历史消息 | `GET /v1/agent/sessions/{sessionId}/messages` | 路径 sessionId，查询 workspace_id（可选），查询 before_seq（可选），查询 through_seq（可选），查询 max_messages（可选） |
-| 恢复原 DSH 会话 | `POST /v1/agent/sessions/{sessionId}/restore` | 路径 sessionId，JSON 对象，workspace_id 可选 |
+| 在指定沙盒创建 DSH 会话 | `POST /v1/agent/sessions` | JSON 对象，sandbox_id 可选 |
+| 查询指定沙盒的会话列表 | `GET /v1/agent/sessions` | 查询 sandbox_id（可选） |
+| 查询 DSH 会话状态 | `GET /v1/agent/sessions/{sessionId}` | 路径 sessionId，查询 sandbox_id（可选） |
+| 分页读取 DSH 历史消息 | `GET /v1/agent/sessions/{sessionId}/messages` | 路径 sessionId，查询 sandbox_id（可选），查询 before_seq（可选），查询 through_seq（可选），查询 max_messages（可选） |
+| 恢复原 DSH 会话 | `POST /v1/agent/sessions/{sessionId}/restore` | 路径 sessionId，JSON 对象，sandbox_id 可选 |
 
 <a id="s2-5"></a>
-### 默认沙盒操作
+### 沙盒操作
 
-仅面向绑定账号的默认 CubeSandbox。需要匹配操作的 aresclaw.sandbox.* 权限。无法通过 workspace_id 选择其他沙盒。
+绑定账号的客户端可选择名下沙盒。操作要求对应的 aresclaw.sandbox.* 权限。暂停和销毁必须传入 sandbox_id。
 
 **实例生命周期**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 查看默认沙盒状态 | `GET /v1/agent/sandbox` | 无必填参数 |
-| 唤醒默认沙盒 | `POST /v1/agent/sandbox/wake` | 无必填参数 |
-| 暂停默认沙盒 | `POST /v1/agent/sandbox/pause` | JSON 必填 sandboxId |
-| 销毁默认沙盒的计算实例 | `POST /v1/agent/sandbox/destroy` | JSON 必填 sandboxId |
+| 查看指定沙盒状态 | `GET /v1/agent/sandbox` | 查询 sandbox_id（可选） |
+| 唤醒指定沙盒 | `POST /v1/agent/sandbox/wake` | 可选 JSON 字段 sandbox_id |
+| 暂停指定沙盒 | `POST /v1/agent/sandbox/pause` | JSON 必填 sandbox_id |
+| 销毁指定沙盒的计算实例 | `POST /v1/agent/sandbox/destroy` | JSON 必填 sandbox_id |
 
 **命令**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 执行命令 | `POST /v1/agent/sandbox/commands` | JSON 必填 command |
+| 执行命令 | `POST /v1/agent/sandbox/commands` | 查询 sandbox_id（可选），JSON 必填 command |
 | 查询后台命令 | `GET /v1/agent/sandbox/commands/{commandId}` | 路径 commandId |
 
 **在线文件**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 读取文件或列目录 | `GET /v1/agent/sandbox/files` | 查询 path（可选），查询 list（可选） |
-| 创建或覆盖文件 | `PUT /v1/agent/sandbox/files` | 查询 path，原始文件字节 |
-| 删除普通文件 | `DELETE /v1/agent/sandbox/files` | 查询 path |
+| 读取文件或列目录 | `GET /v1/agent/sandbox/files` | 查询 path（可选），查询 list（可选），查询 sandbox_id（可选） |
+| 创建或覆盖文件 | `PUT /v1/agent/sandbox/files` | 查询 path，查询 sandbox_id（可选），原始文件字节 |
+| 删除普通文件 | `DELETE /v1/agent/sandbox/files` | 查询 path，查询 sandbox_id（可选） |
 
 [回到目录](#top)
 
@@ -639,8 +642,8 @@
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 跳转到门户首页 | `GET /_ac` | 无必填参数 |
-| 显示门户首页 | `GET /_ac/` | 无必填参数 |
+| 跳转到门户首页 | `GET /_ac` | 查询 sandbox_id（可选） |
+| 显示门户首页 | `GET /_ac/` | 查询 sandbox_id（可选） |
 | 打开对话网页 | `GET /` | 无必填参数 |
 | 打开对话网页入口文件 | `GET /index.html` | 无必填参数 |
 
@@ -663,14 +666,14 @@
 <a id="s4-1"></a>
 ### 用量与审计
 
-查询按账号汇总的运行和存储指标，以及策略修改记录。要查看某个账号拥有的多个逻辑沙盒，使用其网页登录态下的 GET /_ac/api/workspaces。
+沙盒列表与状态按 sandbox_id 区分，用量可按账号或集群汇总。查询策略修改记录可按对象筛选。
 
 **集群和账号**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 查看治理总览 | `GET /_ac/admin/overview` | 无必填参数 |
-| 查询账号沙盒用量 | `GET /_ac/admin/sandboxes` | 查询 state（可选），查询 tier（可选），查询 profile（可选），查询 dept（可选），查询 sort（可选），查询 limit（可选），查询 offset（可选） |
+| 查询各沙盒状态和用量 | `GET /_ac/admin/sandboxes` | 查询 state（可选），查询 tier（可选），查询 profile（可选），查询 dept（可选），查询 sort（可选），查询 limit（可选），查询 offset（可选） |
 | 查看指定账号的用量与配额 | `GET /_ac/admin/users/{user}/summary` | 路径 user |
 
 **策略变更**
@@ -706,14 +709,16 @@
 <a id="chat"></a>
 ## 示例一 · 登录后发消息
 
-1. 用浏览器访问 `GET /_ac/login`。按站点启用的方式完成登录。
+1. 用浏览器访问 `GET /_ac/login`。若要登录后继续使用指定沙盒，打开 `/_ac/login?sandbox_id=sb-0123456789ab`。直接打开 `/w/<ID>/`、沙盒子域名或 `/_ac/?sandbox_id=<ID>` 时，登录过期也会保留原沙盒 ID。
 
-   - **OAuth 2.0 / OIDC**　网关返回 302 并写入临时 HttpOnly Cookie，浏览器前往认证中心。认证完成后，由同一浏览器在 300 秒内回到 `GET /_ac/oauth/callback`，携带 `code` 和 `state`。如传 `iss`，它应匹配配置的发行方。网关通过 PKCE 授权码流程校验身份，按 `issuer + sub` 映射已有账号，成功后返回 303，跳转到 `/_ac/`。认证中心不可用时登录入口可返回 502，回调失败或账号未映射时返回 401。Postman 中的回调条目只供查阅，请勿复制或重放真实授权码。
-   - **账号密码**　未启用 OAuth 时返回登录页。可在 Postman 设置 `user` 和 `pass`，以 URL 编码表单发送 `POST /_ac/login`，成功返回 303。OAuth 启用时此接口返回 405。
+   - **OAuth 2.0 / OIDC**　网关返回 302 并写入临时 HttpOnly Cookie，浏览器前往认证中心。认证完成后，由同一浏览器在 300 秒内回到 `GET /_ac/oauth/callback`，携带 `code` 和 `state`。如传 `iss`，它应匹配配置的发行方。网关通过 PKCE 授权码流程校验身份，按 `issuer + sub` 映射已有账号。网关只从加密临时 Cookie 恢复登录前选定的沙盒，忽略回调 URL 中的 `sandbox_id`。认证中心不可用时登录入口可返回 502，回调失败或账号未映射时返回 401。Postman 中的回调条目只供查阅，请勿复制或重放真实授权码。
+   - **账号密码**　未启用 OAuth 时返回登录页。可在 Postman 设置 `user` 和 `pass`，以 URL 编码表单发送 `POST /_ac/login`。指定沙盒时在提交地址中保留 `?sandbox_id=<ID>`。OAuth 启用时此接口返回 405。
+
+   登录成功后返回 303，默认跳转到 `/_ac/`。已选沙盒时跳转到 `/_ac/?sandbox_id=<ID>`。门户校验归属，沙盒属于其他账号时返回 403，沙盒不存在时返回 404。登录入口仅接受合法的沙盒 ID 作为目标，不接受自定义跳转地址。
 
    两种登录方式都使用网关会话 Cookie。HTTPS 且未指定共享 Cookie 域时使用 `__Host-acaccess`，其他情况下使用 `acaccess`。门户退出调用 `POST /_ac/logout`，上游登录状态由认证中心管理。
 
-2. 发送 `POST /_ac/api/wake`，按需加 `?ws=<workspaceId>`，等待 `state=running`。下文以默认沙盒为例，其他沙盒沿用返回的 `redirect` 路径或子域名。采用 OAuth 时，网关在建立或重新建立 DSH 登录态时向认证插件发送 `Cookie: w3-sso=<access_token>`。业务调用方无需提交该 Cookie。后续 HTTP 与 WebSocket 代理仅使用 DSH 登录后签发的会话 Cookie。手动休眠调用 `POST /_ac/api/sleep`，再用 `wake` 恢复。
+2. 发送 `POST /_ac/api/wake`，按需加 `?sandbox_id=<ID>`，等待 `state=running`。下文以默认沙盒为例，其他沙盒沿用返回的 `redirect` 路径或子域名。采用 OAuth 时，网关在建立或重新建立 DSH 登录态时向认证插件发送 `Cookie: w3-sso=<access_token>`。业务调用方无需提交该 Cookie。后续 HTTP 与 WebSocket 代理仅使用 DSH 登录后签发的会话 Cookie。手动休眠调用 `POST /_ac/api/sleep`，再用 `wake` 恢复。
 
 3. 发起 `POST /api/session/create` 创建会话。集合会保存 `result.value.sessionId`。续聊时，用 `POST /api/session/list` 找到已有会话，将其 ID 填入 `sessionId`。列表参数是 `{"_request":{}}`。`GET /_ac/api/sessions` 读取最近归档，和在线会话列表的时点可能不同。
 4. 由企业 DSH 插件提供模型。可先调 `POST /api/models/catalog` 查询当前账号可用模型，再调 `POST /api/session/selectModel` 更改会话选择。集合中模型标识仅作示例。
@@ -789,8 +794,8 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 
 - 请求头使用 `Authorization: Bearer <token>`，在 Postman 填 `agentToken`。支持服务端登记的 PAT 或映射到已登记主体且带 `aresclaw.run` 权限的 JWT。
 - 提交任务后按 `run_id` 查询。成功后读取 `text`、`artifacts`。`waiting` 需要人工处理，`unknown` 表示执行结果待确认。客户端应先确认执行情况，避免重复提交。
-- `personal` 仅限绑定账号的客户端。用 `workspace_id` 指定 AresClaw 工作区，省略时进入账号默认沙盒。新建会话只传 `workspace_id`，续聊时再带上该沙盒的 `session_id`。
-- `batch` 支持 `input_artifact_ids`。输入文件总计最多 16 MiB，文件名去重时忽略大小写。输入和输出列表各最多 20 项。
+- `personal` 仅限绑定账号的客户端。用 `sandbox_id` 指定 AresClaw 沙盒，省略时进入账号默认沙盒。新建会话只传 `sandbox_id`，续聊时再带上该沙盒的 `session_id`。
+- `batch` 使用独立的临时实例，支持 `input_artifact_ids`，不接收 `sandbox_id` 和 `session_id`。输入文件总计最多 16 MiB，文件名去重时忽略大小写。输入和输出列表各最多 20 项。
 - `POST /v1/artifacts?name=example.txt` 直接发送文件字节。下载使用返回的 `id`。集合会保存新建的 `runId`、`scheduleId` 和 `artifactId`。归档下载使用 `archivePath`，归档会话详情使用 `archiveSessionId`。
 - 创建任务、创建计划、立即执行计划可启用 `Idempotency-Key` 请求头。同一次重试使用相同的键，新业务请求生成新键。任务和计划按服务端配置分配沙盒。当前接口不接受 `code`、`template` 或 `model` 参数。
 
@@ -805,12 +810,12 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 
 ### 会话恢复和流式输出
 
-先用 `POST /v1/agent/sessions` 创建会话，默认沙盒提交 `{}`，其他沙盒提交 `{"workspace_id":"ws-0123456789ab"}`。将响应中的两个 ID 用于个人任务，例如
+先用 `POST /v1/agent/sessions` 创建会话，默认沙盒提交 `{}`，其他沙盒提交 `{"sandbox_id":"sb-0123456789ab"}`。将响应中的两个 ID 用于个人任务，例如
 
 ```json
 {
   "mode": "personal",
-  "workspace_id": "ws-0123456789ab",
+  "sandbox_id": "sb-0123456789ab",
   "session_id": "example-session",
   "prompt": "请整理项目概况并保存到 report.txt",
   "outputs": ["report.txt"]
@@ -818,8 +823,9 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 ```
 
 - `POST /v1/agent/runs` 默认返回 202。需要流式输出时加 `Accept: text/event-stream`，网关订阅目标沙盒的 DSH 原生 WebSocket，对客户端返回 SSE。保存 `run.started` 的 `run_id`，按 `text.delta` 渲染增量，`run.completed.text` 是完整回答。断流后按 `run_id` 查询结果，同一幂等键重试不补发历史增量。
+- 个人任务的 `session.ready` 返回 `sandbox_id` 和 `session_id`，可用于下一轮对话。显式指定沙盒时，`run.started`、任务和计划查询结果也会带上 `sandbox_id`。
 - 读取原会话用 `POST /v1/agent/sessions/{sessionId}/restore`，请求体同创建。按 ID 查找原记录，不会重发消息。翻页时将 `cursor` 固定为 `through_seq`，上页的 `next_before_seq` 作为 `before_seq`，直到 `has_more=false`。重建后只能恢复策略允许且已保存的历史。
-- 任务产物由 `outputs` 指定，每轮最多 20 个工作区根目录文件，合计最多 16 MiB。会话产物查询和下载按原客户端、沙盒和会话定位，只读取已成功的个人任务，计算实例销毁后也无需唤醒。同名文件用 `run_id` 与产物 `id` 区分。
+- 任务产物由 `outputs` 指定，每轮最多 20 个沙盒工作目录下的文件，合计最多 16 MiB。会话产物查询和下载按原客户端、沙盒和会话定位，只读取已成功的个人任务，计算实例销毁后也无需唤醒。同名文件用 `run_id` 与产物 `id` 区分。
 - S3 直传使用 `POST /v1/artifacts/presign`。上传提供 `name`、`bytes` 和小写十六进制 `sha256`，下载提供 `id`，按响应的 `method`、`url` 和 `headers` 发起请求。网页会话使用 `POST /_ac/api/artifacts/presign`，额外需要合法的 `Origin` 与 `sessionId`，两种文件权限独立。
 
 ## 导入与维护

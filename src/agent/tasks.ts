@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { CronExpressionParser } from 'cron-parser'
+import { isValidSandboxId } from '../server/sandbox-route.js'
 import type { Database } from './db.js'
 import type { Artifact } from './files.js'
 
@@ -16,11 +18,19 @@ export type Input = {
   prompt: string
   mode: 'personal' | 'batch'
   sessionId?: string
-  workspaceId?: string
+  sandboxId?: string
   outputs: string[]
   inputs: string[]
 }
 export type Plan = Input & { cron?: string; timezone: string; at?: string }
+
+// Historical runs and schedules remain immutable. Normalize the old JSON key only when reading storage.
+export function readPayload<T extends Input = Input>(payload: string): T {
+  const { workspaceId, ...input } = JSON.parse(payload) as T & { workspaceId?: string }
+  if (workspaceId !== undefined) input.sandboxId ??= workspaceId
+  return input as T
+}
+
 export type Run = {
   id: string
   worker: string | null
@@ -68,7 +78,7 @@ export function validFilename(name: string): boolean {
 }
 
 export function parseInput(raw: Record<string, unknown>, personal: boolean, planned: boolean): Input | Plan {
-  const allowed = ['mode', 'prompt', 'session_id', 'workspace_id', 'outputs', 'input_artifact_ids']
+  const allowed = ['mode', 'prompt', 'session_id', 'sandbox_id', 'outputs', 'input_artifact_ids']
   if (planned) allowed.push('cron', 'timezone', 'at')
   requireField(
     Object.keys(raw).every((k) => allowed.includes(k)),
@@ -78,12 +88,11 @@ export function parseInput(raw: Record<string, unknown>, personal: boolean, plan
   requireField(mode === 'personal' || mode === 'batch')
   if (mode === 'personal' && !personal) throw new ApiError(403, 'personal-access-denied')
   requireField(typeof raw.prompt === 'string' && raw.prompt.trim() && raw.prompt.length <= 32000, 'invalid-prompt')
-  const { session_id: sessionId, workspace_id: workspaceId } = raw
-  for (const id of [sessionId, workspaceId]) {
-    requireField(
-      id === undefined || (mode === 'personal' && typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(id)),
-    )
-  }
+  const { session_id: sessionId, sandbox_id: sandboxId } = raw
+  requireField(sessionId === undefined || (mode === 'personal' && typeof sessionId === 'string' &&
+    /^[a-zA-Z0-9_.:-]{1,128}$/.test(sessionId)))
+  requireField(sandboxId === undefined || (mode === 'personal' && typeof sandboxId === 'string' &&
+    isValidSandboxId(sandboxId)), 'invalid-sandbox')
   const outputs = stringList(raw.outputs, /./u)
   requireField(outputs.every(validFilename), 'invalid-filename')
   const inputs = stringList(raw.input_artifact_ids, /^[a-f0-9-]{36}$/)
@@ -94,7 +103,7 @@ export function parseInput(raw: Record<string, unknown>, personal: boolean, plan
     outputs,
     inputs,
     ...(typeof sessionId === 'string' && { sessionId }),
-    ...(typeof workspaceId === 'string' && { workspaceId }),
+    ...(typeof sandboxId === 'string' && { sandboxId }),
   }
   if (!planned) return input
   const { at, cron, timezone = 'Asia/Shanghai' } = raw
@@ -132,13 +141,17 @@ function next(plan: Plan, now: number) {
 }
 
 function checkTicket<T extends { payload: string }>(row: T | undefined, payload: string): T {
-  if (!row || row.payload !== payload) throw new ApiError(409, 'idempotency-conflict')
+  if (!row || (row.payload !== payload && !isDeepStrictEqual(readPayload(row.payload), readPayload(payload)))) {
+    throw new ApiError(409, 'idempotency-conflict')
+  }
   return row
 }
 
 export function runView(row: Run) {
+  const { sandboxId } = readPayload(row.payload)
   return {
     run_id: row.id,
+    sandbox_id: sandboxId,
     state: row.state,
     created_at: Number(row.created_ms),
     session_id: row.session_id,
@@ -148,9 +161,10 @@ export function runView(row: Run) {
   }
 }
 export function scheduleView(row: Schedule) {
-  const { cron, timezone, at, mode } = JSON.parse(row.payload) as Plan
+  const { cron, timezone, at, mode, sandboxId } = readPayload<Plan>(row.payload)
   return {
     schedule_id: row.id,
+    sandbox_id: sandboxId,
     mode,
     state: row.state,
     cron,
@@ -212,7 +226,7 @@ export class Tasks {
     const state = { pause: 'paused', resume: 'active', delete: 'deleted' }[action]
     if (row.state === state) return row
     if (row.state === 'ended' && action !== 'delete') throw new ApiError(409, 'schedule-ended')
-    const plan = JSON.parse(row.payload) as Plan
+    const plan = readPayload<Plan>(row.payload)
     const due = action === 'resume' ? (plan.at ? Date.parse(plan.at) : next(plan, Date.now())) : null
     const [changed] = await this.db.rows<Schedule>(
       'UPDATE ac_schedules SET state=?,next_ms=? WHERE owner=? AND id=? AND state=? RETURNING *',
@@ -232,7 +246,7 @@ export class Tasks {
       `SELECT * FROM ac_schedules WHERE state='active' AND next_ms<=db_now_ms() ORDER BY next_ms LIMIT 100`,
     )
     for (const row of plans) {
-      const { at, cron, timezone, ...input } = JSON.parse(row.payload) as Plan
+      const { at, cron, timezone, ...input } = readPayload<Plan>(row.payload)
       const due = Number(row.next_ms)
       const upcoming = next({ ...input, cron, timezone }, Math.max(Date.now(), due))
       await this.db.rows(
@@ -261,16 +275,17 @@ export class Tasks {
     return row
   }
 
-  async sessionArtifacts(owner: string, account: string, ref: { workspace_id: string; session_id: string }) {
-    // A first turn gets its session ID from DSH after enqueue. Older runs omit the default workspace.
+  async sessionArtifacts(owner: string, account: string, ref: { sandbox_id: string; session_id: string }) {
+    // A first turn gets its session ID from DSH after enqueue. Older runs omit the default sandbox.
     // Both databases store JSON as text. Project only the manifest, never the conversation.
     const cast = this.db.dialect === 'pg' ? '::json' : ''
     const rows = await this.db.rows<{ id: string; created_ms: string | number; artifacts: string | null }>(
       `SELECT id, created_ms, output${cast}->>'artifacts' AS artifacts
        FROM ac_runs WHERE owner=? AND session_id=? AND state='succeeded' AND output IS NOT NULL
-         AND payload${cast}->>'mode'='personal' AND COALESCE(payload${cast}->>'workspaceId', ?)=?
+         AND payload${cast}->>'mode'='personal'
+         AND COALESCE(payload${cast}->>'sandboxId', payload${cast}->>'workspaceId', ?)=?
        ORDER BY created_ms DESC, id DESC`,
-      owner, ref.session_id, account, ref.workspace_id,
+      owner, ref.session_id, account, ref.sandbox_id,
     )
     return rows.flatMap(row => {
       const entries = JSON.parse(row.artifacts ?? '[]') as Artifact[]
@@ -280,7 +295,7 @@ export class Tasks {
 
   async cancel(owner: string, id: string) {
     const row = await this.get(owner, id)
-    const batch = (JSON.parse(row.payload) as Input).mode === 'batch'
+    const batch = readPayload(row.payload).mode === 'batch'
     // DSH cancellation is session-scoped. Never interrupt a shared chat after dispatch.
     const [updated] = await this.db.rows<Run>(
       `UPDATE ac_runs SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END,

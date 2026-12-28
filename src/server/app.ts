@@ -17,7 +17,7 @@ export type { AppServerDeps } from './context.js'
  *  - `healthRoutes` (/_ac/health, /_ac/ready, static portal assets)
  *  - `authRoutes`   (/_ac/login, /_ac/oauth/callback, /_ac/logout)
  *  - `adminRoutes`  (/_ac/admin/* with Bearer auth + compiled JSON Schema validation)
- *  - `portalRoutes` (/_ac/, /_ac/api/* with session + workspace ownership guard)
+ *  - `portalRoutes` (/_ac/, /_ac/api/* with session + sandbox ownership guard)
  *  - `proxyRoutes`  (/v1/agent/*, /v1/artifacts/*, native DSH reverse proxy + WS upgrade)
  */
 export function createAresClawServer(deps: AppServerDeps): http.Server | https.Server {

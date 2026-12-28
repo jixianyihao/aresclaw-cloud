@@ -25,7 +25,7 @@
  *   # Live Gateway / CubeSandbox benchmark (10 wake/hot/sleep cycles)
  *   node scripts/bench-coldstart.mjs --mode gateway --origin http://127.0.0.1:8787 --user alice --pass secret --runs 10
  *
- *   # Live Gateway pure cold-start with fresh disposable workspaces (auto-cleaned)
+ *   # Live Gateway pure cold-start with fresh disposable sandboxes (auto-cleaned)
  *   node scripts/bench-coldstart.mjs --mode gateway --origin http://127.0.0.1:8787 --user alice --pass secret --scenario cold-fresh --profile standard --runs 10
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -53,7 +53,7 @@ function parseArgs(argv) {
     user: '',
     pass: '',
     cookie: '',
-    workspace: '',
+    sandboxId: '',
     profile: 'standard',
     scenario: 'wake-cycle', // wake-cycle | cold-fresh | hot-only
     sleepFirst: false,
@@ -76,8 +76,10 @@ function parseArgs(argv) {
     else if (a === '--user') opts.user = next()
     else if (a === '--pass') opts.pass = next()
     else if (a === '--cookie') opts.cookie = next()
-    else if (a === '--workspace') opts.workspace = next()
-    else if (a === '--profile') opts.profile = next()
+    else if (a === '--sandbox-id') {
+      opts.sandboxId = next()
+      if (!opts.sandboxId) throw new Error('Missing --sandbox-id value')
+    } else if (a === '--profile') opts.profile = next()
     else if (a === '--scenario') opts.scenario = next()
     else if (a === '--sleep-first') opts.sleepFirst = true
     else if (a === '--json') opts.json = resolve(next())
@@ -115,9 +117,9 @@ Gateway mode options (live AresClaw + CubeSandbox):
   --user <name>             Password login username (/_ac/login)
   --pass <password>         Password login password
   --cookie <header>         Pre-authenticated Cookie header (alternative to --user/--pass)
-  --workspace <id>          Existing workspace ID (default: user's default workspace)
+  --sandbox-id <id>         Existing sandbox ID (default: user's default sandbox)
   --scenario <name>         wake-cycle | cold-fresh | hot-only (default: wake-cycle)
-  --profile <code>          Profile code for cold-fresh workspaces (default: standard)
+  --profile <code>          Profile code for cold-fresh sandboxes (default: standard)
   --sleep-first             Call /_ac/api/sleep before starting wake-cycle
 
 Linux physical-host Control A/B/C checklist:
@@ -383,8 +385,15 @@ async function loginGateway(opts) {
   return cookies.join('; ')
 }
 
-function wsPrefix(workspaceId) {
-  return workspaceId ? `/w/${encodeURIComponent(workspaceId)}` : ''
+function sandboxPaths(sandboxId) {
+  const id = encodeURIComponent(sandboxId)
+  const selector = sandboxId ? '?sandbox_id=' + id : ''
+  return {
+    wake: '/_ac/api/wake' + selector,
+    sleep: '/_ac/api/sleep' + selector,
+    state: '/_ac/api/state' + selector,
+    root: sandboxId ? '/w/' + id + '/' : '/',
+  }
 }
 
 async function gwFetch(opts, cookie, path, init = {}) {
@@ -422,11 +431,11 @@ async function runGatewayMode(opts) {
   }
 
   if (opts.scenario === 'hot-only') {
-    const prefix = wsPrefix(opts.workspace)
-    await gwFetch(opts, cookie, `${prefix}/_ac/api/wake`, { method: 'POST' })
+    const paths = sandboxPaths(opts.sandboxId)
+    await gwFetch(opts, cookie, paths.wake, { method: 'POST' })
     for (let i = 1; i <= opts.runs; i++) {
-      const st = await gwFetch(opts, cookie, `${prefix}/_ac/api/state`)
-      const root = await gwFetch(opts, cookie, `${prefix}/`)
+      const st = await gwFetch(opts, cookie, paths.state)
+      const root = await gwFetch(opts, cookie, paths.root)
       results.push({ run: i, stateMs: st.elapsedMs, stateStatus: st.status, rootMs: root.elapsedMs, rootStatus: root.status })
       recordStage('hot.stateMs', st.elapsedMs)
       recordStage('hot.rootMs', root.elapsedMs)
@@ -438,29 +447,29 @@ async function runGatewayMode(opts) {
 
   if (opts.scenario === 'cold-fresh') {
     for (let i = 1; i <= opts.runs; i++) {
-      const wsName = `bench-cold-${Date.now()}-${i}`
-      const created = await gwFetch(opts, cookie, '/_ac/api/workspaces', {
+      const sandboxName = `bench-cold-${Date.now()}-${i}`
+      const created = await gwFetch(opts, cookie, '/_ac/api/sandboxes', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: wsName, profileCode: opts.profile }),
+        body: JSON.stringify({ name: sandboxName, profileCode: opts.profile }),
       })
-      if (!created.ok || !created.json?.workspaceId) {
-        throw new Error(`create workspace failed: status=${created.status} body=${created.text}`)
+      if (!created.ok || !created.json?.sandbox_id) {
+        throw new Error(`create sandbox failed: status=${created.status} body=${created.text}`)
       }
-      const wsId = created.json.workspaceId
-      const prefix = wsPrefix(wsId)
+      const sandboxId = created.json.sandbox_id
+      const paths = sandboxPaths(sandboxId)
       try {
-        const wake = await gwFetch(opts, cookie, `${prefix}/_ac/api/wake`, { method: 'POST' })
-        const st = await gwFetch(opts, cookie, `${prefix}/_ac/api/state`)
+        const wake = await gwFetch(opts, cookie, paths.wake, { method: 'POST' })
+        const st = await gwFetch(opts, cookie, paths.state)
         const readyEv = (st.json?.events || []).find((e) => e.type === 'dsh-ready' || e.type === 'sandbox-resumed')
         const breakdown = readyEv?.elapsedMs || {}
         recordStage('cold.wallMs', wake.elapsedMs)
         for (const [k, v] of Object.entries(breakdown)) recordStage(`cold.${k}`, v)
-        results.push({ run: i, workspaceId: wsId, status: wake.status, wallMs: wake.elapsedMs, eventType: readyEv?.type || null, breakdown })
-        console.log(`cold#${i} (${wsId}): wall=${wake.elapsedMs}ms event=${readyEv?.type || 'none'} breakdown=${JSON.stringify(breakdown)}`)
+        results.push({ run: i, sandbox_id: sandboxId, status: wake.status, wallMs: wake.elapsedMs, eventType: readyEv?.type || null, breakdown })
+        console.log(`cold#${i} (${sandboxId}): wall=${wake.elapsedMs}ms event=${readyEv?.type || 'none'} breakdown=${JSON.stringify(breakdown)}`)
       } finally {
-        await gwFetch(opts, cookie, `${prefix}/_ac/api/sleep`, { method: 'POST' }).catch(() => {})
-        await gwFetch(opts, cookie, `/_ac/api/workspaces/${encodeURIComponent(wsId)}`, { method: 'DELETE' }).catch(() => {})
+        await gwFetch(opts, cookie, paths.sleep, { method: 'POST' }).catch(() => {})
+        await gwFetch(opts, cookie, `/_ac/api/sandboxes/${encodeURIComponent(sandboxId)}`, { method: 'DELETE' }).catch(() => {})
       }
     }
     printStatsTable(`Pure Cold-Start Breakdown (${opts.profile})`, stageBuckets)
@@ -468,27 +477,27 @@ async function runGatewayMode(opts) {
   }
 
   // Default: wake-cycle (wake -> hot probe -> sleep)
-  const prefix = wsPrefix(opts.workspace)
+  const paths = sandboxPaths(opts.sandboxId)
   if (opts.sleepFirst) {
-    const sl = await gwFetch(opts, cookie, `${prefix}/_ac/api/sleep`, { method: 'POST' })
+    const sl = await gwFetch(opts, cookie, paths.sleep, { method: 'POST' })
     console.log(`[gateway] initial sleep: status=${sl.status} wall=${sl.elapsedMs}ms state=${sl.json?.state}`)
   }
 
   for (let i = 1; i <= opts.runs; i++) {
-    const beforeState = await gwFetch(opts, cookie, `${prefix}/_ac/api/state`)
+    const beforeState = await gwFetch(opts, cookie, paths.state)
     const prevSandboxState = beforeState.json?.sandbox?.state || 'unknown'
     const lastEvAt = beforeState.json?.events?.[0]?.at ?? 0
 
-    const wake = await gwFetch(opts, cookie, `${prefix}/_ac/api/wake`, { method: 'POST' })
-    const afterWake = await gwFetch(opts, cookie, `${prefix}/_ac/api/state`)
+    const wake = await gwFetch(opts, cookie, paths.wake, { method: 'POST' })
+    const afterWake = await gwFetch(opts, cookie, paths.state)
     const newEvents = (afterWake.json?.events || []).filter((e) => e.at > lastEvAt)
     const readyEv = newEvents.find((e) => e.type === 'dsh-ready' || e.type === 'sandbox-resumed')
     const wakeKind = readyEv?.type === 'sandbox-resumed' ? 'resume' : 'cold'
     const wakeBreakdown = readyEv?.elapsedMs || {}
 
-    const hotRoot = await gwFetch(opts, cookie, `${prefix}/`)
-    const sleep = await gwFetch(opts, cookie, `${prefix}/_ac/api/sleep`, { method: 'POST' })
-    const afterSleep = await gwFetch(opts, cookie, `${prefix}/_ac/api/state`)
+    const hotRoot = await gwFetch(opts, cookie, paths.root)
+    const sleep = await gwFetch(opts, cookie, paths.sleep, { method: 'POST' })
+    const afterSleep = await gwFetch(opts, cookie, paths.state)
     const pauseEv = (afterSleep.json?.events || []).find((e) => e.at > lastEvAt && e.type === 'sandbox-paused')
 
     recordStage(`${wakeKind}.wallMs`, wake.elapsedMs)

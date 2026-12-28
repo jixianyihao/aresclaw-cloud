@@ -1,117 +1,86 @@
 import type { UserGovernanceStore } from '../agent/governance.js'
 import type { PoolLifecycleObserver } from './pool-types.js'
 
-/**
- * Decoupled lifecycle observer that mirrors sandbox state transitions, runtime duration,
- * project changes, activity timestamps, and S3 asset metrics into `UserGovernanceStore`.
- * Any failure is swallowed so non-critical telemetry never disrupts sandbox availability.
- */
+type EventOf<K extends keyof PoolLifecycleObserver> = Parameters<NonNullable<PoolLifecycleObserver[K]>>[0]
+
+/** Lifecycle writes own the binding and state. The observer only records metrics
+ * except in single-sandbox mode, where there is no lifecycle store. */
 export class GovernanceObserver implements PoolLifecycleObserver {
-  constructor(private readonly governance: UserGovernanceStore) {}
+  constructor(
+    private readonly governance: UserGovernanceStore,
+    private readonly managed: boolean,
+  ) {}
 
-  async onStarted(info: Parameters<NonNullable<PoolLifecycleObserver['onStarted']>>[0]): Promise<void> {
-    await this.governance.syncSandboxRuntime(info.user, {
-      profileCode: info.profile?.code ?? info.handle.profileCode ?? 'standard',
-      sandboxId: info.handle.id,
-      cubeSandboxId: info.handle.cubeSandboxId ?? null,
-      templateId: info.handle.meta?.cubeTemplate ? String(info.handle.meta.cubeTemplate) : null,
-      sandboxState: 'running',
-      cpuMcpu: info.profile?.defaultCpuMcpu ?? 1000,
-      memMb: info.profile?.defaultMemMb ?? 2048,
-      leaseEpoch: info.leaseEpoch,
-      lastActiveAt: info.at,
-      pausedAt: null,
-      lastBootMs: info.bootMs,
-      bootIncrement: 1,
-      lastError: null,
-    }).catch(() => {})
+  onStarted(info: EventOf<'onStarted'>) {
+    return this.start(info, true)
   }
 
-  async onResumed(info: Parameters<NonNullable<PoolLifecycleObserver['onResumed']>>[0]): Promise<void> {
-    await this.governance.syncSandboxRuntime(info.user, {
-      profileCode: info.profile?.code ?? info.handle.profileCode ?? 'standard',
-      sandboxId: info.handle.id,
-      cubeSandboxId: info.handle.cubeSandboxId ?? null,
-      ...(info.profile ? { cpuMcpu: info.profile.defaultCpuMcpu, memMb: info.profile.defaultMemMb } : {}),
-      sandboxState: 'running',
-      lastActiveAt: info.at,
-      pausedAt: null,
-      ...(info.bootMs !== undefined ? { lastBootMs: info.bootMs } : {}),
-      ...(info.countBoot ? { bootIncrement: 1 } : {}),
-      lastError: null,
-    }).catch(() => {})
+  onResumed(info: EventOf<'onResumed'>) {
+    return this.start(info, info.countBoot)
   }
 
-  async onSynced(info: Parameters<NonNullable<PoolLifecycleObserver['onSynced']>>[0]): Promise<void> {
-    const sessionsBytes = (info.manifest.sessionBlobs ?? []).reduce(
+  private async start(info: EventOf<'onStarted'> | EventOf<'onResumed'>, countBoot: boolean) {
+    const { user, sandboxId, handle, profile } = info
+    if (!this.managed && user === sandboxId) {
+      await this.governance.catalog.startDefault(user, {
+        profileCode: profile?.code ?? handle.profileCode ?? 'standard',
+        cubeSandboxId: handle.cubeSandboxId ?? null,
+        templateId: handle.meta?.cubeTemplate ? String(handle.meta.cubeTemplate) : null,
+        at: info.at,
+      })
+    }
+    await this.governance.catalog.recordStart(user, sandboxId, {
+      countBoot, bootMs: info.bootMs,
+      cpuMcpu: this.managed ? undefined : profile?.defaultCpuMcpu,
+      memMb: this.managed ? undefined : profile?.defaultMemMb,
+    })
+  }
+
+  onSynced(info: EventOf<'onSynced'>) {
+    const { manifest, index } = info
+    const sessionsBytes = (manifest.sessionBlobs ?? []).reduce(
       (total, blob) => total + blob.bytes,
-      info.manifest.dshStateBlob.bytes,
+      manifest.dshStateBlob.bytes,
     )
-    await this.governance.recordSyncMetrics(info.user, {
-      projectId: info.workspaceId,
-      projectName: info.projectName,
-      s3RepoPrefix: info.workspaceId === info.user
-        ? `users/${info.user}`
-        : `users/${info.user}/workspaces/${info.workspaceId}`,
-      lastSnapshotId: info.guestSnapshot ?? null,
-      mountState: 'mounted',
-      fileCount: info.index?.files.length ?? 0,
-      projectS3Bytes: info.manifest.workspaceBlob.bytes,
+    // Guest backups publish a placeholder archive. Its size is not a Restic usage measurement.
+    return this.governance.catalog.recordSyncMetrics(info.user, info.sandboxId, {
+      fileCount: info.guestSnapshot ? null : (index?.files.length ?? null),
+      filesS3Bytes: info.guestSnapshot ? null : manifest.workspaceBlob.bytes,
       oversizedSkippedCount: info.oversizedSkippedCount,
-      sessionCount: info.index?.sessions.length ?? 0,
+      sessionCount: index?.sessions.length ?? null,
       sessionsS3Bytes: sessionsBytes,
-      revision: info.manifest.revision,
+      revision: manifest.revision,
       syncedAt: info.syncedAt,
-    }).catch(() => {})
-    if (info.nextWakeAt !== undefined) {
-      await this.governance.syncSandboxRuntime(info.user, { nextWakeAt: info.nextWakeAt }).catch(() => {})
+      nextWakeAt: info.nextWakeAt ?? null,
+    })
+  }
+
+  async onPaused(info: EventOf<'onPaused'>) {
+    if (!this.managed && info.user === info.sandboxId) {
+      await this.governance.catalog.stopDefault(info.user, 'paused', info.at)
+    }
+    await this.governance.catalog.recordStop(info.user, info.sandboxId, info.runtimeSec)
+  }
+
+  async onStopped(info: EventOf<'onStopped'>) {
+    const { user, sandboxId } = info
+    if (!this.managed && user === sandboxId) {
+      await this.governance.catalog.stopDefault(user, 'terminated', info.at)
+    }
+    await this.governance.catalog.recordStop(user, sandboxId, info.runtimeSec)
+    if (info.reason === 'lost') {
+      await this.governance.catalog.recordError(user, sandboxId, 'sandbox-lost', info.at)
     }
   }
 
-  async onPaused(info: Parameters<NonNullable<PoolLifecycleObserver['onPaused']>>[0]): Promise<void> {
-    await this.governance.syncSandboxRuntime(info.user, {
-      sandboxState: 'paused',
-      pausedAt: info.at,
-      addRuntimeSec: info.runtimeSec,
-    }).catch(() => {})
-  }
-
-  async onStopped(info: Parameters<NonNullable<PoolLifecycleObserver['onStopped']>>[0]): Promise<void> {
-    await this.governance.syncSandboxRuntime(info.user, {
-      sandboxState: 'stopped',
-      sandboxId: null,
-      cubeSandboxId: null,
-      pausedAt: null,
-      ...(info.runtimeSec > 0 ? { addRuntimeSec: info.runtimeSec } : {}),
-      ...(info.reason === 'lost' ? { lastError: 'sandbox-lost', lastErrorAt: info.at } : {}),
-    }).catch(() => {})
-  }
-
-  async onError(info: Parameters<NonNullable<PoolLifecycleObserver['onError']>>[0]): Promise<void> {
-    await this.governance.syncSandboxRuntime(info.user, {
-      ...(info.state ? { sandboxState: info.state } : {}),
-      ...(info.state === 'stopped' ? { sandboxId: null, cubeSandboxId: null } : {}),
-      lastError: info.error.slice(0, 200),
-      lastErrorAt: info.at,
-    }).catch(() => {})
-  }
-
-  async onProjectCreated(info: { user: string; workspaceId: string; name: string }): Promise<void> {
-    await this.governance.recordSyncMetrics(info.user, {
-      projectId: info.workspaceId,
-      projectName: info.name,
-      s3RepoPrefix: `users/${info.user}/workspaces/${info.workspaceId}`,
-      mountState: 'cloud_only',
-    }).catch(() => {})
-  }
-
-  async onProjectDeleted(info: { user: string; workspaceId: string }): Promise<void> {
-    await this.governance.deleteProjectRecord(info.user, info.workspaceId).catch(() => {})
-  }
-
-  async onActivityFlushed(userActivity: Map<string, number>): Promise<void> {
-    if (userActivity.size > 0) {
-      await this.governance.touchActivities(userActivity).catch(() => {})
+  async onError(info: EventOf<'onError'>) {
+    if (!this.managed && info.user === info.sandboxId && info.state) {
+      await this.governance.catalog.stopDefault(info.user, info.state === 'paused' ? 'paused' : 'terminated', info.at)
     }
+    await this.governance.catalog.recordError(info.user, info.sandboxId, info.error, info.at)
+  }
+
+  async onActivityFlushed(userActivity: Map<string, number>) {
+    if (!this.managed) await this.governance.catalog.touchDefaults(userActivity)
   }
 }

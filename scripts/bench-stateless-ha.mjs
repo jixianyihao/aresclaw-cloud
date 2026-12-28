@@ -9,7 +9,7 @@
  * Usage:
  *   node --import tsx scripts/bench-stateless-ha.mjs [--users 30] [--rounds 10]
  */
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
@@ -17,7 +17,7 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Environments, openDatabase, SandboxKeys } from '../src/agent/db.js'
-import { Workspaces } from '../src/agent/workspaces.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SecretBox } from '../src/auth/seal.js'
 import { SessionStore } from '../src/auth/sessions.js'
@@ -110,8 +110,8 @@ function startLocalRespRedis() {
 async function main() {
   const dir = await mkdtemp(join(tmpdir(), 'ares-bench-ha-'))
   const db = await openDatabase(dir)
-  const workspaces = new Workspaces(db)
-  await workspaces.ensure()
+  const sandboxes = new Sandboxes(db)
+  await sandboxes.ensure()
   const box = new SecretBox(stateKey)
   const keys = new SandboxKeys(db, box)
   const resumeStore = new ResumeStore(db, box)
@@ -146,20 +146,18 @@ async function main() {
   for (const user of users) {
     accounts.add(user, '0'.repeat(64))
     const cubeId = `cube-${user}`
-    const sandboxId = createHash('sha256').update(cubeId).digest('hex').slice(0, 12)
-    await keys.record({ sandboxId, account: user, provider: 'cubesandbox', cubeSandboxId: cubeId, envdToken: 'envd-' + user })
-    await resumeStore.saveRunning(user, sandboxId, {
+    await keys.record({ sandboxId: user, account: user, provider: 'cubesandbox', cubeSandboxId: cubeId, envdToken: 'envd-' + user })
+    await resumeStore.saveRunning(user, cubeId, {
       cubeId, template: 'dsh-standard', traffic: 'traffic-' + user, createdAt: Date.now(), dshPid: 100, launchPath: '/?token=tok',
     })
     const env = await new Environments(db, 30_000).acquire(user)
-    const claimed = await workspaces.claim(user, env.holder)
-    await workspaces.update(user, claimed.leaseEpoch, {
+    const claimed = await sandboxes.claim(user, env.holder)
+    await sandboxes.update(user, claimed.leaseEpoch, {
       state: 'running',
-      sandboxId,
       cubeSandboxId: cubeId,
       templateId: 'dsh-standard',
-      trafficTokenEnc: box.seal('traffic-' + user, `traffic:${user}:${sandboxId}`),
-      dshCookieEnc: box.seal(`dsh=${user}`, `dsh:${user}:${sandboxId}`),
+      trafficTokenEnc: box.seal('traffic-' + user, `traffic:${user}:${cubeId}`),
+      dshCookieEnc: box.seal(`dsh=${user}`, `dsh:${user}:${cubeId}`),
     })
     await env.release()
   }
@@ -183,7 +181,7 @@ async function main() {
     const lifecycle = new GatewayLifecycle()
     const runtime = new CubeSandboxRuntime(config.cube, 180_000, config.guestDir, undefined, keys, resumeStore)
     const pool = new AccountSandboxPool({
-      workspaces, cache, sealBox: box, runtime, storage,
+      sandboxes, cache, sealBox: box, runtime, storage,
       getUserSessionState: (u) => sessions.getUserState(u),
       idleTimeoutMs: 600_000, syncIntervalMs: 0, renewIntervalMs: 60_000,
       native: { environments: new Environments(db, 30_000), enabled: (u) => accounts.has(u), earlyMs: 1000, batchSize: 10 },
@@ -249,9 +247,9 @@ async function main() {
         headers: { cookie: cookies.get(user), origin, 'content-type': 'application/json' },
         body: JSON.stringify({ round, user }),
       })
-      await res.arrayBuffer()
+      const body = await res.text()
       latencies.push(performance.now() - t0)
-      if (res.status === 200) status200++
+      if (res.status === 200 && JSON.parse(body).id === `cube-${user}`) status200++
       else if (res.status === 503) status503++
       else otherErrors++
     }))

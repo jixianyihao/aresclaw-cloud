@@ -63,7 +63,7 @@ describe('AccountSandboxPool', () => {
       provider: 'cubesandbox',
       async create(user) {
         return {
-          id: 'vm-' + launches, user, provider: 'cubesandbox', cubeSandboxId: 'cube-' + launches,
+          id: 'cube-' + launches, user, provider: 'cubesandbox', cubeSandboxId: 'cube-' + launches,
           serviceUrl: fake.url, serviceToken: 'fixture', createdAt: now, renewedAt: now,
           workDir: '/workspace/project', dshHome: '/home/user/.dsh-cloud',
         }
@@ -182,7 +182,7 @@ describe('AccountSandboxPool', () => {
       const runtime: Omit<SandboxRuntime, 'control'> = {
         provider: 'local',
         async create(user, options) {
-          assert.equal(options.deferStart, created > 0, 'Only restored workspaces defer DSH startup')
+          assert.equal(options.deferStart, created > 0, 'Only restored sandboxes defer DSH startup')
           created++
           return {
             id: `sb-${created}`,

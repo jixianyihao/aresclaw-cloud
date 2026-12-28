@@ -1,11 +1,11 @@
 import type { IncomingMessage } from 'node:http'
-import { lifecycleTiming, modeOf, policyForMode, type WorkspacePolicy } from '../runtime/lifecycle-policy.js'
+import { lifecycleTiming, modeOf, policyForMode, type SandboxPolicy } from '../runtime/lifecycle-policy.js'
 
-type CurrentPolicy = WorkspacePolicy & { version: number }
+type CurrentPolicy = SandboxPolicy & { version: number }
 
-export interface WorkspacePolicyService {
-  getWorkspacePolicy(user: string, workspaceId?: string): Promise<CurrentPolicy | null>
-  setWorkspacePolicy(user: string, policy: WorkspacePolicy, expectedVersion: number, workspaceId?: string): Promise<CurrentPolicy>
+export interface SandboxPolicyService {
+  getSandboxPolicy(user: string, sandboxId?: string): Promise<CurrentPolicy | null>
+  setSandboxPolicy(user: string, policy: SandboxPolicy, expectedVersion: number, sandboxId?: string): Promise<CurrentPolicy>
 }
 
 function view(policy: CurrentPolicy) {
@@ -35,14 +35,14 @@ function failure(status: number, error: string) {
 }
 
 // Dispatch only after the portal's session and same-origin checks.
-export async function handleWorkspacePolicy(
+export async function handleSandboxPolicy(
   req: IncomingMessage,
   user: string,
-  service: WorkspacePolicyService,
-  workspaceId = user,
+  service: SandboxPolicyService,
+  sandboxId = user,
 ) {
-  const current = await service.getWorkspacePolicy(user, workspaceId)
-  if (!current) return failure(404, 'workspace-policy-disabled')
+  const current = await service.getSandboxPolicy(user, sandboxId)
+  if (!current) return failure(404, 'sandbox-policy-disabled')
   if (req.method === 'GET') return { status: 200, body: view(current) }
   if (req.method !== 'POST') return failure(405, 'method-not-allowed')
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
@@ -65,19 +65,19 @@ export async function handleWorkspacePolicy(
     return failure(400, 'invalid-json')
   }
   const change = parseChange(input, current)
-  if (!change) return failure(400, 'invalid-workspace-policy')
+  if (!change) return failure(400, 'invalid-sandbox-policy')
   const { policy, expectedVersion, confirmDataLoss } = change
-  if (current.version !== expectedVersion) return failure(409, 'workspace-policy-conflict')
+  if (current.version !== expectedVersion) return failure(409, 'sandbox-policy-conflict')
   if (policy.idlePolicy === 'kill' && !policy.backupEnabled && !confirmDataLoss) {
     return failure(409, 'confirm-data-loss')
   }
   try {
-    const saved = await service.setWorkspacePolicy(user, policy, expectedVersion, workspaceId)
+    const saved = await service.setSandboxPolicy(user, policy, expectedVersion, sandboxId)
     return { status: 200, body: view(saved) }
   } catch (error) {
-    if (error instanceof Error && error.message === 'workspace-policy-immutable') return failure(403, error.message)
-    if (error instanceof Error && error.message === 'workspace-backup-unavailable') return failure(503, error.message)
-    if (error instanceof Error && ['workspace-policy-conflict', 'workspace-busy'].includes(error.message)) {
+    if (error instanceof Error && error.message === 'sandbox-policy-immutable') return failure(403, error.message)
+    if (error instanceof Error && error.message === 'sandbox-backup-unavailable') return failure(503, error.message)
+    if (error instanceof Error && ['sandbox-policy-conflict', 'sandbox-busy'].includes(error.message)) {
       return failure(409, error.message)
     }
     throw error

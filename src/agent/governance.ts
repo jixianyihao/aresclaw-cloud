@@ -6,12 +6,7 @@ import {
   type EffectiveUserPolicy,
   type PolicyAuditLog,
   type PolicyTier,
-  type SandboxRuntimePatch,
-  type SandboxState,
-  type SyncMetricsInput,
   type UserPolicyOverride,
-  type UserProjectRecord,
-  type UserSandboxRecord,
 } from './governance-schema.js'
 import { PolicyStore } from './policy-store.js'
 import { SandboxCatalog } from './sandbox-catalog.js'
@@ -22,7 +17,7 @@ export { SandboxCatalog } from './sandbox-catalog.js'
 
 /**
  * Thin facade composing `PolicyStore` (tier/user cooldown & quota rules + audit)
- * and `SandboxCatalog` (per-user sandbox profiles, projects, S3 accounting, overview).
+ * and `SandboxCatalog` (per-sandbox metrics and aggregate storage usage).
  */
 export class UserGovernanceStore {
   private ready?: Promise<void>
@@ -48,18 +43,12 @@ export class UserGovernanceStore {
     return this.policies.upsertTier(input, actor)
   }
   getUserPolicy(ownerSub: string): Promise<UserPolicyOverride | null> { return this.policies.getUserPolicy(ownerSub) }
-  async upsertUserPolicy(
+  upsertUserPolicy(
     ownerSub: string,
     patch: Partial<Omit<UserPolicyOverride, 'ownerSub' | 'updatedAt' | 'updatedBy'>>,
     actor = 'admin',
   ): Promise<UserPolicyOverride> {
-    const saved = await this.policies.upsertUserPolicy(ownerSub, patch, actor)
-    await this.catalog.syncSandboxRuntime(ownerSub, {
-      ...(saved.department !== null ? { department: saved.department } : {}),
-      ...(saved.tierCode !== null ? { tierCode: saved.tierCode } : {}),
-      ...(saved.profileCode !== null ? { profileCode: saved.profileCode } : {}),
-    })
-    return saved
+    return this.policies.upsertUserPolicy(ownerSub, patch, actor)
   }
   deleteUserPolicy(ownerSub: string, actor = 'admin'): Promise<boolean> {
     return this.policies.deleteUserPolicy(ownerSub, actor)
@@ -71,53 +60,32 @@ export class UserGovernanceStore {
     return this.policies.listAuditLogs(targetType, targetId, limit)
   }
 
-  getUserSandbox(ownerSub: string): Promise<UserSandboxRecord | null> { return this.catalog.getUserSandbox(ownerSub) }
-  syncSandboxRuntime(ownerSub: string, patch: SandboxRuntimePatch): Promise<UserSandboxRecord> {
-    return this.catalog.syncSandboxRuntime(ownerSub, patch)
+  recordArtifactDelta(ownerSub: string, sandboxId: string, delta: { countDelta: number; bytesDelta: number }) {
+    return this.catalog.recordArtifactDelta(ownerSub, sandboxId, delta)
   }
-  touchActivities(activity: Map<string, number>): Promise<void> { return this.catalog.touchActivities(activity) }
-  recordSyncMetrics(ownerSub: string, input: SyncMetricsInput): Promise<UserSandboxRecord> {
-    return this.catalog.recordSyncMetrics(ownerSub, input)
-  }
-  deleteProjectRecord(ownerSub: string, projectId: string): Promise<UserSandboxRecord> {
-    return this.catalog.deleteProjectRecord(ownerSub, projectId)
-  }
-  recordArtifactDelta(ownerSub: string, delta: { countDelta: number; bytesDelta: number }): Promise<UserSandboxRecord> {
-    return this.catalog.recordArtifactDelta(ownerSub, delta)
-  }
-  listProjects(ownerSub: string): Promise<UserProjectRecord[]> { return this.catalog.listProjects(ownerSub) }
-  listSandboxes(filter?: {
-    state?: SandboxState
-    tierCode?: string
-    profileCode?: string
-    department?: string
-    sortBy?: 's3_total_bytes' | 'last_active_at' | 'boot_count'
-    limit?: number
-    offset?: number
-  }): Promise<UserSandboxRecord[]> {
+  listSandboxes(filter?: Parameters<SandboxCatalog['listSandboxes']>[0]) {
     return this.catalog.listSandboxes(filter)
   }
   clusterOverview(): Promise<ClusterOverview> { return this.catalog.clusterOverview() }
 
   async getUserSandboxSummary(ownerSub: string, profile?: Partial<SandboxProfile>) {
-    await this.ensure()
-    const [sandbox, policy, projects] = await Promise.all([
-      this.catalog.getUserSandbox(ownerSub),
+    const [records, policy, legacyBytes] = await Promise.all([
+      this.catalog.listForOwner(ownerSub),
       this.policies.resolveEffectivePolicy(ownerSub, profile),
-      this.catalog.listProjects(ownerSub),
+      this.catalog.legacyArtifactBytes(ownerSub),
     ])
-    const s3Used = sandbox?.s3TotalBytes ?? 0
-    const quotaPct = policy.s3QuotaBytes > 0 ? +((s3Used / policy.s3QuotaBytes) * 100).toFixed(1) : 0
+    const sandboxes = records.map(({ cube_sandbox_id: _private, ...sandbox }) => sandbox)
+    const filesBytes = sandboxes.reduce((total, s) => total + s.filesS3Bytes, 0)
+    const sessionsBytes = sandboxes.reduce((total, s) => total + s.sessionsS3Bytes, 0)
+    const artifactsBytes = sandboxes.reduce((total, s) => total + s.artifactsS3Bytes, legacyBytes)
+    const totalBytes = filesBytes + sessionsBytes + artifactsBytes
+    const quotaPct = policy.s3QuotaBytes > 0 ? +((totalBytes / policy.s3QuotaBytes) * 100).toFixed(1) : 0
     return {
       ownerSub,
-      sandbox,
+      sandboxes,
       policy,
-      projects,
       storage: {
-        projectsBytes: sandbox?.projectsS3Bytes ?? 0,
-        sessionsBytes: sandbox?.sessionsS3Bytes ?? 0,
-        artifactsBytes: sandbox?.artifactsS3Bytes ?? 0,
-        totalBytes: s3Used,
+        filesBytes, sessionsBytes, artifactsBytes, totalBytes,
         quotaBytes: policy.s3QuotaBytes,
         quotaPct,
         warning: quotaPct >= 80,

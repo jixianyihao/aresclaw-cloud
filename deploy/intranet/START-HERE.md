@@ -13,6 +13,8 @@
 
 两条路径使用 [两个逻辑库](sql/README.md)，无需预先导入 SQL 快照。内网模型和业务插件由 [DSH 模板](template/README.md) 提供。
 
+**已有站点升级**　从 006 或更早的库结构升级时，先按[沙盒迁移说明](sql/README.md#保留已有沙盒和会话)备份并停写。开发脚本的 `control` 和 `gateway` 都会自动执行数据库迁移。
+
 ## 1　先准备机器和地址
 
 - 管理机使用 Linux x86_64、Bash、Python 3.9+、PyYAML、kubectl、Docker BuildKit、tar 和 sha256sum，skopeo 可选。检查 `assets/helm-linux-amd64.tar.gz`、`cube/chart/` 和 `source/aresclaw-cloud/deploy/cubesandbox/` 已就位。模板使用 Node 24 和 `template/package-lock.json` 锁定的 DSH。

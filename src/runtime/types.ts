@@ -7,8 +7,8 @@ export interface SandboxCreateOptions {
   ttlMs?: number
   /** Explicit CubeSandbox template ID/alias selected from a SandboxProfile. */
   template?: string
-  /** Multi-project workspace ID (defaults to user for single/default workspace). */
-  workspaceId?: string
+  /** Stable business sandbox ID. Defaults to the owner's account. */
+  sandboxId?: string
   /** Applied SandboxProfile code (e.g. standard | developer | batch). */
   profileCode?: string
   /** Whether user-level profile/ & installed plugins are persisted/restored. */
@@ -30,14 +30,14 @@ export interface SandboxCreateOptions {
 export interface SandboxHandle {
   id: string
   user: string
-  workspaceId?: string
+  sandboxId?: string
   profileCode?: string
   profilePersist?: boolean
   allowSkillInstall?: boolean
   provider: SandboxProvider
   serviceUrl: string
   serviceToken: string
-  /** Internal CubeProxy route. Only id (a digest) may appear in portal responses. */
+  /** Native CubeSandbox routing ID. Never expose the runtime handle as the business ID. */
   cubeSandboxId?: string
   workDir: string
   dshHome: string

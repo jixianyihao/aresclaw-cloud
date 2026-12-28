@@ -124,11 +124,12 @@ export class GuestBackup {
     snapshotId?: string,
     profilePersist = handle.profilePersist,
   ) {
-    const workspaceId = handle.workspaceId ?? handle.user
+    const sandboxId = handle.sandboxId ?? handle.user
     const key = await this.keys.getActive(handle.id)
     if (!key?.envd_token || key.revoked_ms !== null || !handle.cubeSandboxId || !handle.serviceToken ||
-        handle.provider !== 'cubesandbox' || key.provider !== handle.provider || key.sandbox_id !== handle.id ||
-        (key.account !== handle.user && key.account !== workspaceId) || key.cube_sandbox_id !== handle.cubeSandboxId ||
+        handle.provider !== 'cubesandbox' || key.provider !== handle.provider || handle.id !== handle.cubeSandboxId ||
+        (key.sandbox_id != null && key.sandbox_id !== sandboxId) ||
+        (key.account !== handle.user && key.account !== sandboxId) || key.cube_sandbox_id !== handle.cubeSandboxId ||
         handle.serviceUrl !== new URL(this.env.CUBE_PROXY_URL || 'http://ac-cube-proxy').origin ||
         !/^\d{1,19}$/.test(String(epoch)) || (typeof epoch === 'number' && !Number.isSafeInteger(epoch))) {
       throw Error('Invalid backup sandbox binding')
@@ -138,9 +139,9 @@ export class GuestBackup {
     if (action !== 'stop' && !password) throw Error('RESTIC_PASSWORD is required')
     const repository = action === 'stop'
       ? undefined
-      : await issueResticRepository(handle.user, epoch, scope, this.env, workspaceId)
+      : await issueResticRepository(handle.user, epoch, scope, this.env, sandboxId)
     const jitterSec = action === 'start' || action === 'refresh'
-      ? createHash('sha256').update(workspaceId).digest()[0]! % 30
+      ? createHash('sha256').update(sandboxId).digest()[0]! % 30
       : undefined
     const input = JSON.stringify({
       action,
@@ -186,7 +187,7 @@ export class GuestBackup {
     if (typeof snapshotId !== 'string' || !snapshotPattern.test(snapshotId) ||
         typeof skippedLargeFiles !== 'number' || !Number.isSafeInteger(skippedLargeFiles) ||
         skippedLargeFiles < 0) throw Error('Invalid guest snapshot result')
-    if (skippedLargeFiles) console.warn('CUBE_BACKUP_SKIPPED_LARGE_FILES', handle.id, skippedLargeFiles)
+    if (skippedLargeFiles) console.warn('CUBE_BACKUP_SKIPPED_LARGE_FILES', handle.sandboxId ?? handle.user, skippedLargeFiles)
     return { snapshotId, skippedLargeFiles }
   }
 

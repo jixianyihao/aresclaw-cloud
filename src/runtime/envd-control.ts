@@ -248,7 +248,7 @@ ARES_ARCHIVE`
     return tryUploadUserState(
       this.instance(handle).sandbox, action => this.execute(handle, action), handle.dshHome,
       this.maxArchiveBytes, storage, handle.user, version, sessionPersist, previous,
-      profilePersist, handle.workspaceId,
+      profilePersist, handle.sandboxId,
     )
   }
 

@@ -115,6 +115,10 @@ class Production(unittest.TestCase):
         self.assertIn("pg_advisory_xact_lock", sql)
         self.assertIn("ac_sandbox_jobs", sql)
         self.assertIn("allow_skill_install", sql)
+        self.assertLess(sql.index("007_sandboxes"), sql.index("008_instance_bindings"))
+        self.assertLess(sql.index("008_instance_bindings"), sql.index("FROM public.sandboxes LIMIT 0"))
+        self.assertIn("SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0", sql)
+        self.assertTrue(sql.strip().endswith("COMMIT;"))
         spec = job["spec"]["template"]["spec"]
         self.assertIn(self.site["postgresHost"], spec["containers"][0]["command"])
         self.assertNotIn("ac-pg-0", str(job))
