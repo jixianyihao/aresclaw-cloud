@@ -22,7 +22,7 @@
     },
     {
       "name": "网站功能 / 文件与工作区",
-      "description": "取回上次保存的文件可直接下载。读取正在编辑的文件时先唤醒沙盒。发给模型的附件在“发消息与选模型”中。"
+      "description": "在线文件方法使用 DSH 会话。访问其他沙盒时，沿用唤醒返回的入口路径或子域名。"
     },
     {
       "name": "网站功能 / 网页定时任务",
@@ -54637,13 +54637,13 @@
         "type": "apiKey",
         "in": "cookie",
         "name": "acaccess",
-        "description": "网页登录成功后由 Cookie 管理器自动保存。"
+        "description": "HTTP 本机回环环境或配置 Cookie 共享域的部署。"
       },
       "SecureWebSession": {
         "type": "apiKey",
         "in": "cookie",
         "name": "__Host-acaccess",
-        "description": "启用安全 Cookie 的 HTTPS 部署。"
+        "description": "HTTPS 且没有配置共享 Cookie 域。"
       }
     },
     "schemas": {

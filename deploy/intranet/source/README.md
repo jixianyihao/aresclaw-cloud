@@ -1,39 +1,51 @@
-# 离线开发与重建
+# 从已有源码重建
 
-从解压包根目录执行。`source/aresclaw-cloud/` 是交付源码快照，包括 [接口目录](aresclaw-cloud/docs/api/index.html) 和 [架构方案](aresclaw-cloud/docs/final-architecture-plan.md)。原仓库的 HANDOFF、WSL 清单和本地模型示例保留作历史参考。内网部署以 [V2 安装说明](../START-HERE.md) 和包根 `site.env` 为准。
+以下命令从部署目录根运行。先确认 `assets/node-v24.22.3-linux-x64.tar.gz` 与 `assets/npm-linux-x64.tgz` 可用。管理机使用 Linux x86_64 glibc、GNU tar、Bash，预留数 GiB 可执行临时空间。测试需要本机回环端口。
 
-## 取回完整开发分支
+## 选择源码
+
+[从 Git 构建](../FROM-GIT.md) 时，`source/aresclaw-cloud` 指向工作仓库。离线包提供该目录时可直接使用其源码快照。
 
 ```bash
+src=source/aresclaw-cloud
+test -s "$src/tsconfig.json"
+```
+
+如果包内还提供 Git bundle，先检查包含的分支，再克隆到独立可写目录。以下示例适用于包含 `intranet/development` 的 bundle。克隆后的 origin 指向本地文件，按需换成内网仓库地址。
+
+```bash
+git bundle list-heads source/history/aresclaw.bundle
 git clone -b intranet/development source/history/aresclaw.bundle source/dev
-git -C source/dev status --short
-git -C source/dev log -1 --oneline
+src=source/dev
+git -C "$src" log -1 --oneline
 ```
 
-`intranet/development` 是独立封包快照，保留 `codex/enterprise-gateway` 历史。克隆后的 origin 指向本地 bundle。后续使用内网 Git 时将 origin 换为内网仓库地址。不要提交 site.env、账号绑定文件、Secret 或插件密钥。
-
-## 从源码重建网关和 DSH
-
-管理机使用 Linux x86_64 glibc、GNU tar 和 Bash。预留数 GiB 可执行临时空间。无须预装 Node 或接入 npm。脚本用自带 Node 24 和离线依赖缓存，在临时目录按 lockfile 运行 npm ci。测试会在本机回环地址临时监听。构建完成后在包根更新本地归档，不发布到仓库。
+## 重建交付物
 
 ```bash
-bash source/rebuild.sh source/dev all
+bash source/rebuild.sh "$src" all
 ```
 
-只改网关时将 `all` 换成 `gateway`，执行类型检查、编译和测试，生成 `gateway/app.tgz` 和 `assets/gateway-deps.tgz`。只更新模板依赖时用 `template`，生成 `assets/dsh-linux-amd64.tgz`。仅调整插件文件时可直接按 [模板说明](../template/README.md) 构建。重建后调整镜像标签，按 [网关说明](../gateway/README.md) 或模板说明发布。
+[重建脚本](rebuild.sh) 将源码复制到临时目录，使用归档中的 Node、npm 和缓存执行 `npm ci --offline`。按目标完成后替换部署目录中的对应文件，不推送镜像。
 
-部署脚本也在开发分支的 `deploy/intranet/`。改脚本时先把内网定制的 overlay 同步到开发目录再编辑。以下命令会覆盖包根同名脚本和 overlay，执行前先核对差异并备份。包根 `k8s/deploy.py` 读取 `source/aresclaw-cloud/deploy/cubesandbox/` 下的基础 YAML，因此若修改基础清单也要同步。
+| 目标 | 执行内容 | 输出 |
+| --- | --- | --- |
+| `gateway` | 网关、SDK 类型检查，编译、测试、生产依赖安装 | `gateway/app.tgz`、`assets/gateway-deps.tgz` |
+| `template` | 安装 DSH 生产依赖并读取版本 | `assets/dsh-linux-amd64.tgz` |
+| `all` | 以上两项 | 三份归档 |
+
+- 发布应用镜像见 [网关维护](../gateway/README.md)。更新 DSH、来宾备份助手或插件见 [模板构建](../template/README.md)。只重建网关不会更新现有沙盒内的 `ac-backupd`。
+- `source/rebuild.sh` 不更新部署脚本、`site.env`、CA 或 `template/overlay/`。升级时核对 `$src/deploy/intranet/` 与部署目录的差异，保留现场定制。开发安装器另从 `source/aresclaw-cloud/deploy/cubesandbox/` 读取基础清单。若用 `source/dev` 开发，保持两处脚本及清单版本一致。
+
+## 更新 npm 缓存
+
+**根目录或 `template/` 任一锁文件变更，都要重新生成 `npm-linux-x64.tgz`。旧包的校验通过只说明归档本身完整，不能保证包含新版本所需的依赖。**
+
+先在内网 npm 环境执行项目和 `template/` 的 `npm ci`，再从一个或多个 npm 缓存根目录（含 `_cacache`）生成新归档。若 `tools/bin/node` 尚未解压，先按 [从 Git 构建第 3 节](../FROM-GIT.md) 准备。
 
 ```bash
-cp -a source/dev/deploy/intranet/. ./
-cp -a source/dev/deploy/cubesandbox/. source/aresclaw-cloud/deploy/cubesandbox/
-python3 k8s/deploy.py check
+tools/bin/node source/make-cache.mjs "$src" assets/npm-next.tgz "$(npm config get cache)"
+sha256sum assets/npm-next.tgz
 ```
 
-## 变更依赖与更新接口目录
-
-锁文件不变时沿用原缓存。变更后从内网 npm 源补齐依赖，并保留标准 npm tarball URL 和 SHA512 的锁文件。用随包 Node 解压后的 `bin/node` 执行 `source/make-cache.mjs source/dev new-cache.tgz /path/to/npm-cache`，可追加多个已经有包的 npm 缓存根目录（包含 `_cacache`）。默认只读本机缓存，缺包会列出。脚本按锁文件筛选 Linux x64 glibc 依赖和校验内容。私有 URL 或自研包需按内网规则调整该工具或独立放入 overlay。备份原 `assets/npm-linux-x64.tgz` 后替换并重新离线验证。
-
-`scripts/refresh-gateway-api.py` 在开发仓库根目录更新现有 API 导出，修改路由时需同步维护导出逻辑。归档校验值对应首次解压的文件，定制后请另行留存版本及校验值。
-
-`source/CubeSandbox-0.9.1-rc1.tar.gz` 供排查上游实现。安装直接使用配套镜像和计算节点安装器。未打包上游全部 Go、Rust 构建工具链与依赖。
+工具要求输出文件尚不存在，并校验锁定的 npm 官方 tarball URL 与 SHA-512。内网镜像可通过内容摘要复用缓存。若锁文件使用私有 URL，需适配下载规则或通过 overlay 引入自有包。保留旧归档，确认新归档可用后再将其作为 `assets/npm-linux-x64.tgz` 重建。现场自定义内容及其校验记录只保存在内网。

@@ -1,30 +1,22 @@
-# AresClaw 内网开发环境 V2 安装与交接
+# 内网部署入口
 
-本文适用于单节点开发环境。采用外置 PostgreSQL、Redis Sentinel、S3 与独立双池的 Final v1.2 环境，请从[生产部署](production/README.md)进入，按[现场验收](acceptance/README.md)验证。
+架构采用混合部署。K8s 承载 AresClaw 网关和 CubeSandbox 控制面，独立 Linux x86_64 节点通过 KVM 运行 DSH 沙盒。计算节点无需加入 K8s。按环境选一条路径，分别使用独立命名空间。
 
-从 Git 拉取源码时先按 [内网构建说明](FROM-GIT.md) 准备好本地构建目录。已有完整离线包则直接从下方开始。
+| 环境 | 网关与控制面数据 | 沙盒与持久化 | 入口 |
+| --- | --- | --- | --- |
+| 单节点开发 | 单网关，集群内 PostgreSQL 15、Redis、MinIO。Redis 供 Cube 使用 | 默认沙盒，支持原生暂停和恢复。网关将工作目录和 DSH 状态分别打包到 S3 | 本文第 1 至 5 节 |
+| 生产 | 网关 3 副本、备份代理 2 副本，外置 PostgreSQL 15、Redis Sentinel、HTTPS S3 | 多沙盒、业务模板、Restic 来宾备份、DSH 会话归档、交互与 SDK 批处理分池 | [生产部署](production/README.md) 和 [现场验收](acceptance/README.md) |
 
-按现有 K8s 集群加独立 Linux x86_64 计算机准备。目标为一套全新的开发环境。所有命令按顺序从解压后的包根目录执行。无需从 GitHub 取代码，也无需在内网访问公网 npm 或镜像仓库。
+**从 Git 拉取并在内网编译**　先按 [从 Git 构建](FROM-GIT.md) 准备部署目录和镜像。开发环境回到第 1 节完成现场检查，镜像已发布可跳过第 2 节。生产环境按独立部署入口继续。
 
-| 位置 | 内容 |
-| --- | --- |
-| K8s | AresClaw 网站及网关、CubeSandbox v0.9.1-rc1 控制面、CubeOps 与 WebUI、PostgreSQL 15、Redis、MinIO |
-| Linux 计算机 | KVM、XFS、Cubelet、CubeEgress、ops-agent，直接连接内网控制面，无需 WSL 或加入 K8s |
-| 沙盒 | 内网镜像生成 `ac-dsh-warm` 模板，Node 24.22.3 和 DeepSeek Harness 0.3.0-rc.3。[DSH 插件入口](template/README.md) 由内网团队接入，网关不管理模型 |
-| 源码 | [开发交接与 Git 历史](source/README.md) · [离线接口目录](source/aresclaw-cloud/docs/api/index.html) · [Final v1.2](source/aresclaw-cloud/docs/final-architecture-plan.md) |
+**已有离线包**　从解压后的根目录执行，先运行 `sha256sum -c SHA256SUMS --quiet`，再复制 `cp site.env.example site.env`。按 [离线重建](source/README.md) 核对源码、缓存和镜像是否属于同一版本。旧离线包不能代表当前 Git 提交，锁文件发生变化后需重建 npm 缓存。
 
-原仓库里的 `HANDOFF.md` 和 `wsl-*.sh` 记录旧机操作，不要在内网照搬。包内没有原站账号、会话、模型密钥、数据库备份、对象存储数据或 VM 快照。[业务库建表 SQL](sql/aresclaw.sql) 含 `business_templates`（含 `code` 和 `visible`），[CubeSandbox 库建表 SQL](sql/aresclaw_cube.sql) 含全部控制面表。两份脚本仅包含结构，供对应空库使用 PostgreSQL 15.20 的 `psql` 手动导入，安装时不会自动执行。首次部署由脚本迁移业务库，控制面自行建表。参见 [两库升级与业务模板选择](sql/README.md)。
+两条路径使用 [两个逻辑库](sql/README.md)，无需预先导入 SQL 快照。内网模型和业务插件由 [DSH 模板](template/README.md) 提供。
 
 ## 1　先准备机器和地址
 
-- 管理机使用 Linux x86_64、Bash、Python 3.9+、kubectl、Docker BuildKit、tar、sha256sum，skopeo 可选。已附 Helm 3.19、PyYAML、网关编译产物和运行依赖、DSH 依赖与 13 个 OCI 镜像，CubeEgress 另附 Docker 归档。已附 Linux x64 glibc 的 Node 24、npm 离线缓存及 CubeSandbox 源码快照。锁定版本可离线重建。临时目录应有执行权限和足够空间。
-- K8s 需能调度 amd64 Pod，有支持动态分配 RWO 卷的 StorageClass。使用独立命名空间，组件按单副本配置。PG、MinIO、Redis 和网关分别申请 10、32、2、2 GiB，模板中心另需临时空间。计算机需有可用的 `/dev/kvm` 和位于 XFS 上的 `/data/cubelet`。各机时钟同步。
-- 源码中的本地端口转发仅供接手调试。这里不修改原集群、不迁移现有数据盘，计算节点预检和配置生成都不格式化磁盘。
-
-```bash
-sha256sum -c SHA256SUMS --quiet
-cp site.env.example site.env
-```
+- 管理机使用 Linux x86_64、Bash、Python 3.9+、PyYAML、kubectl、Docker BuildKit、tar 和 sha256sum，skopeo 可选。检查 `assets/helm-linux-amd64.tar.gz`、`cube/chart/` 和 `source/aresclaw-cloud/deploy/cubesandbox/` 已就位。模板使用 Node 24 和 `template/package-lock.json` 锁定的 DSH。
+- K8s 需能调度 amd64 Pod，有支持动态分配 RWO 卷的 StorageClass。使用独立命名空间，组件按单副本配置。PG、MinIO、Redis 和网关分别申请 10、32、2、2 GiB，模板中心申请 12 GiB 临时空间。计算机需有可用的 `/dev/kvm` 和位于 XFS 上的 `/data/cubelet`。各机时钟同步。
 
 编辑 `site.env`，填内网镜像项目、K8s 上下文、两个实际 IP、无冲突的沙盒子网和模板别名。`REGISTRY` 填完整域名、IPv4 或主机加端口，附项目名，省略协议和尾斜线。`PUBLIC_ORIGIN` 先保留回环地址以使用端口转发。使用自签发的仓库 CA 时，先给 K8s 各节点容器运行时、Docker、skopeo 配置信任，再将签发证书 PEM 放在包根 `registry-ca.crt` 供模板中心信任。此文件只放公有证书。网关访问认证中心需要的 CA 放到包根 `gateway-ca.crt`。插件在沙盒内使用的 CA 由插件团队随模板配置。
 
@@ -36,13 +28,13 @@ kubectl --context "$CONTEXT" get storageclass
 kubectl --context "$CONTEXT" create namespace "$NS"
 ```
 
-已由平台创建专用命名空间时跳过最后一条。若镜像需要认证，先在该命名空间配好只读拉取 Secret，把名称填入 `PULL_SECRET`。`STORAGE_CLASS` 为空时使用集群默认值。`check` 只做离线渲染、镜像和服务选择器检查。若重新拷贝文件后丢失执行位，执行 `chmod +x k8s/postrender.py`。
+已由平台创建专用命名空间时跳过最后一条。若镜像需要认证，先在该命名空间配好只读拉取 Secret，把名称填入 `PULL_SECRET`。`STORAGE_CLASS` 为空时使用集群默认值。`check` 校验迁移脚本、离线渲染结果、引用的镜像和 Service 选择器，不访问集群。若重新拷贝文件后丢失执行位，执行 `chmod +x k8s/postrender.py`。
 
-把填好的 `site.env` 同步到计算机，在该机执行 `sudo python3 compute/node.py preflight --host-only`。详见 [计算节点说明](compute/README.md)。
+把填好的 `site.env` 和 `compute/` 按原目录结构同步到计算机，在该机执行 `sudo python3 compute/node.py preflight --host-only`。详见 [计算节点说明](compute/README.md)。
 
 ## 2　导入镜像并构建两个业务镜像
 
-先确认 [插件接入方式](template/README.md)。如已提供兼容的 Cube 模板，跳过 `template/build.sh` 与 `template/register.sh`。在有项目推送权限的管理机执行。`images/import.sh` 先校验归档，再按 [镜像标签表](images/tags.txt) 推送。首次构建直接使用包内文件。
+先确认 [插件接入方式](template/README.md)。如已提供兼容的 Cube 模板，跳过 `template/build.sh` 与 `template/register.sh`。在有项目推送权限的管理机执行。`images/import.sh` 先校验归档，再按 [镜像标签表](images/tags.txt) 推送。从 Git 构建时，仓库内仅有镜像清单，按 [在线镜像导入](FROM-GIT.md) 准备。以下命令针对含完整镜像归档的离线包。
 
 ```bash
 source ./site.env
@@ -63,7 +55,7 @@ python3 k8s/deploy.py control
 kubectl --context "$CONTEXT" -n "$NS" port-forward --address 127.0.0.1 svc/ac-cube-webui 14319:12088
 ```
 
-在执行端口转发的机器上打开 [CubeSandbox 运维平台](http://127.0.0.1:14319/)。首次安装时 CubeOps 自带的初始用户和密码均为 `admin`，请立即修改。它与 AresClaw 网站账号独立。保持转发终端打开，后续命令可在包根另开终端并重新执行 `source ./site.env`。
+在执行端口转发的机器上打开 [CubeSandbox 运维平台](http://127.0.0.1:14319/)。首次登录时请按运维要求及时修改初始凭据。它与 AresClaw 网站账号独立。保持转发终端打开，后续命令可在包根另开终端并重新执行 `source ./site.env`。
 
 控制面以 Helm release `ac` 安装。PG 首次在空卷中创建业务库 `aresclaw` 和控制面库 `aresclaw_cube`，分别使用独立角色。归档用户只访问 `aresclaw-archives`，模板制品使用 `cube-volumes`。部署时生成的服务凭据在内网 Secret 保存。请将 `ac-bootstrap`、`ac-gateway-state`、网站 Secret、Helm release、PG、MinIO 和数据卷一起纳入内网备份，不要把已有数据卷直接接到一组新密码上。
 
@@ -93,30 +85,20 @@ python3 k8s/deploy.py status
 kubectl --context "$CONTEXT" -n "$NS" port-forward --address 127.0.0.1 svc/ac-gateway 14318:4318
 ```
 
-`gateway` 复用 `ac-web-users` 的 `accounts`。首次没有该 Secret 时仅提示输入你要用的账号和站点密码。密码以 scrypt 校验值保存。不会创建演示或验收账号。管理机无浏览器时可通过 SSH 本地端口转发使用管理机的回环端口。
+`gateway` 复用 `ac-web-users` 的 `accounts`。首次没有该 Secret 时仅提示输入你要用的账号和站点密码。密码以 scrypt 校验值保存。管理机无浏览器时可通过 SSH 本地端口转发使用管理机的回环端口。
 
 打开 [AresClaw 网站](http://127.0.0.1:14318/_ac/) 和 [健康检查](http://127.0.0.1:14318/_ac/health)。该地址仅在内网安装并启动端口转发后有效。要给同事共用，使用内网 HTTPS Ingress 指向 `ac-gateway:4318`，放行 WebSocket 和流式响应，将 `PUBLIC_ORIGIN` 改成浏览器使用的源地址后重新执行 `gateway`。
 
-### 检查业务链路
+网关就绪探针访问 `/_ac/ready`。启用预热时，日志中的 `CUBE_STANDBY_READY` 表示空闲实例已就绪。
 
-1. 网关日志出现 `CUBE_STANDBY_READY` 后，用自己的账号登录，检查 DSH 首页、工作区创建和会话列表。没装企业插件时可先检查到这里。
-2. 接好插件后发送一条消息，让 DSH 使用工具在工作区写入一段自定文本，再读回。确认工具结果、对话和文件均可见。
-3. 点击“保存并休眠”，等到“已暂停 · 保留现场”，再点“唤醒原工作区”，在原会话继续提问。用 WebUI 核对实例 ID 保持一致，确认插件可以继续对话。当前按单节点验证，未配置跨机共享快照。
-4. 归档恢复请使用可丢弃的工作内容。确认同步成功，在该账号最后一个登录会话点击“退出”，等旧实例正常回收后重新登录，核对新实例 ID、对话和文件。不要直接删除有业务数据的实例或卷。
+如 `ac-archive-init` 失败，先查看该 Job 日志。修正原因后仅重建失败的 Job，再运行 `control`。插件连通性问题从 DSH 加载配置、允许的出站目标、DNS 和 CA 排查。详见 [网关维护](gateway/README.md)。
 
-排错先用 `python3 k8s/deploy.py status`。若 `ac-archive-init` 失败，查看该 Job 日志，修正原因后仅重建失败的 Job，再运行 `control`。网站就绪探针使用 `/_ac/health`。插件连通性请在沙盒侧检查 DSH 加载配置、出站目标、DNS 和 CA。详细用法见 [重建网关](gateway/README.md) 与 [上游混合部署指南](cube/hybrid-deploy.md)。
+## 可选的 OAuth 2.0 登录
 
-## OAuth 2.0 对接进度
+默认使用站点账号密码。开发清单已连接 PostgreSQL。启用共享 OIDC 登录前先设置 HTTPS 入口和 `PUBLIC_ORIGIN`，确保 `ac-gateway-state` 已持久保存。默认 HTTP 端口转发仅适合密码登录。
 
-网关已实现 OIDC 授权码与 PKCE，模拟认证中心和插件测试已通过。未配置 `ac-web-oauth` 时保留账号密码登录。真实认证中心和你们自己的 DSH 认证插件需要在内网联调。
+1. 在认证中心登记 `<PUBLIC_ORIGIN>/_ac/oauth/callback`。网关使用授权码和 PKCE。
+2. 同一命名空间的 `ac-web-oauth` 需要 `issuer`、`client-id`、`client-secret`、`users` 四个键。可选 `scope` 默认 `openid`。`users` 为 JSON 数组，按 `issuer` 和 `sub` 显式映射到已有站点账号 `user`。
+3. 在 DSH 模板安装接收 `w3-sso` 的认证插件。网关建立或重建 DSH 登录态时通过 `Cookie: w3-sso=<access_token>` 传入令牌，之后使用 DSH 会话 Cookie。更新 Secret 后滚动重启网关。
 
-- 在认证中心登记回调 `PUBLIC_ORIGIN/_ac/oauth/callback`。非回环入口使用 HTTPS。
-- 在同一命名空间创建 `ac-web-oauth`，四个必填键为 `issuer`、`client-id`、`client-secret`、`users`。可选 `scope` 默认 `openid`。`users` 是 JSON 数组，每项包含 `issuer`、`sub`、`user`，显式映射至已有站点账号。
-- 在自定义 DSH 模板安装接收 `w3-sso` 的插件。网关建立或重建 DSH 登录态时通过 `Cookie: w3-sso=<access_token>` 送入，后续对话使用 DSH 自己的会话 Cookie。更新已有 Secret 后需滚动重启网关使环境变量生效。
-- 业务系统 `/v1` 使用独立的 Bearer 认证。见 [API 离线目录](source/aresclaw-cloud/docs/api/index.html)。
-
-## 升级、回退与验证范围
-
-- 按 [开发说明](source/README.md) 离线克隆与重建。保留旧镜像版本、模板、站点配置和数据备份。模板选择仅影响新建实例，保留旧模板直至相关实例自然回收。详见 [网关维护](gateway/README.md)。
-- 网关单副本运行，跨进程接管限已确认暂停的实例。异常断电后的活动实例仍需排查，未同步改动无法保证恢复。归档按工作区和 DSH 状态分别复用，单个归档变化时整包更新。默认上限为 100 MiB，调整前核对内存。
-- 本地已验证两库结构、业务库迁移、离线编译及测试、DSH 基础网页与会话、镜像归档和 Helm 渲染。OAuth 对端、跨网关恢复使用模拟服务测试。目标仓库上传、K8s 实际安装、节点注册、原生暂停恢复和企业插件联调留给内网环境。
+网页 OAuth 与业务系统 `/v1` 认证分开配置。开发脚本没有配置 SDK 客户端。若需验证多沙盒、三副本接管或来宾增量备份，按 [生产部署](production/README.md) 准备对应环境。

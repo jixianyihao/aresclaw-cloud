@@ -1,60 +1,88 @@
-# 工作区备份代理与离线清理
+# 沙盒备份、恢复与离线运维
 
-[生产清单](../production/README.md) 使用网关镜像中的 `node dist/backup-proxy/index.js` 作为独立进程。服务端口 443 映射到容器 HTTPS 8443。`GET /healthz` 仅检查进程存活。独立构建入口见下方。
+[生产清单](../production/README.md) 通过网关镜像另起 `node dist/backup-proxy/index.js`，Service 的 443 端口映射到 HTTPS 8443。沙盒中的 `ac-backupd` 使用 Restic 经代理写入 S3。网关另外维护 DSH 归档。`GET /healthz` 只证明代理进程可响应，完整可用性需要验证写入、删锁和按快照恢复。
 
-## 接入
+## 怎样定位一个沙盒的数据
+
+在 `aresclaw` 库按 `owner_sub` 和 `workspace_id` 查询 `workspaces`。同一用户可有多个逻辑沙盒。销毁后重建会更换 Cube 实例 ID，恢复仍以原来的逻辑沙盒为单位。不要用 `sandbox_id` 或 `cube_sandbox_id` 拼 S3 路径。
+
+| 存储 | 生产清单的路径或字段 | 用途 |
+| --- | --- | --- |
+| Restic 仓库 | `restic/v1/users/<owner_sub>/workspaces/<workspace_id>/` | 项目文件和允许保存的 DSH 数据，默认沙盒的 `workspace_id` 等于账号名 |
+| 网关归档 | `aresclaw/v1/users/<owner_sub>/workspaces/<workspace_id>/` | `manifest.json` 指向版本索引、个人状态和会话分片。默认沙盒沿用 `aresclaw/v1/users/<owner_sub>/` |
+| PG 状态 | `backup_enabled`、`repo_initialized`、`last_snapshot_id`、`lease_epoch` | 是否开启备份、仓库是否初始化、当前恢复点和写入代次 |
+
+表中两个前缀分别来自代理和网关的 `S3_PREFIX`，现场若修改，按各服务实际配置查找。网关兼容旧清单已有的用户级 `profile/` 引用。使用 Restic 时，网关不会再打包整份项目目录，`/_ac/api/sync` 返回的 `fileCount` 可以为 0。判断是否可恢复要检查 PG 快照并实际读回文件。
+
+## 备份与恢复时机
+
+- **运行中**。启用工作区备份后，网关通过 envd 初始化仓库并启动来宾守护进程。第一次自动检查在 45 秒加 0 至 29 秒错峰后执行，后续每轮结束后再等约 45 秒。数据未变时允许跳过。网关周期同步可复用 PG 已有快照，归档清单和最近快照的时间不一定相同。
+- **手动同步**。使用已登录的门户会话，在主站向 `POST /_ac/api/sync?ws=<workspace_id>` 提交同步。运行中的备份沙盒会强制请求新快照并核对 PG。忽略 `ws` 会指向主站默认沙盒。不要在未确认恢复成功的空目录上同步。
+- **原生暂停和连接**。网关在暂停前同步，随后用 Cube 的 `pause` 和 `connect` 保留并唤醒原实例。成功连回原机时跳过 S3 重建。未开启文件备份的暂停实例可能是唯一副本，不要手工销毁。
+- **销毁重建**。网关正常销毁运行实例前停止 DSH，再做最终同步。备份失败会中止本次回收。新实例启动 DSH 之前按 PG 的完整快照 ID 恢复两个目录。只有同一快照关联的 `periodic` 或 `manual` 清单才会补导入 DSH 归档，防止旧归档覆盖更新的快照。按池注册的 `preStop` 另有短时 `flush` 兜底，宕机时只能依赖已成功提交的数据。
+
+### 哪些文件能恢复
+
+| 范围 | 保存规则 |
+| --- | --- |
+| `/workspace/project/` | 受 `backup_enabled` 控制。常规项目忽略 `node_modules`、`.venv`、`__pycache__`、`target` 和 `dist` 等生成目录。`.agents/skills/` 与 `.dsh/skills/` 中随 Skill 发布的依赖保留 |
+| `/home/user/.dsh-cloud/` | `session_persist` 控制 `sessions/` 和 `attachments/`。排除 `.credentials.yaml` 与 `storages/session_projcache`。DSH 登录凭据需要重新建立 |
+| 个人配置与 Skill | `profile_persist` 控制 `profiles/`，`allow_skill_install` 控制 `skills/`、`agent-skills/`。允许安装时，`~/.agents/skills` 指向 DSH 数据目录内的 `agent-skills/`。受管模板恢复时保留镜像自带配置 |
+
+项目单文件超过 **100 MiB** 会被跳过。检查 `CUBE_BACKUP_SKIPPED_LARGE_FILES`，发现不完整文件备份时网关会拒绝暂停或销毁运行实例并报 `workspace-backup-incomplete-large-files`。运行中同步成功不代表超限文件已保存。`ARES_MAX_ARCHIVE_BYTES` 另行限制网关归档大小，调整它不会提高项目单文件上限。将大文件另行保存并核对后再回收。
+
+模板中要更新 `ac-backupd` 与 [restic.exclude](../template/restic.exclude)。助手检查两个根目录内的嵌套挂载，遇到挂载时停止备份。Cube OverlayFS 上普通文件和父目录的设备号可能不同，使用 `--one-file-system` 会漏掉文件。验收时需要校验内容、属主和权限，不能只检查目录或快照是否存在。
+
+## 连接与权限
 
 | 使用方 | 配置 |
-|---|---|
-| 网关和代理 | `ARES_RESTIC_SIGNING_KEY` 使用同一串 64 位十六进制随机值，单独保管 |
-| 网关 | `ARES_RESTIC_PROXY_URL=https://restic.example.internal`，不带子路径。`ARES_RESTIC_TOKEN_TTL_SECONDS` 默认 900 秒，最大 3600 秒。`RESTIC_PASSWORD` 由网关注入受控的备份进程 |
-| 代理 | `ARES_DATABASE_URL` 指向 aresclaw，`ARES_TLS_CERT` 和 `ARES_TLS_KEY` 为证书和私钥路径。`ARES_RESTIC_PROXY_PORT` 默认 8443。仅在可信的前置服务终止 TLS 时配置 `ARES_RESTIC_TLS_TERMINATED=1` |
-| 代理和清理任务 | `S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_PREFIX`、`S3_FORCE_PATH_STYLE` 必须指向同一座独立备份桶。默认区域 `us-east-1`，默认前缀 `restic/v1/`，默认按路径访问 |
-| 仅代理 | `S3_ACCESS_KEY`、`S3_SECRET_KEY` 允许列举对应前缀，读取对象，条件写入新对象，只能删除 `locks/*`。代理无需 `RESTIC_PASSWORD` |
-| 仅清理任务 | `GC_DATABASE_URL`、`GC_S3_ACCESS_KEY`、`GC_S3_SECRET_KEY` 使用独立角色，允许维护和删除备份仓库对象。`RESTIC_PASSWORD` 与网关使用同一个 Secret |
-| 仅文件导出任务 | `DUMP_DATABASE_URL`、`DUMP_S3_ACCESS_KEY`、`DUMP_S3_SECRET_KEY` 使用独立只读角色。`DUMP_WORKSPACE` 由运维任务绑定到获授权的账号，仅允许读取该账号仓库的对象。其余 S3 连接参数和 `RESTIC_PASSWORD` 与清理任务一致 |
+| --- | --- |
+| 网关和代理 | 共用 `ARES_RESTIC_SIGNING_KEY`，32 个随机字节编码为 64 位十六进制。网关开启 `ARES_WORKSPACE_POLICIES=1` |
+| 网关 | `ARES_RESTIC_PROXY_URL=https://restic.example.internal`，不带子路径。`ARES_RESTIC_TOKEN_TTL_SECONDS` 默认 900 秒，最大 3600 秒。`RESTIC_PASSWORD` 通过受控进程传给来宾，需长期安全保管 |
+| 代理 | `ARES_DATABASE_URL` 指向 `aresclaw`。`ARES_TLS_CERT`、`ARES_TLS_KEY` 为证书、私钥路径。`ARES_RESTIC_PROXY_PORT` 默认 8443。仅可信前置服务终止 TLS 时设 `ARES_RESTIC_TLS_TERMINATED=1` |
+| 代理、GC 和导出 | `S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_PREFIX`、`S3_FORCE_PATH_STYLE` 指向同一备份桶和前缀，默认区域 `us-east-1`，默认按路径访问。GC 和导出直接走 S3，须配置 `RESTIC_PASSWORD`，代理无需仓库密码 |
+| 代理身份 | `S3_ACCESS_KEY`、`S3_SECRET_KEY`。授予仓库前缀的 List/Get/Put，允许条件写 `If-None-Match: *`。仅允许删除 `<前缀>users/*/workspaces/*/locks/*` |
+| GC 身份 | `GC_DATABASE_URL`、`GC_S3_ACCESS_KEY`、`GC_S3_SECRET_KEY`。允许维护仓库和删除旧对象 |
+| 单文件导出身份 | `DUMP_DATABASE_URL`、`DUMP_S3_ACCESS_KEY`、`DUMP_S3_SECRET_KEY`。只读授权工作区的 PG 归属、状态和快照，S3 限定该仓库的 List/Get。由运维平台绑定 `DUMP_WORKSPACE` |
 
-代理的 PG 角色需要 `workspaces` 表 `workspace_id, owner_sub, lease_epoch, backup_enabled, repo_initialized` 列的 SELECT 权限以及 `repo_initialized, last_snapshot_id, updated_at` 列的 UPDATE 权限。清理角色需要读取 `workspaces` 的状态和快照信息，并在 `ac_environments` 上读写 `account, holder, expires_ms` 以复用网关租约。无需建表权限。
+代理 PG 角色需读取 `workspaces` 的 `workspace_id, owner_sub, lease_epoch, backup_enabled, repo_initialized`，并更新 `repo_initialized, last_snapshot_id, updated_at`。GC 角色需读取沙盒状态和快照，在 `ac_environments` 上读取、插入和更新 `account, holder, expires_ms`。无需建表权限。
 
-## 请求与故障处理
+## 故障定位
 
-- 网关调用 `issueResticRepository(account, epoch, scope)`，通过 `RESTIC_REPOSITORY` 传递结果。URL 含短期凭据，日志不得记录完整 URL、Authorization 或密码。每个请求绑定同名账号、工作区、已开启备份的状态和 PG 当前租约。过期或错误凭据返回 401，越权返回 403，旧租约返回 409。
-- `init` 只允许创建新仓库。只有 `config` 和有效命名的 `keys/<id>` 同时存在，才会提交 `repo_initialized`。`backup` 可写入新数据、索引和快照，`restore` 只读。三者可以创建与删除本仓库的锁。协议兼容 [restic REST 客户端](https://github.com/restic/restic/blob/master/internal/backend/rest/rest.go) 的 v1、v2 列表和区间读取。
-- 每个账号仓库位于 `S3_PREFIX/users/<account>/workspaces/<account>/`。S3 必须支持 `If-None-Match: *`，上线前应对同名对象二次写入做冲突验证。上传按块转发，尾块写入前复核内容摘要和租约。快照上传成功后带原租约条件提交 `last_snapshot_id`。恢复只用该完整 ID。
-- S3 与 PG 没有跨系统事务。若上传后租约已切换，代理返回 409，PG 保留原恢复点。若初始化期间中断且桶中已有配置或密钥，应先用运维凭据人工检查 `restic check` 及仓库归属。禁止以重建或清空仓库的方式重试恢复。
+网关签发的 `RESTIC_REPOSITORY` 含短期凭据。不要在日志中打印 URL、Authorization 或密码。代理按账号、逻辑沙盒、备份开关和当前 `lease_epoch` 校验请求。`init` 创建仓库，`backup` 写入数据、索引和快照，`restore` 读取。三者均需操作本仓库的锁。
 
-## 构建与清理
+| 现象 | 核对项 |
+| --- | --- |
+| 401 或 403 | 401 核对签名和有效期。403 核对票据路径、归属、操作范围与备份开关 |
+| 409 | 核对旧代次、仓库初始化状态或 S3 同名对象条件写冲突。上传后若代次已切换，PG 保留原恢复点 |
+| `DELETE locks/...` 反复返回 502 | 检查 S3 审计中的 `DeleteObject`。代理把 S3 的 `AccessDenied` 映射为 502，Restic 会重试。检查上述锁前缀权限，成功时代理返回 200，随后 HEAD 为 404 |
+| 初始化中断 | 代理在 `config` 和有效 `keys/<id>` 都已存在时提交 `repo_initialized`。若 PG 和桶状态不符，先用运维身份核对归属和 `restic check`，不要清空重建 |
+| 恢复点不明 | `RESTIC_RESTORE_SNAPSHOT` 后为完整快照 ID 文本不含换行的 SHA-256 前 12 位。用它匹配读取记录，再检查沙盒内数据 |
 
-从仓库根目录构建。`GATEWAY_IMAGE` 指向已编译本次源码的内网网关镜像，`RESTIC_BIN_DIR` 仅放已校验的 Linux amd64 可执行文件 `restic`。
+## 构建和维护
 
-```sh
-docker build -f deploy/intranet/backup-proxy/Dockerfile --target proxy \
-  --build-arg GATEWAY_IMAGE="$GATEWAY_IMAGE" -t "$PROXY_IMAGE" deploy/intranet/backup-proxy
-docker build -f deploy/intranet/backup-proxy/Dockerfile --target gc \
+在部署目录执行。`GATEWAY_IMAGE` 指向同版本已编译的网关镜像，`RESTIC_BIN_DIR` 只放已校验的 Linux amd64 可执行文件 `restic`。生产清单直接使用网关镜像启动代理，独立代理镜像按需构建。
+
+```bash
+docker build -f backup-proxy/Dockerfile --target proxy \
+  --build-arg GATEWAY_IMAGE="$GATEWAY_IMAGE" -t "$PROXY_IMAGE" backup-proxy
+docker build -f backup-proxy/Dockerfile --target gc \
   --build-arg GATEWAY_IMAGE="$GATEWAY_IMAGE" -t "$GC_IMAGE" "$RESTIC_BIN_DIR"
 ```
 
-[定时任务示例](gc-cronjob.yaml) 在上海时间 03:00 串行处理已销毁、有恢复点的仓库。按现场修改镜像、S3 和 Secret 引用。使用私有 CA 时挂载信任链，并设置 `NODE_EXTRA_CA_CERTS` 和 `SSL_CERT_FILE`。终端直接执行 `node dist/backup-proxy/gc.js` 也可预览。
+[GC 定时任务](gc-cronjob.yaml) 默认上海时间 03:00 预览。替换镜像、S3 和 Secret 引用，私有 CA 挂载后按需设置 `NODE_EXTRA_CA_CERTS` 和 `SSL_CERT_FILE`。任务只选 `terminated`、启用备份、已初始化且有恢复点的工作区，逐个申请网关过渡操作使用的 PG 租约。已被占用的工作区会跳过。
 
-默认执行 `restic forget --keep-last 20 --keep-hourly 24 --keep-daily 7 --dry-run --json`，输出工作区数、计划删除数、实际删除数、跳过数、失败数。预览期间会短暂使用网关租约和 restic 锁。已被网关占用的账号自动跳过。显式添加 `--apply` 后，程序确认当前恢复点在保留集合内，再次复核租约、状态和恢复点，按预览中的完整快照 ID 执行 `restic forget --prune`。失去租约会中止子进程。有失败项时任务返回非零退出码。
+`node dist/backup-proxy/gc.js` 按 `--keep-last 20 --keep-hourly 24 --keep-daily 7` 预览，输出工作区数、计划删除数、实际删除数、跳过数和失败数。有失败项时退出码非零。启用 `--apply` 后，程序先确认当前恢复点在保留集合内，再次复核租约、状态和快照，按预览的完整 ID 执行 `forget --prune`。运行中、暂停中和已删除 PG 记录的仓库均不在本次清理范围内。
 
-## 免启动沙盒读取一个文件
+### 不启动沙盒导出单个文件
 
-在含 restic 的运维镜像中使用独立导出凭据执行以下命令。PG 只授予读取授权工作区归属、备份状态和恢复点的权限，S3 只授予对应仓库的 List/Get 权限。文件路径和账号均为命令参数，任务凭据和授权范围由运维平台提供。
+现有 `dump.js` 命令只接收账号和文件路径，适用于与账号同名的默认沙盒。运维任务绑定的 `DUMP_WORKSPACE` 必须等于该账号，程序还会在 PG 核对归属。命令行不支持选择其他逻辑沙盒。在含 Restic 的 GC 镜像中使用时，将入口覆盖为 `node`。
 
-```sh
+```bash
 umask 077
-node dist/backup-proxy/dump.js "$DUMP_WORKSPACE" /home/user/workspace/report.csv > report.csv.part &&
-  mv -n report.csv.part report.csv
+tmp=$(mktemp ./report.csv.part.XXXXXXXX)
+node dist/backup-proxy/dump.js "$ACCOUNT" /home/user/workspace/report.csv > "$tmp" &&
+  mv -n "$tmp" report.csv
 ```
 
-使用容器运行时，覆盖默认入口为 `node`，传入 `dist/backup-proxy/dump.js`、账号和路径。程序只使用 PG 中的完整 `last_snapshot_id`。逻辑路径 `/home/user/workspace/` 和 `/home/user/.dsh/` 分别映射为当前沙盒的 `/workspace/project/` 和 `/home/user/.dsh-cloud/`。先用 `restic ls` 确认精确路径指向普通文件，再复核恢复点并通过 `restic dump` 流式输出。拒绝目录、符号链接、路径穿越及其他根目录。执行失败时丢弃临时文件。
-
-## 离线验证
-
-```sh
-node --import tsx --test test/backup-proxy*.test.ts
-ARES_TEST_RESTIC_BIN=/usr/local/bin/restic node --import tsx --test test/backup-proxy*.test.ts
-```
-
-第一条命令使用本机 HTTP 回环、真实 S3 SDK 和内存 SQLite。第二条增加真实 restic 的初始化、备份、完整性检查、指定快照恢复、S3 保留策略预览和单文件导出。测试数据留在临时目录和内存中，不连接部署环境。
+逻辑路径 `/home/user/workspace/` 和 `/home/user/.dsh/` 分别映射为 `/workspace/project/` 和 `/home/user/.dsh-cloud/`。程序在 PG 指定的快照内核对普通文件和完整路径，复核恢复点再流式导出。失败时丢弃临时文件。目录、符号链接、路径穿越和其他根目录不支持导出。

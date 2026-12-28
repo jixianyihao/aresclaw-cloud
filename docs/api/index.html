@@ -95,9 +95,10 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
       "sections": [
         {
           "name": "登录与沙盒",
-          "desc": "先通过浏览器登录。OAuth 模式由认证中心回调，密码模式提交表单。查看上次同步的内容无需唤醒。",
+          "desc": "网站使用登录 Cookie。创建逻辑沙盒后，通过 ws 选择目标，唤醒结果中的 redirect 是 DSH 访问入口。",
           "sub": [
             "登录与退出",
+            "业务模板与沙盒",
             "查看运行情况",
             "唤醒、同步与休眠"
           ],
@@ -110,9 +111,21 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "path": "/_ac/login",
               "auth": "无需登录",
               "note": "未登录时，OAuth 模式返回 302，浏览器转到认证中心，临时 Cookie 有效期为 300 秒。密码模式返回 200 登录页。已有网站会话时返回 303，前往 /_ac/。",
+              "example": "",
               "params": "无必填参数",
-              "codes": "200/302/303",
-              "example": ""
+              "codes": "200/302/303"
+            },
+            {
+              "key": "login",
+              "sub": "登录与退出",
+              "title": "使用账号和密码登录",
+              "verb": "POST",
+              "path": "/_ac/login",
+              "auth": "无需登录",
+              "note": "仅在未启用 OAuth 时提交 user、pass 表单。成功返回 303，后续请求沿用网站 Cookie。启用 OAuth 后返回 405，请从 GET /_ac/login 开始。 使用 URL 编码表单，最多 4096 字节。默认会话有效期 12 小时，可通过配置调整。",
+              "example": "user={{user}}&pass={{pass}}",
+              "params": "表单 user、pass",
+              "codes": "303"
             },
             {
               "key": "oauthCallback",
@@ -122,21 +135,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "path": "/_ac/oauth/callback",
               "auth": "同一浏览器的临时 Cookie",
               "note": "仅 OAuth 模式启用。由认证中心重定向到同一浏览器，保留发起登录时的临时 Cookie。网关校验 state、PKCE 和 ID Token 的签名、签发方、受众及 nonce，再按 issuer 与 sub 显式匹配已有账号。成功设置网站 Cookie 并跳转到 /_ac/。请勿在 Postman 手填或重放授权码。",
-              "params": "查询 code、state，iss 可选",
-              "codes": "303",
-              "example": ""
-            },
-            {
-              "key": "login",
-              "sub": "登录与退出",
-              "title": "使用账号和密码登录",
-              "verb": "POST",
-              "path": "/_ac/login",
-              "auth": "无需登录",
-              "note": "仅在未启用 OAuth 时提交 user、pass 表单。成功返回 303，后续请求沿用网站 Cookie。启用 OAuth 后返回 405，请从 GET /_ac/login 开始。",
-              "params": "表单 user、pass",
-              "codes": "303",
-              "example": "user={{user}}&pass={{pass}}"
+              "example": "",
+              "params": "查询 code，查询 state，查询 iss（可选）",
+              "codes": "303"
             },
             {
               "key": "logout",
@@ -145,10 +146,82 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "POST",
               "path": "/_ac/logout",
               "auth": "网站登录",
-              "note": "清除当前站点会话并跳转。最后一个网站会话退出时异步尝试保存工作区并回收沙盒。此操作不注销上游认证中心会话。",
-              "params": "无请求体",
-              "codes": "303",
-              "example": ""
+              "note": "结束当前网站会话，不注销上游认证中心。最后一个网站会话退出时，网关异步尝试保存并回收该账号的默认沙盒。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "303"
+            },
+            {
+              "key": "listProfiles",
+              "sub": "业务模板与沙盒",
+              "title": "列出可选业务模板",
+              "verb": "GET",
+              "path": "/_ac/api/profiles",
+              "auth": "网站登录",
+              "note": "使用返回的 code 作为创建时的 profileCode。查看文件、会话、个人配置及 Skill 的策略。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "listWorkspaces",
+              "sub": "业务模板与沙盒",
+              "title": "列出当前账号的沙盒",
+              "verb": "GET",
+              "path": "/_ac/api/workspaces",
+              "auth": "网站登录",
+              "note": "返回逻辑沙盒及其 entryUrl。sandboxId 随计算实例重建而变化。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "createWorkspace",
+              "sub": "业务模板与沙盒",
+              "title": "按业务模板新建沙盒",
+              "verb": "POST",
+              "path": "/_ac/api/workspaces",
+              "auth": "网站登录",
+              "note": "创建逻辑沙盒记录，首次唤醒时分配计算实例。name 去除首尾空格后为 1 至 64 个字符。",
+              "example": "{\n  \"name\": \"项目分析\",\n  \"profileCode\": \"standard\"\n}",
+              "params": "JSON 必填 name",
+              "codes": "201"
+            },
+            {
+              "key": "deleteWorkspace",
+              "sub": "业务模板与沙盒",
+              "title": "删除已终止的非默认沙盒记录",
+              "verb": "DELETE",
+              "path": "/_ac/api/workspaces/{workspaceId}",
+              "auth": "网站登录",
+              "note": "只允许删除当前用户已终止的非默认沙盒。该操作不销毁运行或暂停中的实例，也不清空 S3。",
+              "example": "",
+              "params": "路径 workspaceId",
+              "codes": "200"
+            },
+            {
+              "key": "getWorkspacePolicy",
+              "sub": "业务模板与沙盒",
+              "title": "查询沙盒回收与备份策略",
+              "verb": "GET",
+              "path": "/_ac/api/workspace/policy",
+              "auth": "网站登录",
+              "note": "读取当前策略和 version。服务未配置工作区策略时返回 404。",
+              "example": "",
+              "params": "查询 ws（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "setWorkspacePolicy",
+              "sub": "业务模板与沙盒",
+              "title": "调整沙盒回收与备份策略",
+              "verb": "POST",
+              "path": "/_ac/api/workspace/policy",
+              "auth": "网站登录",
+              "note": "使用最新 version 作为 expectedVersion。禁止自行修改的模板返回 403。无备份且采用 kill 回收时需显式确认数据丢失。",
+              "example": "{\n  \"mode\": \"pause\",\n  \"expectedVersion\": 0\n}",
+              "params": "查询 ws（可选），JSON 必填 mode，expectedVersion",
+              "codes": "200"
             },
             {
               "key": "overview",
@@ -157,9 +230,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/api/overview",
               "auth": "网站登录",
-              "note": "登录后即可查看。sessions 和 files 来自上次同步，sandbox 是当前运行状态。",
+              "note": "显示沙盒当前状态和生命周期事件。sessions 和 files 来自最近的归档索引。webAssets 为 true 表示配置了静态资源缓存。",
               "example": "",
-              "params": "无必填参数",
+              "params": "查询 ws（可选）",
               "codes": "200"
             },
             {
@@ -169,9 +242,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/api/state",
               "auth": "网站登录",
-              "note": "登录后即可查看。sandbox.state 表示运行状态，manifest 为 null 表示尚无同步记录。",
+              "note": "默认返回当前沙盒和归档状态。带 connection 参数时只返回 workspaceId、sandbox.state 和 reconnect。",
               "example": "",
-              "params": "无必填参数",
+              "params": "查询 connection（可选），查询 ws（可选）",
               "codes": "200"
             },
             {
@@ -183,8 +256,20 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "auth": "网站登录",
               "note": "上报用户活动时间。响应 204，无需读取返回体。",
               "example": "",
-              "params": "无请求体",
+              "params": "查询 ws（可选）",
               "codes": "204"
+            },
+            {
+              "key": "accountSummary",
+              "sub": "查看运行情况",
+              "title": "查看账号的用量与配额",
+              "verb": "GET",
+              "path": "/_ac/api/account/summary",
+              "auth": "网站登录",
+              "note": "治理统计按账号汇总。计量有更新周期，不能代替实时沙盒清单。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
             },
             {
               "key": "wake",
@@ -193,9 +278,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "POST",
               "path": "/_ac/api/wake",
               "auth": "网站登录",
-              "note": "等待 state=running 后再调用 DSH。复用在线沙盒，已暂停时先尝试连接原实例。网关在建立或重建 DSH 登录态时通过 Cookie: w3-sso=\u003caccess_token> 传给沙盒认证插件。后续 HTTP 和 WebSocket 请求只使用 DSH 会话 Cookie。",
+              "note": "按 ws 复用、恢复或创建计算实例。state=running 后在 redirect 指定的入口访问 DSH。workspaceId 标识逻辑沙盒，sandboxId 标识当前计算实例。",
               "example": "",
-              "params": "无请求体",
+              "params": "查询 ws（可选）",
               "codes": "200"
             },
             {
@@ -205,9 +290,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "POST",
               "path": "/_ac/api/sync",
               "auth": "网站登录",
-              "note": "保存当前工作区与会话。成功后可根据 revision 和 updatedAt 确认本次同步。",
+              "note": "按当前沙盒策略同步，返回最近归档的版本、时间和索引计数。使用来宾 Restic 快照时，fileCount 不代表快照中的文件数。",
               "example": "",
-              "params": "无请求体",
+              "params": "查询 ws（可选）",
               "codes": "200"
             },
             {
@@ -219,7 +304,19 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "auth": "网站登录",
               "note": "先保存再尝试暂停或回收。下次使用 wake 恢复，返回状态以 state 为准。",
               "example": "",
-              "params": "无请求体",
+              "params": "查询 ws（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "reconnect",
+              "sub": "唤醒、同步与休眠",
+              "title": "重连运行中的沙盒",
+              "verb": "POST",
+              "path": "/_ac/api/reconnect",
+              "auth": "网站登录",
+              "note": "仅尝试重新绑定当前运行的实例。无法连接时返回 409，可重新查询状态。",
+              "example": "",
+              "params": "查询 ws（可选）",
               "codes": "200"
             }
           ],
@@ -447,9 +544,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/api/sessions",
               "auth": "网站登录",
-              "note": "登录即可查看。用 sessions 数组中的 sessionId 查询对应的已同步消息。",
+              "note": "从归档索引读取 sessionId。未归档时 revision 为 0，updatedAt 为 null。",
               "example": "",
-              "params": "无必填参数",
+              "params": "查询 ws（可选）",
               "codes": "200"
             },
             {
@@ -461,7 +558,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "auth": "网站登录",
               "note": "传入已同步的 sessionId。如果要接着聊天，先唤醒沙盒，再用同一个会话 ID 发消息。",
               "example": "",
-              "params": "路径 sessionId",
+              "params": "路径 sessionId，查询 ws（可选）",
               "codes": "200"
             },
             {
@@ -709,9 +806,10 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
         },
         {
           "name": "文件与工作区",
-          "desc": "取回上次保存的文件可直接下载。读取正在编辑的文件时先唤醒沙盒。发给模型的附件在“发消息与选模型”中。",
+          "desc": "归档下载只针对包含工作区归档包的版本。来宾 Restic 快照需要在恢复后的实例里读取。在线文件方法使用 DSH 会话。",
           "sub": [
             "上次同步的文件 · 无需唤醒",
+            "网页会话文件",
             "查看在线文件",
             "工作区和目录",
             "文件变更与预览"
@@ -724,9 +822,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/api/files",
               "auth": "网站登录",
-              "note": "无需唤醒。下一步把列表中的 path 用作下载接口的查询参数。",
+              "note": "读取最近一次归档的文件索引。使用来宾 Restic 快照或关闭文件备份时，此索引可为空，不能据此判断沙盒内文件是否存在。",
               "example": "",
-              "params": "无必填参数",
+              "params": "查询 ws（可选）",
               "codes": "200"
             },
             {
@@ -736,9 +834,21 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/api/files/download",
               "auth": "网站登录",
-              "note": "使用上次同步所得的相对路径，查询参数需 URL 编码。返回文件字节。",
+              "note": "仅适用于包含工作区归档包的清单。来宾 Restic 快照不提供该下载，返回 404 workspace-archive-unavailable。",
               "example": "",
-              "params": "查询 path",
+              "params": "查询 path，查询 ws（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "presignWebArtifact",
+              "sub": "网页会话文件",
+              "title": "申请网页会话文件的 S3 签名",
+              "verb": "POST",
+              "path": "/_ac/api/artifacts/presign",
+              "auth": "网站登录",
+              "note": "上传时提供 name、bytes 和小写十六进制 sha256，下载时提供 id。按返回的 method、url、headers 直接访问 S3，签名有效期 300 秒，单文件最多 16 MiB。必须带 Origin 和会话 sessionId。",
+              "example": "{\n  \"name\": \"example.txt\",\n  \"bytes\": 0,\n  \"sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\n  \"sessionId\": \"{{sessionId}}\"\n}",
+              "params": "查询 ws（可选），请求头 Origin，JSON 必填 sessionId、name、bytes、sha256 或 sessionId、id",
               "codes": "200"
             },
             {
@@ -1136,7 +1246,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
       "sections": [
         {
           "name": "执行任务",
-          "desc": "用 prompt 提交任务，保存 run_id，按这个 ID 查询进度和最终回答。",
+          "desc": "提交 prompt，默认返回 202 和 run_id。流式提交使用 Accept: text/event-stream，返回 200 和 SSE。",
           "sub": [
             "提交与查询"
           ],
@@ -1147,23 +1257,11 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "提交一次任务，获取 run_id",
               "verb": "POST",
               "path": "/v1/agent/runs",
-              "auth": "Bearer 令牌",
-              "note": "prompt 必填。batch 使用独立环境，personal 需要绑定网站账号。返回 202 后按 run_id 查询。",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "personal 用 workspace_id 选择绑定账号下的沙盒，续聊时同时传 session_id。batch 使用独立环境，仅该模式接受输入产物。默认返回 202 JSON。设置 Accept: text/event-stream 可接收 SSE。相同幂等键和参数的重试只返回已有任务快照。",
               "example": "{\n  \"mode\": \"batch\",\n  \"prompt\": \"请简短介绍你的能力。\"\n}",
               "params": "请求头 Idempotency-Key（可选），JSON 必填 prompt",
-              "codes": "202"
-            },
-            {
-              "key": "getRun",
-              "sub": "提交与查询",
-              "title": "查询任务进度、回答和结果文件",
-              "verb": "GET",
-              "path": "/v1/agent/runs/{runId}",
-              "auth": "Bearer 令牌",
-              "note": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。",
-              "example": "",
-              "params": "路径 runId",
-              "codes": "200"
+              "codes": "200/202"
             },
             {
               "key": "listRuns",
@@ -1171,10 +1269,22 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "列出最近提交的任务",
               "verb": "GET",
               "path": "/v1/agent/runs",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "按创建时间倒序返回最新 100 条，当前不支持分页。",
               "example": "",
               "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "getRun",
+              "sub": "提交与查询",
+              "title": "查询任务进度、回答和结果文件",
+              "verb": "GET",
+              "path": "/v1/agent/runs/{runId}",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。",
+              "example": "",
+              "params": "路径 runId",
               "codes": "200"
             },
             {
@@ -1183,7 +1293,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "取消指定任务",
               "verb": "POST",
               "path": "/v1/agent/runs/{runId}/cancel",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "无请求体。可能先进入 cancelling。已经运行或等待中的 personal 任务需在原会话取消。",
               "example": "",
               "params": "路径 runId",
@@ -1194,21 +1304,46 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
         },
         {
           "name": "任务输入与结果文件",
-          "desc": "上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。",
+          "desc": "用 outputs 指定工作区根目录文件名。成功的 personal 任务按客户端、沙盒和会话保留产物，销毁计算实例后仍可下载。",
           "sub": [
+            "会话产物",
             "上传与下载"
           ],
           "items": [
+            {
+              "key": "listAgentSessionArtifacts",
+              "sub": "会话产物",
+              "title": "查询 DSH 会话产物",
+              "verb": "GET",
+              "path": "/v1/agent/sessions/{sessionId}/artifacts",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。仅列出成功的 personal 任务通过 outputs 保存的文件。按任务创建时间倒序排列，保留各轮同名文件。没有匹配的产物时返回空列表。",
+              "example": "",
+              "params": "路径 sessionId，查询 workspace_id（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "downloadAgentSessionArtifact",
+              "sub": "会话产物",
+              "title": "下载 DSH 会话产物",
+              "verb": "GET",
+              "path": "/v1/agent/sessions/{sessionId}/artifacts/{artifactId}",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。下载指定产物，服务端校验 SHA-256 后返回附件。",
+              "example": "",
+              "params": "路径 sessionId，路径 artifactId，查询 workspace_id（可选）",
+              "codes": "200"
+            },
             {
               "key": "uploadArtifact",
               "sub": "上传与下载",
               "title": "上传任务输入文件",
               "verb": "POST",
               "path": "/v1/artifacts",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "文件名放在查询参数 name，直接发送二进制文件，单个文件最大 16 MiB。返回的 id 传入 batch 任务的 input_artifact_ids。",
               "example": "",
-              "params": "查询 name，原始文件字节（application/octet-stream）",
+              "params": "查询 name，原始文件字节",
               "codes": "201"
             },
             {
@@ -1217,10 +1352,22 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "下载任务文件",
               "verb": "GET",
               "path": "/v1/artifacts/{artifactId}",
-              "auth": "Bearer 令牌",
-              "note": "用上传返回的 id，或执行结果 artifacts 中的 id 下载。",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "输入上传返回的 id 或任务结果 artifacts 中的 id。网关按客户端校验归属和 SHA-256 后返回附件。",
               "example": "",
               "params": "路径 artifactId",
+              "codes": "200"
+            },
+            {
+              "key": "presignArtifact",
+              "sub": "上传与下载",
+              "title": "申请任务文件的 S3 签名",
+              "verb": "POST",
+              "path": "/v1/artifacts/presign",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "上传时提供 name、bytes 和小写十六进制 sha256，下载时提供 id。按返回的 method、url、headers 直接访问 S3，签名有效期 300 秒，单文件最多 16 MiB。文件属于当前客户端，与网页会话文件隔离。",
+              "example": "{\n  \"name\": \"example.txt\",\n  \"bytes\": 0,\n  \"sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n}",
+              "params": "JSON 必填 name、bytes、sha256 或 id",
               "codes": "200"
             }
           ],
@@ -1240,10 +1387,10 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "创建一次性或周期计划",
               "verb": "POST",
               "path": "/v1/agent/schedules",
-              "auth": "Bearer 令牌",
-              "note": "at 和 cron 二选一。使用 at 指定带时区的日期时间，或用五段 cron 指定周期。默认时区 Asia/Shanghai。",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "at 和 cron 二选一。at 需包含 Z 或时区偏移，cron 使用五段表达式，timezone 默认 Asia/Shanghai。personal 可指定 workspace_id 及 session_id。计划与网页 DSH 定时任务独立。",
               "example": "{\n  \"mode\": \"batch\",\n  \"prompt\": \"请简短介绍你的能力。\",\n  \"cron\": \"0 9 * * 1-5\",\n  \"timezone\": \"Asia/Shanghai\"\n}",
-              "params": "请求头 Idempotency-Key（可选），JSON 必填 prompt 和 at 或 cron",
+              "params": "请求头 Idempotency-Key（可选），JSON 必填 prompt，at 或 cron",
               "codes": "201"
             },
             {
@@ -1252,7 +1399,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "列出当前客户端的计划",
               "verb": "GET",
               "path": "/v1/agent/schedules",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "仅返回未删除的计划。按创建时间倒序返回最新 100 条，当前不支持分页。",
               "example": "",
               "params": "无必填参数",
@@ -1264,8 +1411,20 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "查看计划详情和下次执行时间",
               "verb": "GET",
               "path": "/v1/agent/schedules/{scheduleId}",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "next_at 为下次触发的 Unix 毫秒时间戳，可为 null。",
+              "example": "",
+              "params": "路径 scheduleId",
+              "codes": "200"
+            },
+            {
+              "key": "deleteSchedule",
+              "sub": "执行与管理",
+              "title": "删除计划",
+              "verb": "DELETE",
+              "path": "/v1/agent/schedules/{scheduleId}",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "计划进入 deleted 状态，后续查询返回 404。无请求体。",
               "example": "",
               "params": "路径 scheduleId",
               "codes": "200"
@@ -1276,7 +1435,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "立即额外执行一次",
               "verb": "POST",
               "path": "/v1/agent/schedules/{scheduleId}/run",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "按计划已有配置提交新任务。用返回的 run_id 查询本次结果。",
               "example": "",
               "params": "路径 scheduleId，请求头 Idempotency-Key（可选）",
@@ -1288,7 +1447,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "查看计划历次执行结果",
               "verb": "GET",
               "path": "/v1/agent/schedules/{scheduleId}/runs",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "按创建时间倒序返回最新 100 条，当前不支持分页。",
               "example": "",
               "params": "路径 scheduleId",
@@ -1300,7 +1459,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "暂停计划",
               "verb": "POST",
               "path": "/v1/agent/schedules/{scheduleId}/pause",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "暂停后 next_at 为空。无请求体。",
               "example": "",
               "params": "路径 scheduleId",
@@ -1312,26 +1471,204 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "title": "恢复计划",
               "verb": "POST",
               "path": "/v1/agent/schedules/{scheduleId}/resume",
-              "auth": "Bearer 令牌",
+              "auth": "业务客户端 Bearer 令牌",
               "note": "重新计算下次触发时间。无请求体。",
-              "example": "",
-              "params": "路径 scheduleId",
-              "codes": "200"
-            },
-            {
-              "key": "deleteSchedule",
-              "sub": "执行与管理",
-              "title": "删除计划",
-              "verb": "DELETE",
-              "path": "/v1/agent/schedules/{scheduleId}",
-              "auth": "Bearer 令牌",
-              "note": "计划进入 deleted 状态，后续查询返回 404。无请求体。",
               "example": "",
               "params": "路径 scheduleId",
               "codes": "200"
             }
           ],
           "anchor": "s2-3"
+        },
+        {
+          "name": "DSH 会话与历史",
+          "desc": "仅限绑定账号的业务客户端。workspace_id 指定逻辑沙盒，GET 用查询参数，POST 用 JSON，省略时使用账号默认沙盒。会话读写按需唤醒实例。",
+          "sub": [
+            "会话管理"
+          ],
+          "items": [
+            {
+              "key": "createAgentSession",
+              "sub": "会话管理",
+              "title": "在指定沙盒创建 DSH 会话",
+              "verb": "POST",
+              "path": "/v1/agent/sessions",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 workspace_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。",
+              "example": "{\n  \"workspace_id\": \"{{targetWorkspace}}\"\n}",
+              "params": "JSON 对象，workspace_id 可选",
+              "codes": "201"
+            },
+            {
+              "key": "listAgentSessions",
+              "sub": "会话管理",
+              "title": "查询指定沙盒的会话列表",
+              "verb": "GET",
+              "path": "/v1/agent/sessions",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "仅限绑定账号的客户端。按需唤醒目标沙盒。只返回该工作区中的 DSH 会话。",
+              "example": "",
+              "params": "查询 workspace_id（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "getAgentSession",
+              "sub": "会话管理",
+              "title": "查询 DSH 会话状态",
+              "verb": "GET",
+              "path": "/v1/agent/sessions/{sessionId}",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "仅限绑定账号的客户端。按需唤醒目标沙盒。按原 ID 读取会话的运行状态和待处理输入。",
+              "example": "",
+              "params": "路径 sessionId，查询 workspace_id（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "getAgentSessionMessages",
+              "sub": "会话管理",
+              "title": "分页读取 DSH 历史消息",
+              "verb": "GET",
+              "path": "/v1/agent/sessions/{sessionId}/messages",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "仅限绑定账号的客户端。按需唤醒目标沙盒。默认读取最近一页。向前翻页时使用上次响应的 next_before_seq 和首个响应的 cursor。",
+              "example": "",
+              "params": "路径 sessionId，查询 workspace_id（可选），查询 before_seq（可选），查询 through_seq（可选），查询 max_messages（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "restoreAgentSession",
+              "sub": "会话管理",
+              "title": "恢复原 DSH 会话",
+              "verb": "POST",
+              "path": "/v1/agent/sessions/{sessionId}/restore",
+              "auth": "业务客户端 Bearer 令牌",
+              "note": "仅限绑定账号的客户端。按需唤醒目标沙盒。返回原会话状态和最近一页历史，不复制会话或重发消息。续聊时将 workspace_id 和 session_id 一并传入 POST /v1/agent/runs。",
+              "example": "{\n  \"workspace_id\": \"{{targetWorkspace}}\"\n}",
+              "params": "路径 sessionId，JSON 对象，workspace_id 可选",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s2-4"
+        },
+        {
+          "name": "默认沙盒操作",
+          "desc": "仅面向绑定账号的默认 CubeSandbox。需要匹配操作的 aresclaw.sandbox.* 权限。无法通过 workspace_id 选择其他沙盒。",
+          "sub": [
+            "实例生命周期",
+            "命令",
+            "在线文件"
+          ],
+          "items": [
+            {
+              "key": "getSandbox",
+              "sub": "实例生命周期",
+              "title": "查看默认沙盒状态",
+              "verb": "GET",
+              "path": "/v1/agent/sandbox",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.lifecycle",
+              "note": "不唤醒沙盒。仅操作绑定账号的默认沙盒。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "wakeSandbox",
+              "sub": "实例生命周期",
+              "title": "唤醒默认沙盒",
+              "verb": "POST",
+              "path": "/v1/agent/sandbox/wake",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.lifecycle",
+              "note": "按需创建、恢复或复用默认沙盒。仅操作绑定账号的默认沙盒。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "pauseSandbox",
+              "sub": "实例生命周期",
+              "title": "暂停默认沙盒",
+              "verb": "POST",
+              "path": "/v1/agent/sandbox/pause",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.lifecycle",
+              "note": "传入最近返回的实例 id 作为 sandboxId。仅操作绑定账号的默认沙盒。",
+              "example": "{\n  \"sandboxId\": \"{{sandboxId}}\"\n}",
+              "params": "JSON 必填 sandboxId",
+              "codes": "200"
+            },
+            {
+              "key": "destroySandbox",
+              "sub": "实例生命周期",
+              "title": "销毁默认沙盒的计算实例",
+              "verb": "POST",
+              "path": "/v1/agent/sandbox/destroy",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.lifecycle",
+              "note": "传入最近返回的实例 id 作为 sandboxId。销毁后只能按已有备份及会话策略恢复。仅操作绑定账号的默认沙盒。",
+              "example": "{\n  \"sandboxId\": \"{{sandboxId}}\"\n}",
+              "params": "JSON 必填 sandboxId",
+              "codes": "200"
+            },
+            {
+              "key": "executeCommand",
+              "sub": "命令",
+              "title": "执行命令",
+              "verb": "POST",
+              "path": "/v1/agent/sandbox/commands",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.exec",
+              "note": "以 user 身份从 /workspace/project 执行。sync 返回 JSON，stream 返回 NDJSON，background 返回任务 id。",
+              "example": "{\n  \"command\": \"pwd\",\n  \"mode\": \"sync\"\n}",
+              "params": "JSON 必填 command",
+              "codes": "200/202"
+            },
+            {
+              "key": "getCommand",
+              "sub": "命令",
+              "title": "查询后台命令",
+              "verb": "GET",
+              "path": "/v1/agent/sandbox/commands/{commandId}",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.exec",
+              "note": "限发起命令的客户端。结果保留 300 秒，启用共享存储时可跨副本查询。",
+              "example": "",
+              "params": "路径 commandId",
+              "codes": "200"
+            },
+            {
+              "key": "readSandboxFile",
+              "sub": "在线文件",
+              "title": "读取文件或列目录",
+              "verb": "GET",
+              "path": "/v1/agent/sandbox/files",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.files",
+              "note": "传 path 读取文件，传 list=1 列目录，省略 path 表示根目录，最多 1000 项。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。",
+              "example": "",
+              "params": "查询 path（可选），查询 list（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "writeSandboxFile",
+              "sub": "在线文件",
+              "title": "创建或覆盖文件",
+              "verb": "PUT",
+              "path": "/v1/agent/sandbox/files",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.files",
+              "note": "直接发送二进制文件，父目录必须存在。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。",
+              "example": "",
+              "params": "查询 path，原始文件字节",
+              "codes": "200"
+            },
+            {
+              "key": "deleteSandboxFile",
+              "sub": "在线文件",
+              "title": "删除普通文件",
+              "verb": "DELETE",
+              "path": "/v1/agent/sandbox/files",
+              "auth": "业务客户端 Bearer 令牌 · aresclaw.sandbox.files",
+              "note": "仅删除指定的普通文件。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。",
+              "example": "",
+              "params": "查询 path",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s2-5"
         }
       ],
       "anchor": "area2"
@@ -3053,6 +3390,18 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "codes": "200"
             },
             {
+              "key": "ready",
+              "sub": "服务检查",
+              "title": "检查网关是否就绪",
+              "verb": "GET",
+              "path": "/_ac/ready",
+              "auth": "无需登录",
+              "note": "网关就绪时返回 200。启用生命周期管理时，停止接收请求的阶段返回 503。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
               "key": "portalRedirect",
               "sub": "网页入口",
               "title": "跳转到门户首页",
@@ -3074,7 +3423,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "note": "HTML 页面。",
               "example": "",
               "params": "无必填参数",
-              "codes": "200 / 303"
+              "codes": "200/303"
             },
             {
               "key": "dshRoot",
@@ -3147,24 +3496,149 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "example": "",
               "params": "无必填参数",
               "codes": "200"
-            },
-            {
-              "key": "webAssets",
-              "sub": "静态资源",
-              "title": "获取已缓存的前端资源清单",
-              "verb": "GET",
-              "path": "/_ac/api/web-assets",
-              "auth": "网站登录",
-              "note": "仅在模板匹配且缓存非空时提供，不能添加查询参数。",
-              "example": "",
-              "params": "无必填参数",
-              "codes": "200"
             }
           ],
           "anchor": "s3-7"
         }
       ],
       "anchor": "area3"
+    },
+    {
+      "name": "管理与治理",
+      "desc": "管理员使用独立的 Bearer 令牌。未启用治理服务或未配置 ARES_ADMIN_TOKEN 时返回 404。",
+      "sections": [
+        {
+          "name": "用量与审计",
+          "desc": "查询按账号汇总的运行和存储指标，以及策略修改记录。要查看某个账号拥有的多个逻辑沙盒，使用其网页登录态下的 GET /_ac/api/workspaces。",
+          "sub": [
+            "集群和账号",
+            "策略变更"
+          ],
+          "items": [
+            {
+              "key": "adminOverview",
+              "sub": "集群和账号",
+              "title": "查看治理总览",
+              "verb": "GET",
+              "path": "/_ac/admin/overview",
+              "auth": "管理员 Bearer 令牌",
+              "note": "按治理库统计用户数、项目数、会话、产物与 S3 用量。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "adminSandboxes",
+              "sub": "集群和账号",
+              "title": "查询账号沙盒用量",
+              "verb": "GET",
+              "path": "/_ac/admin/sandboxes",
+              "auth": "管理员 Bearer 令牌",
+              "note": "按账号汇总的治理记录。支持状态、档位、业务模板、部门筛选及排序，默认按 S3 用量排序。",
+              "example": "",
+              "params": "查询 state（可选），查询 tier（可选），查询 profile（可选），查询 dept（可选），查询 sort（可选），查询 limit（可选），查询 offset（可选）",
+              "codes": "200"
+            },
+            {
+              "key": "adminSummary",
+              "sub": "集群和账号",
+              "title": "查看指定账号的用量与配额",
+              "verb": "GET",
+              "path": "/_ac/admin/users/{user}/summary",
+              "auth": "管理员 Bearer 令牌",
+              "note": "返回账号的沙盒摘要、策略、项目、存储计量和配额警告。",
+              "example": "",
+              "params": "路径 user",
+              "codes": "200"
+            },
+            {
+              "key": "adminAudit",
+              "sub": "策略变更",
+              "title": "查询策略审计日志",
+              "verb": "GET",
+              "path": "/_ac/admin/audit",
+              "auth": "管理员 Bearer 令牌",
+              "note": "可按目标类型和目标 ID 筛选。",
+              "example": "",
+              "params": "查询 targetType（可选），查询 targetId（可选），查询 limit（可选）",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s4-1"
+        },
+        {
+          "name": "治理策略",
+          "desc": "档位定义共享配置，用户覆盖项用于单独调整。写操作可带 X-Admin-Actor 标注操作者。",
+          "sub": [
+            "档位",
+            "用户覆盖"
+          ],
+          "items": [
+            {
+              "key": "adminTiers",
+              "sub": "档位",
+              "title": "查看策略档位",
+              "verb": "GET",
+              "path": "/_ac/admin/tiers",
+              "auth": "管理员 Bearer 令牌",
+              "note": "返回已配置档位及默认资源、配额和回收参数。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "adminPutTier",
+              "sub": "档位",
+              "title": "创建或覆盖档位",
+              "verb": "PUT",
+              "path": "/_ac/admin/tiers/{tierCode}",
+              "auth": "管理员 Bearer 令牌",
+              "note": "整条写入。省略字段使用服务端默认值。修改已有档位前先读取当前配置。",
+              "example": "{\n  \"idlePolicy\": \"pause\",\n  \"idlePauseSec\": 1800\n}",
+              "params": "路径 tierCode，请求头 X-Admin-Actor（可选），JSON 必填 idlePolicy",
+              "codes": "200"
+            },
+            {
+              "key": "getUserPolicy",
+              "sub": "用户覆盖",
+              "title": "查看用户策略",
+              "verb": "GET",
+              "path": "/_ac/admin/users/{user}/policy",
+              "auth": "管理员 Bearer 令牌",
+              "note": "返回用户覆盖项 override 和实际生效策略 effective。",
+              "example": "",
+              "params": "路径 user",
+              "codes": "200"
+            },
+            {
+              "key": "putUserPolicy",
+              "sub": "用户覆盖",
+              "title": "修改用户策略",
+              "verb": "PUT",
+              "path": "/_ac/admin/users/{user}/policy",
+              "auth": "管理员 Bearer 令牌",
+              "note": "省略字段保留原值，传 null 清除对应覆盖项。",
+              "example": "{\n  \"idlePolicy\": \"pause\",\n  \"idlePauseSec\": 1800\n}",
+              "params": "路径 user，请求头 X-Admin-Actor（可选），JSON 对象",
+              "codes": "200"
+            },
+            {
+              "key": "deleteUserPolicy",
+              "sub": "用户覆盖",
+              "title": "删除用户策略覆盖",
+              "verb": "DELETE",
+              "path": "/_ac/admin/users/{user}/policy",
+              "auth": "管理员 Bearer 令牌",
+              "note": "移除该账号的策略覆盖，用户与沙盒记录保留。",
+              "example": "",
+              "params": "路径 user，请求头 X-Admin-Actor（可选）",
+              "codes": "200"
+            }
+          ],
+          "anchor": "s4-2"
+        }
+      ],
+      "anchor": "area4"
     }
   ],
   "flows": [
@@ -3206,7 +3680,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
       ]
     },
     {
-      "name": "下载已同步文件",
+      "name": "下载归档包中的文件",
       "keys": [
         "archiveFiles",
         "archiveDownload"
@@ -3234,6 +3708,53 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
         "createSchedule",
         "getSchedule",
         "listScheduleRuns"
+      ]
+    },
+    {
+      "name": "按模板创建沙盒",
+      "keys": [
+        "listProfiles",
+        "createWorkspace",
+        "wake"
+      ]
+    },
+    {
+      "name": "指定沙盒续聊",
+      "keys": [
+        "createAgentSession",
+        "createRun",
+        "getRun",
+        "getAgentSessionMessages"
+      ]
+    },
+    {
+      "name": "取回会话产物",
+      "keys": [
+        "listAgentSessionArtifacts",
+        "downloadAgentSessionArtifact"
+      ]
+    },
+    {
+      "name": "操作默认沙盒",
+      "keys": [
+        "wakeSandbox",
+        "executeCommand",
+        "getCommand"
+      ]
+    },
+    {
+      "name": "查看用量和策略",
+      "keys": [
+        "adminOverview",
+        "adminSandboxes",
+        "adminSummary",
+        "getUserPolicy"
+      ]
+    },
+    {
+      "name": "查看 DSH 设置",
+      "keys": [
+        "settings/describe"
       ]
     }
   ]

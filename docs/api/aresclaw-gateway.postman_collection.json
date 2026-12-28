@@ -2,7 +2,7 @@
   "info": {
     "name": "AresClaw · 按使用场景查接口",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
-    "description": "网页先访问 GET /_ac/login。启用 OAuth 2.0 时在浏览器完成 OIDC 授权码登录，否则使用表单。后续网页请求使用网关 Cookie。外部系统的 /v1 接口另用 Bearer 令牌。 OAuth 回调仅供查阅。请逐条发送，集合包含删除、休眠、退出及执行任务等操作。"
+    "description": "网站使用登录 Cookie，/v1 使用 agentToken，管理接口使用 adminToken。targetWorkspace 填逻辑沙盒 ID。OAuth 回调只供查阅。请逐条调用，集合含删除、策略修改、执行命令及付费模型请求。"
   },
   "variable": [
     {
@@ -184,6 +184,36 @@
       "key": "model",
       "type": "string",
       "value": ""
+    },
+    {
+      "key": "targetWorkspace",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sandboxId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "commandId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "adminUser",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "tierCode",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "adminToken",
+      "value": "",
+      "type": "string"
     }
   ],
   "item": [
@@ -193,7 +223,7 @@
       "item": [
         {
           "name": "登录与沙盒",
-          "description": "先通过浏览器登录。OAuth 模式由认证中心回调，密码模式提交表单。查看上次同步的内容无需唤醒。",
+          "description": "网站使用登录 Cookie。创建逻辑沙盒后，通过 ws 选择目标，唤醒结果中的 redirect 是 DSH 访问入口。",
           "item": [
             {
               "name": "登录与退出",
@@ -216,6 +246,50 @@
                     "description": "未登录时，OAuth 模式返回 302，浏览器转到认证中心，临时 Cookie 有效期为 300 秒。密码模式返回 200 登录页。已有网站会话时返回 303，前往 /_ac/。",
                     "auth": {
                       "type": "noauth"
+                    }
+                  },
+                  "protocolProfileBehavior": {
+                    "followRedirects": false
+                  }
+                },
+                {
+                  "name": "使用账号和密码登录",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/x-www-form-urlencoded"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/login",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "login"
+                      ]
+                    },
+                    "description": "仅在未启用 OAuth 时提交 user、pass 表单。成功返回 303，后续请求沿用网站 Cookie。启用 OAuth 后返回 405，请从 GET /_ac/login 开始。 使用 URL 编码表单，最多 4096 字节。默认会话有效期 12 小时，可通过配置调整。",
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "body": {
+                      "mode": "urlencoded",
+                      "urlencoded": [
+                        {
+                          "key": "user",
+                          "value": "{{user}}",
+                          "type": "text"
+                        },
+                        {
+                          "key": "pass",
+                          "value": "{{pass}}",
+                          "type": "text"
+                        }
+                      ]
                     }
                   },
                   "protocolProfileBehavior": {
@@ -266,50 +340,6 @@
                   "name": "接收 OAuth 登录回调"
                 },
                 {
-                  "name": "使用账号和密码登录",
-                  "request": {
-                    "method": "POST",
-                    "header": [
-                      {
-                        "key": "Content-Type",
-                        "value": "application/x-www-form-urlencoded"
-                      }
-                    ],
-                    "url": {
-                      "raw": "{{baseUrl}}/_ac/login",
-                      "host": [
-                        "{{baseUrl}}"
-                      ],
-                      "path": [
-                        "_ac",
-                        "login"
-                      ]
-                    },
-                    "description": "仅在未启用 OAuth 时提交 user、pass 表单。成功返回 303，后续请求沿用网站 Cookie。启用 OAuth 后返回 405，请从 GET /_ac/login 开始。 使用 URL 编码表单，最多 4096 字节。默认会话有效期 12 小时，可通过配置调整。",
-                    "auth": {
-                      "type": "noauth"
-                    },
-                    "body": {
-                      "mode": "urlencoded",
-                      "urlencoded": [
-                        {
-                          "key": "user",
-                          "value": "{{user}}",
-                          "type": "text"
-                        },
-                        {
-                          "key": "pass",
-                          "value": "{{pass}}",
-                          "type": "text"
-                        }
-                      ]
-                    }
-                  },
-                  "protocolProfileBehavior": {
-                    "followRedirects": false
-                  }
-                },
-                {
                   "name": "退出网站并清除 Cookie",
                   "request": {
                     "method": "POST",
@@ -324,13 +354,211 @@
                         "logout"
                       ]
                     },
-                    "description": "清除当前站点会话并跳转。最后一个网站会话退出时异步尝试保存工作区并回收沙盒。此操作不注销上游认证中心会话。",
+                    "description": "结束当前网站会话，不注销上游认证中心。最后一个网站会话退出时，网关异步尝试保存并回收该账号的默认沙盒。",
                     "auth": {
                       "type": "noauth"
                     }
                   },
                   "protocolProfileBehavior": {
                     "followRedirects": false
+                  }
+                }
+              ]
+            },
+            {
+              "name": "业务模板与沙盒",
+              "item": [
+                {
+                  "name": "列出可选业务模板",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/profiles",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "profiles"
+                      ]
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "使用返回的 code 作为创建时的 profileCode。查看文件、会话、个人配置及 Skill 的策略。"
+                  }
+                },
+                {
+                  "name": "列出当前账号的沙盒",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/workspaces",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "workspaces"
+                      ]
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "返回逻辑沙盒及其 entryUrl。sandboxId 随计算实例重建而变化。"
+                  }
+                },
+                {
+                  "name": "按业务模板新建沙盒",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/workspaces",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "workspaces"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"name\": \"项目分析\",\n  \"profileCode\": \"standard\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "创建逻辑沙盒记录，首次唤醒时分配计算实例。name 去除首尾空格后为 1 至 64 个字符。"
+                  },
+                  "event": [
+                    {
+                      "listen": "test",
+                      "script": {
+                        "type": "text/javascript",
+                        "exec": [
+                          "if (pm.response.code >= 200 && pm.response.code < 300 && pm.response.headers.get(\"Content-Type\")?.includes(\"application/json\")) {",
+                          "  const value = pm.response.json().workspaceId",
+                          "  if (value) pm.collectionVariables.set('targetWorkspace', value)",
+                          "}"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "name": "删除已终止的非默认沙盒记录",
+                  "request": {
+                    "method": "DELETE",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/workspaces/{{targetWorkspace}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "workspaces",
+                        "{{targetWorkspace}}"
+                      ]
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "只允许删除当前用户已终止的非默认沙盒。该操作不销毁运行或暂停中的实例，也不清空 S3。"
+                  }
+                },
+                {
+                  "name": "查询沙盒回收与备份策略",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/workspace/policy",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "workspace",
+                        "policy"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "读取当前策略和 version。服务未配置工作区策略时返回 404。"
+                  }
+                },
+                {
+                  "name": "调整沙盒回收与备份策略",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/workspace/policy",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "workspace",
+                        "policy"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"mode\": \"pause\",\n  \"expectedVersion\": 0\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "使用最新 version 作为 expectedVersion。禁止自行修改的模板返回 403。无备份且采用 kill 回收时需显式确认数据丢失。"
                   }
                 }
               ]
@@ -352,9 +580,17 @@
                         "_ac",
                         "api",
                         "overview"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "登录后即可查看。sessions 和 files 来自上次同步，sandbox 是当前运行状态。\n\n沙盒状态、生命周期事件、最近一次归档的会话和文件。配置资源缓存时可能有 webAssets。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "显示沙盒当前状态和生命周期事件。sessions 和 files 来自最近的归档索引。webAssets 为 true 表示配置了静态资源缓存。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -374,9 +610,23 @@
                         "_ac",
                         "api",
                         "state"
+                      ],
+                      "query": [
+                        {
+                          "key": "connection",
+                          "value": "1",
+                          "description": "出现此参数时仅返回连接状态和是否需要重连。",
+                          "disabled": true
+                        },
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "登录后即可查看。sandbox.state 表示运行状态，manifest 为 null 表示尚无同步记录。\n\n仅读取状态和归档摘要。manifest 在首次归档前为 null。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "默认返回当前沙盒和归档状态。带 connection 参数时只返回 workspaceId、sandbox.state 和 reconnect。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -396,12 +646,43 @@
                         "_ac",
                         "api",
                         "activity"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "上报用户活动时间。响应 204，无需读取返回体。\n\n更新活跃时间。请求体与响应体均为空。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "上报用户活动时间。响应 204，无需读取返回体。",
                     "auth": {
                       "type": "noauth"
                     }
+                  }
+                },
+                {
+                  "name": "查看账号的用量与配额",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/account/summary",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "account",
+                        "summary"
+                      ]
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "治理统计按账号汇总。计量有更新周期，不能代替实时沙盒清单。"
                   }
                 }
               ]
@@ -423,9 +704,17 @@
                         "_ac",
                         "api",
                         "wake"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "等待 state=running 后再调用 DSH。复用在线沙盒，已暂停时先尝试连接原实例。网关在建立或重建 DSH 登录态时通过 Cookie: w3-sso=<access_token> 传给沙盒认证插件。后续 HTTP 和 WebSocket 请求只使用 DSH 会话 Cookie。",
+                    "description": "按 ws 复用、恢复或创建计算实例。state=running 后在 redirect 指定的入口访问 DSH。workspaceId 标识逻辑沙盒，sandboxId 标识当前计算实例。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -445,9 +734,17 @@
                         "_ac",
                         "api",
                         "sync"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "保存当前工作区与会话。成功后可根据 revision 和 updatedAt 确认本次同步。\n\n归档工作区与会话，返回归档版本和条目数。无请求体。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "按当前沙盒策略同步，返回最近归档的版本、时间和索引计数。使用来宾 Restic 快照时，fileCount 不代表快照中的文件数。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -467,12 +764,50 @@
                         "_ac",
                         "api",
                         "sleep"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "先保存再尝试暂停或回收。下次使用 wake 恢复，返回状态以 state 为准。\n\n保存状态并尝试暂停或回收，实际状态以 state 为准。无请求体。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "先保存再尝试暂停或回收。下次使用 wake 恢复，返回状态以 state 为准。",
                     "auth": {
                       "type": "noauth"
                     }
+                  }
+                },
+                {
+                  "name": "重连运行中的沙盒",
+                  "request": {
+                    "method": "POST",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/reconnect",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "reconnect"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "仅尝试重新绑定当前运行的实例。无法连接时返回 409，可重新查询状态。"
                   }
                 }
               ]
@@ -1096,9 +1431,17 @@
                         "_ac",
                         "api",
                         "sessions"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "登录即可查看。用 sessions 数组中的 sessionId 查询对应的已同步消息。\n\n读取归档索引，未归档时 revision 为 0，updatedAt 为 null。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "从归档索引读取 sessionId。未归档时 revision 为 0，updatedAt 为 null。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -1119,9 +1462,17 @@
                         "api",
                         "sessions",
                         "{{archiveSessionId}}"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "传入已同步的 sessionId。如果要接着聊天，先唤醒沙盒，再用同一个会话 ID 发消息。\n\n包含消息、思考和工具记录。使用已归档的会话 ID。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "传入已同步的 sessionId。如果要接着聊天，先唤醒沙盒，再用同一个会话 ID 发消息。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -1812,7 +2163,7 @@
         },
         {
           "name": "文件与工作区",
-          "description": "取回上次保存的文件可直接下载。读取正在编辑的文件时先唤醒沙盒。发给模型的附件在“发消息与选模型”中。",
+          "description": "归档下载只针对包含工作区归档包的版本。来宾 Restic 快照需要在恢复后的实例里读取。在线文件方法使用 DSH 会话。",
           "item": [
             {
               "name": "上次同步的文件 · 无需唤醒",
@@ -1831,9 +2182,17 @@
                         "_ac",
                         "api",
                         "files"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
                       ]
                     },
-                    "description": "无需唤醒。下一步把列表中的 path 用作下载接口的查询参数。\n\n读取最近一次归档的文件索引。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "读取最近一次归档的文件索引。使用来宾 Restic 快照或关闭文件备份时，此索引可为空，不能据此判断沙盒内文件是否存在。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -1860,13 +2219,75 @@
                           "key": "path",
                           "value": "{{archivePath}}",
                           "description": "从 files 列表取得的相对路径"
+                        },
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
                         }
                       ]
                     },
-                    "description": "使用上次同步所得的相对路径，查询参数需 URL 编码。返回文件字节。\n\n按工作区相对路径读取最近归档。路径须 URL 编码。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "仅适用于包含工作区归档包的清单。来宾 Restic 快照不提供该下载，返回 404 workspace-archive-unavailable。",
                     "auth": {
                       "type": "noauth"
                     }
+                  }
+                }
+              ]
+            },
+            {
+              "name": "网页会话文件",
+              "item": [
+                {
+                  "name": "申请网页会话文件的 S3 签名",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      },
+                      {
+                        "key": "Origin",
+                        "value": "{{baseUrl}}",
+                        "description": "",
+                        "disabled": false
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/api/artifacts/presign",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "api",
+                        "artifacts",
+                        "presign"
+                      ],
+                      "query": [
+                        {
+                          "key": "ws",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"name\": \"example.txt\",\n  \"bytes\": 0,\n  \"sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\n  \"sessionId\": \"{{sessionId}}\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "上传时提供 name、bytes 和小写十六进制 sha256，下载时提供 id。按返回的 method、url、headers 直接访问 S3，签名有效期 300 秒，单文件最多 16 MiB。必须带 Origin 和会话 sessionId。"
                   }
                 }
               ]
@@ -2957,7 +3378,7 @@
       "item": [
         {
           "name": "执行任务",
-          "description": "用 prompt 提交任务，保存 run_id，按这个 ID 查询进度和最终回答。",
+          "description": "提交 prompt，默认返回 202 和 run_id。流式提交使用 Accept: text/event-stream，返回 200 和 SSE。",
           "item": [
             {
               "name": "提交与查询",
@@ -2976,6 +3397,12 @@
                       {
                         "key": "Content-Type",
                         "value": "application/json"
+                      },
+                      {
+                        "key": "Accept",
+                        "value": "text/event-stream",
+                        "disabled": true,
+                        "description": "启用后返回 SSE。"
                       }
                     ],
                     "url": {
@@ -2989,7 +3416,7 @@
                         "runs"
                       ]
                     },
-                    "description": "prompt 必填。batch 使用独立环境，personal 需要绑定网站账号。返回 202 后按 run_id 查询。\n\n异步提交，记录 run_id 后查询结果。personal 可以复用会话，batch 在隔离环境执行。仅在 batch 模式使用输入制品。\n\n使用集合变量 agentToken。",
+                    "description": "personal 用 workspace_id 选择绑定账号下的沙盒，续聊时同时传 session_id。batch 使用独立环境，仅该模式接受输入产物。默认返回 202 JSON。设置 Accept: text/event-stream 可接收 SSE。相同幂等键和参数的重试只返回已有任务快照。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3016,7 +3443,7 @@
                       "script": {
                         "type": "text/javascript",
                         "exec": [
-                          "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                          "if (pm.response.code === 202) {",
                           "  const value = pm.response.json().run_id",
                           "  if (value) pm.collectionVariables.set('runId', value)",
                           "}"
@@ -3024,6 +3451,35 @@
                       }
                     }
                   ]
+                },
+                {
+                  "name": "列出最近提交的任务",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/runs",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "runs"
+                      ]
+                    },
+                    "description": "按创建时间倒序返回最新 100 条，当前不支持分页。",
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    }
+                  }
                 },
                 {
                   "name": "查询任务进度、回答和结果文件",
@@ -3042,36 +3498,7 @@
                         "{{runId}}"
                       ]
                     },
-                    "description": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。\n\n成功后读取 text 和 artifacts。waiting 表示需要人工处理。unknown 时先确认原任务的执行结果。\n\n使用集合变量 agentToken。",
-                    "auth": {
-                      "type": "bearer",
-                      "bearer": [
-                        {
-                          "key": "token",
-                          "type": "string",
-                          "value": "{{agentToken}}"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "列出最近提交的任务",
-                  "request": {
-                    "method": "GET",
-                    "header": [],
-                    "url": {
-                      "raw": "{{baseUrl}}/v1/agent/runs",
-                      "host": [
-                        "{{baseUrl}}"
-                      ],
-                      "path": [
-                        "v1",
-                        "agent",
-                        "runs"
-                      ]
-                    },
-                    "description": "按创建时间倒序返回最新 100 条，当前不支持分页。\n\n使用集合变量 agentToken。",
+                    "description": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3102,7 +3529,7 @@
                         "cancel"
                       ]
                     },
-                    "description": "无请求体。可能先进入 cancelling。已经运行或等待中的 personal 任务需在原会话取消。\n\n使用集合变量 agentToken。",
+                    "description": "无请求体。可能先进入 cancelling。已经运行或等待中的 personal 任务需在原会话取消。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3121,8 +3548,92 @@
         },
         {
           "name": "任务输入与结果文件",
-          "description": "上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。",
+          "description": "用 outputs 指定工作区根目录文件名。成功的 personal 任务按客户端、沙盒和会话保留产物，销毁计算实例后仍可下载。",
           "item": [
+            {
+              "name": "会话产物",
+              "item": [
+                {
+                  "name": "查询 DSH 会话产物",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sessions/{{sessionId}}/artifacts?workspace_id={{targetWorkspace}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sessions",
+                        "{{sessionId}}",
+                        "artifacts"
+                      ],
+                      "query": [
+                        {
+                          "key": "workspace_id",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 工作区 ID。省略时使用绑定账号的默认沙盒。",
+                          "disabled": false
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。仅列出成功的 personal 任务通过 outputs 保存的文件。按任务创建时间倒序排列，保留各轮同名文件。没有匹配的产物时返回空列表。"
+                  }
+                },
+                {
+                  "name": "下载 DSH 会话产物",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sessions/{{sessionId}}/artifacts/{{artifactId}}?workspace_id={{targetWorkspace}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sessions",
+                        "{{sessionId}}",
+                        "artifacts",
+                        "{{artifactId}}"
+                      ],
+                      "query": [
+                        {
+                          "key": "workspace_id",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 工作区 ID。省略时使用绑定账号的默认沙盒。",
+                          "disabled": false
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。下载指定产物，服务端校验 SHA-256 后返回附件。"
+                  }
+                }
+              ]
+            },
             {
               "name": "上传与下载",
               "item": [
@@ -3153,7 +3664,7 @@
                         }
                       ]
                     },
-                    "description": "文件名放在查询参数 name，直接发送二进制文件，单个文件最大 16 MiB。返回的 id 传入 batch 任务的 input_artifact_ids。\n\nname 放在查询串，请求体直接传文件字节，最多 16 MiB。返回的 id 用于输入制品列表或下载。\n\n使用集合变量 agentToken。",
+                    "description": "文件名放在查询参数 name，直接发送二进制文件，单个文件最大 16 MiB。返回的 id 传入 batch 任务的 input_artifact_ids。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3202,7 +3713,7 @@
                         "{{artifactId}}"
                       ]
                     },
-                    "description": "用上传返回的 id，或执行结果 artifacts 中的 id 下载。\n\n当前客户端的制品，服务端校验 SHA-256 后返回附件。\n\n使用集合变量 agentToken。",
+                    "description": "输入上传返回的 id 或任务结果 artifacts 中的 id。网关按客户端校验归属和 SHA-256 后返回附件。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3213,6 +3724,49 @@
                         }
                       ]
                     }
+                  }
+                },
+                {
+                  "name": "申请任务文件的 S3 签名",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/artifacts/presign",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "artifacts",
+                        "presign"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"name\": \"example.txt\",\n  \"bytes\": 0,\n  \"sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "上传时提供 name、bytes 和小写十六进制 sha256，下载时提供 id。按返回的 method、url、headers 直接访问 S3，签名有效期 300 秒，单文件最多 16 MiB。文件属于当前客户端，与网页会话文件隔离。"
                   }
                 }
               ]
@@ -3253,7 +3807,7 @@
                         "schedules"
                       ]
                     },
-                    "description": "at 和 cron 二选一。使用 at 指定带时区的日期时间，或用五段 cron 指定周期。默认时区 Asia/Shanghai。\n\n选择 at 或 cron 其中一项。at 必须带时区，cron 默认按 Asia/Shanghai 解析。\n\n使用集合变量 agentToken。",
+                    "description": "at 和 cron 二选一。at 需包含 Z 或时区偏移，cron 使用五段表达式，timezone 默认 Asia/Shanghai。personal 可指定 workspace_id 及 session_id。计划与网页 DSH 定时任务独立。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3305,7 +3859,7 @@
                         "schedules"
                       ]
                     },
-                    "description": "仅返回未删除的计划。按创建时间倒序返回最新 100 条，当前不支持分页。\n\n使用集合变量 agentToken。",
+                    "description": "仅返回未删除的计划。按创建时间倒序返回最新 100 条，当前不支持分页。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3335,7 +3889,7 @@
                         "{{scheduleId}}"
                       ]
                     },
-                    "description": "next_at 为下次触发的 Unix 毫秒时间戳，可为 null。\n\n使用集合变量 agentToken。",
+                    "description": "next_at 为下次触发的 Unix 毫秒时间戳，可为 null。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3353,6 +3907,36 @@
             {
               "name": "执行与管理",
               "item": [
+                {
+                  "name": "删除计划",
+                  "request": {
+                    "method": "DELETE",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/schedules/{{scheduleId}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "schedules",
+                        "{{scheduleId}}"
+                      ]
+                    },
+                    "description": "计划进入 deleted 状态，后续查询返回 404。无请求体。",
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    }
+                  }
+                },
                 {
                   "name": "立即额外执行一次",
                   "request": {
@@ -3378,7 +3962,7 @@
                         "run"
                       ]
                     },
-                    "description": "按计划已有配置提交新任务。用返回的 run_id 查询本次结果。\n\n创建一次关联计划的独立任务，无请求体。\n\n使用集合变量 agentToken。",
+                    "description": "按计划已有配置提交新任务。用返回的 run_id 查询本次结果。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3423,7 +4007,7 @@
                         "runs"
                       ]
                     },
-                    "description": "按创建时间倒序返回最新 100 条，当前不支持分页。\n\n使用集合变量 agentToken。",
+                    "description": "按创建时间倒序返回最新 100 条，当前不支持分页。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3454,7 +4038,7 @@
                         "pause"
                       ]
                     },
-                    "description": "暂停后 next_at 为空。无请求体。\n\n使用集合变量 agentToken。",
+                    "description": "暂停后 next_at 为空。无请求体。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3485,7 +4069,7 @@
                         "resume"
                       ]
                     },
-                    "description": "重新计算下次触发时间。无请求体。\n\n使用集合变量 agentToken。",
+                    "description": "重新计算下次触发时间。无请求体。",
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3497,25 +4081,48 @@
                       ]
                     }
                   }
-                },
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "DSH 会话与历史",
+          "description": "仅限绑定账号的业务客户端。workspace_id 指定逻辑沙盒，GET 用查询参数，POST 用 JSON，省略时使用账号默认沙盒。会话读写按需唤醒实例。",
+          "item": [
+            {
+              "name": "会话管理",
+              "item": [
                 {
-                  "name": "删除计划",
+                  "name": "在指定沙盒创建 DSH 会话",
                   "request": {
-                    "method": "DELETE",
-                    "header": [],
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
                     "url": {
-                      "raw": "{{baseUrl}}/v1/agent/schedules/{{scheduleId}}",
+                      "raw": "{{baseUrl}}/v1/agent/sessions",
                       "host": [
                         "{{baseUrl}}"
                       ],
                       "path": [
                         "v1",
                         "agent",
-                        "schedules",
-                        "{{scheduleId}}"
+                        "sessions"
                       ]
                     },
-                    "description": "计划进入 deleted 状态，后续查询返回 404。无请求体。\n\n使用集合变量 agentToken。",
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"workspace_id\": \"{{targetWorkspace}}\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
                     "auth": {
                       "type": "bearer",
                       "bearer": [
@@ -3525,7 +4132,598 @@
                           "value": "{{agentToken}}"
                         }
                       ]
+                    },
+                    "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 workspace_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。"
+                  },
+                  "event": [
+                    {
+                      "listen": "test",
+                      "script": {
+                        "type": "text/javascript",
+                        "exec": [
+                          "if (pm.response.code >= 200 && pm.response.code < 300 && pm.response.headers.get(\"Content-Type\")?.includes(\"application/json\")) {",
+                          "  const value = pm.response.json().session_id",
+                          "  if (value) pm.collectionVariables.set('sessionId', value)",
+                          "}"
+                        ]
+                      }
                     }
+                  ]
+                },
+                {
+                  "name": "查询指定沙盒的会话列表",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sessions?workspace_id={{targetWorkspace}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sessions"
+                      ],
+                      "query": [
+                        {
+                          "key": "workspace_id",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 工作区 ID。省略时使用绑定账号的默认沙盒。",
+                          "disabled": false
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。只返回该工作区中的 DSH 会话。"
+                  }
+                },
+                {
+                  "name": "查询 DSH 会话状态",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sessions/{{sessionId}}?workspace_id={{targetWorkspace}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sessions",
+                        "{{sessionId}}"
+                      ],
+                      "query": [
+                        {
+                          "key": "workspace_id",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 工作区 ID。省略时使用绑定账号的默认沙盒。",
+                          "disabled": false
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。按原 ID 读取会话的运行状态和待处理输入。"
+                  }
+                },
+                {
+                  "name": "分页读取 DSH 历史消息",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sessions/{{sessionId}}/messages?workspace_id={{targetWorkspace}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sessions",
+                        "{{sessionId}}",
+                        "messages"
+                      ],
+                      "query": [
+                        {
+                          "key": "workspace_id",
+                          "value": "{{targetWorkspace}}",
+                          "description": "AresClaw 工作区 ID。省略时使用绑定账号的默认沙盒。",
+                          "disabled": false
+                        },
+                        {
+                          "key": "before_seq",
+                          "value": "",
+                          "description": "只读该序号之前的记录。",
+                          "disabled": true
+                        },
+                        {
+                          "key": "through_seq",
+                          "value": "",
+                          "description": "固定到首个响应的 cursor，避免翻页时混入新消息。",
+                          "disabled": true
+                        },
+                        {
+                          "key": "max_messages",
+                          "value": "50",
+                          "description": "每页消息数。",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。默认读取最近一页。向前翻页时使用上次响应的 next_before_seq 和首个响应的 cursor。"
+                  }
+                },
+                {
+                  "name": "恢复原 DSH 会话",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sessions/{{sessionId}}/restore",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sessions",
+                        "{{sessionId}}",
+                        "restore"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"workspace_id\": \"{{targetWorkspace}}\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。返回原会话状态和最近一页历史，不复制会话或重发消息。续聊时将 workspace_id 和 session_id 一并传入 POST /v1/agent/runs。"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "默认沙盒操作",
+          "description": "仅面向绑定账号的默认 CubeSandbox。需要匹配操作的 aresclaw.sandbox.* 权限。无法通过 workspace_id 选择其他沙盒。",
+          "item": [
+            {
+              "name": "实例生命周期",
+              "item": [
+                {
+                  "name": "查看默认沙盒状态",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox"
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "不唤醒沙盒。仅操作绑定账号的默认沙盒。"
+                  }
+                },
+                {
+                  "name": "唤醒默认沙盒",
+                  "request": {
+                    "method": "POST",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/wake",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "wake"
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "按需创建、恢复或复用默认沙盒。仅操作绑定账号的默认沙盒。"
+                  },
+                  "event": [
+                    {
+                      "listen": "test",
+                      "script": {
+                        "type": "text/javascript",
+                        "exec": [
+                          "if (pm.response.code === 200) pm.collectionVariables.set('sandboxId', pm.response.json().id)"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "name": "暂停默认沙盒",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/pause",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "pause"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"sandboxId\": \"{{sandboxId}}\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "传入最近返回的实例 id 作为 sandboxId。仅操作绑定账号的默认沙盒。"
+                  }
+                },
+                {
+                  "name": "销毁默认沙盒的计算实例",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/destroy",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "destroy"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"sandboxId\": \"{{sandboxId}}\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "传入最近返回的实例 id 作为 sandboxId。销毁后只能按已有备份及会话策略恢复。仅操作绑定账号的默认沙盒。"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "命令",
+              "item": [
+                {
+                  "name": "执行命令",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/commands",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "commands"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"command\": \"pwd\",\n  \"mode\": \"sync\"\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "以 user 身份从 /workspace/project 执行。sync 返回 JSON，stream 返回 NDJSON，background 返回任务 id。"
+                  },
+                  "event": [
+                    {
+                      "listen": "test",
+                      "script": {
+                        "type": "text/javascript",
+                        "exec": [
+                          "if (pm.response.code >= 200 && pm.response.code < 300 && pm.response.headers.get(\"Content-Type\")?.includes(\"application/json\")) {",
+                          "  const value = pm.response.json().id",
+                          "  if (value) pm.collectionVariables.set('commandId', value)",
+                          "}"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "name": "查询后台命令",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/commands/{{commandId}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "commands",
+                        "{{commandId}}"
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "限发起命令的客户端。结果保留 300 秒，启用共享存储时可跨副本查询。"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "在线文件",
+              "item": [
+                {
+                  "name": "读取文件或列目录",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/files?path={{livePath}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "files"
+                      ],
+                      "query": [
+                        {
+                          "key": "path",
+                          "value": "{{livePath}}",
+                          "description": "",
+                          "disabled": false
+                        },
+                        {
+                          "key": "list",
+                          "value": "1",
+                          "description": "",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "传 path 读取文件，传 list=1 列目录，省略 path 表示根目录，最多 1000 项。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。"
+                  }
+                },
+                {
+                  "name": "创建或覆盖文件",
+                  "request": {
+                    "method": "PUT",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/octet-stream"
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/files?path={{livePath}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "files"
+                      ],
+                      "query": [
+                        {
+                          "key": "path",
+                          "value": "{{livePath}}",
+                          "description": "",
+                          "disabled": false
+                        }
+                      ]
+                    },
+                    "body": {
+                      "mode": "file",
+                      "file": {
+                        "src": null
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "直接发送二进制文件，父目录必须存在。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。"
+                  }
+                },
+                {
+                  "name": "删除普通文件",
+                  "request": {
+                    "method": "DELETE",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/agent/sandbox/files?path={{livePath}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "agent",
+                        "sandbox",
+                        "files"
+                      ],
+                      "query": [
+                        {
+                          "key": "path",
+                          "value": "{{livePath}}",
+                          "description": "",
+                          "disabled": false
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{agentToken}}"
+                        }
+                      ]
+                    },
+                    "description": "仅删除指定的普通文件。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。"
                   }
                 }
               ]
@@ -7826,10 +9024,31 @@
                         "health"
                       ]
                     },
-                    "description": "任何人都能查询网关运行模式和存储类型，不涉及登录或启动沙盒。\n\n无需登录。仅返回网关状态、运行模式和存储类型。\n\n无需认证。",
+                    "description": "任何人都能查询网关运行模式和存储类型，不涉及登录或启动沙盒。",
                     "auth": {
                       "type": "noauth"
                     }
+                  }
+                },
+                {
+                  "name": "检查网关是否就绪",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/ready",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "ready"
+                      ]
+                    },
+                    "auth": {
+                      "type": "noauth"
+                    },
+                    "description": "网关就绪时返回 200。启用生命周期管理时，停止接收请求的阶段返回 503。"
                   }
                 }
               ]
@@ -7851,7 +9070,7 @@
                         "_ac"
                       ]
                     },
-                    "description": "未登录时前往登录页。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "未登录时前往登录页。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -7875,7 +9094,7 @@
                         ""
                       ]
                     },
-                    "description": "HTML 页面。\n\n使用网页登录后保存的 Cookie。",
+                    "description": "HTML 页面。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -7950,7 +9169,7 @@
                         "portal.css"
                       ]
                     },
-                    "description": "公开静态资源。\n\n无需认证。",
+                    "description": "公开静态资源。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -7971,7 +9190,7 @@
                         "portal.js"
                       ]
                     },
-                    "description": "公开静态资源。\n\n无需认证。",
+                    "description": "公开静态资源。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -7992,7 +9211,7 @@
                         "activity.mjs"
                       ]
                     },
-                    "description": "公开静态资源。\n\n无需认证。",
+                    "description": "公开静态资源。",
                     "auth": {
                       "type": "noauth"
                     }
@@ -8013,32 +9232,429 @@
                         "http-compat.js"
                       ]
                     },
-                    "description": "公开静态资源。\n\n无需认证。",
+                    "description": "公开静态资源。",
                     "auth": {
                       "type": "noauth"
                     }
                   }
-                },
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "管理与治理",
+      "description": "管理员使用独立的 Bearer 令牌。未启用治理服务或未配置 ARES_ADMIN_TOKEN 时返回 404。",
+      "item": [
+        {
+          "name": "用量与审计",
+          "description": "查询按账号汇总的运行和存储指标，以及策略修改记录。要查看某个账号拥有的多个逻辑沙盒，使用其网页登录态下的 GET /_ac/api/workspaces。",
+          "item": [
+            {
+              "name": "集群和账号",
+              "item": [
                 {
-                  "name": "获取已缓存的前端资源清单",
+                  "name": "查看治理总览",
                   "request": {
                     "method": "GET",
                     "header": [],
                     "url": {
-                      "raw": "{{baseUrl}}/_ac/api/web-assets",
+                      "raw": "{{baseUrl}}/_ac/admin/overview",
                       "host": [
                         "{{baseUrl}}"
                       ],
                       "path": [
                         "_ac",
-                        "api",
-                        "web-assets"
+                        "admin",
+                        "overview"
                       ]
                     },
-                    "description": "仅在模板匹配且缓存非空时提供，不能添加查询参数。\n\n使用网页登录后保存的 Cookie。",
                     "auth": {
-                      "type": "noauth"
-                    }
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "按治理库统计用户数、项目数、会话、产物与 S3 用量。"
+                  }
+                },
+                {
+                  "name": "查询账号沙盒用量",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/sandboxes",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "sandboxes"
+                      ],
+                      "query": [
+                        {
+                          "key": "state",
+                          "value": "",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "tier",
+                          "value": "",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "profile",
+                          "value": "",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "dept",
+                          "value": "",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "sort",
+                          "value": "",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "limit",
+                          "value": "50",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "offset",
+                          "value": "0",
+                          "description": "",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "按账号汇总的治理记录。支持状态、档位、业务模板、部门筛选及排序，默认按 S3 用量排序。"
+                  }
+                },
+                {
+                  "name": "查看指定账号的用量与配额",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/users/{{adminUser}}/summary",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "users",
+                        "{{adminUser}}",
+                        "summary"
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "返回账号的沙盒摘要、策略、项目、存储计量和配额警告。"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "策略变更",
+              "item": [
+                {
+                  "name": "查询策略审计日志",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/audit",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "audit"
+                      ],
+                      "query": [
+                        {
+                          "key": "targetType",
+                          "value": "",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "targetId",
+                          "value": "",
+                          "description": "",
+                          "disabled": true
+                        },
+                        {
+                          "key": "limit",
+                          "value": "50",
+                          "description": "",
+                          "disabled": true
+                        }
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "可按目标类型和目标 ID 筛选。"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "治理策略",
+          "description": "档位定义共享配置，用户覆盖项用于单独调整。写操作可带 X-Admin-Actor 标注操作者。",
+          "item": [
+            {
+              "name": "档位",
+              "item": [
+                {
+                  "name": "查看策略档位",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/tiers",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "tiers"
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "返回已配置档位及默认资源、配额和回收参数。"
+                  }
+                },
+                {
+                  "name": "创建或覆盖档位",
+                  "request": {
+                    "method": "PUT",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      },
+                      {
+                        "key": "X-Admin-Actor",
+                        "value": "",
+                        "description": "用于审计，省略时为 admin。",
+                        "disabled": true
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/tiers/{{tierCode}}",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "tiers",
+                        "{{tierCode}}"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"idlePolicy\": \"pause\",\n  \"idlePauseSec\": 1800\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "整条写入。省略字段使用服务端默认值。修改已有档位前先读取当前配置。"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "用户覆盖",
+              "item": [
+                {
+                  "name": "查看用户策略",
+                  "request": {
+                    "method": "GET",
+                    "header": [],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/users/{{adminUser}}/policy",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "users",
+                        "{{adminUser}}",
+                        "policy"
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "返回用户覆盖项 override 和实际生效策略 effective。"
+                  }
+                },
+                {
+                  "name": "修改用户策略",
+                  "request": {
+                    "method": "PUT",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      },
+                      {
+                        "key": "X-Admin-Actor",
+                        "value": "",
+                        "description": "用于审计，省略时为 admin。",
+                        "disabled": true
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/users/{{adminUser}}/policy",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "users",
+                        "{{adminUser}}",
+                        "policy"
+                      ]
+                    },
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"idlePolicy\": \"pause\",\n  \"idlePauseSec\": 1800\n}",
+                      "options": {
+                        "raw": {
+                          "language": "json"
+                        }
+                      }
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "省略字段保留原值，传 null 清除对应覆盖项。"
+                  }
+                },
+                {
+                  "name": "删除用户策略覆盖",
+                  "request": {
+                    "method": "DELETE",
+                    "header": [
+                      {
+                        "key": "X-Admin-Actor",
+                        "value": "",
+                        "description": "用于审计，省略时为 admin。",
+                        "disabled": true
+                      }
+                    ],
+                    "url": {
+                      "raw": "{{baseUrl}}/_ac/admin/users/{{adminUser}}/policy",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "_ac",
+                        "admin",
+                        "users",
+                        "{{adminUser}}",
+                        "policy"
+                      ]
+                    },
+                    "auth": {
+                      "type": "bearer",
+                      "bearer": [
+                        {
+                          "key": "token",
+                          "type": "string",
+                          "value": "{{adminToken}}"
+                        }
+                      ]
+                    },
+                    "description": "移除该账号的策略覆盖，用户与沙盒记录保留。"
                   }
                 }
               ]

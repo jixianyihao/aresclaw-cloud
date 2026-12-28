@@ -1,12 +1,15 @@
 # 从 Git 在内网构建
 
-**Final v1.2 生产环境**沿用本文的源码、依赖、镜像导入和网关构建步骤。第 4 节最后的普通模板构建和单节点部署只用于开发。生产环境改用[生产模板](template/README.md)、[双池计算节点](compute/README.md)和[生产部署说明](production/README.md)，部署后按[八项验收](acceptance/README.md)检查。不要在同一命名空间先后应用两套部署清单。
+本页适用于内网可以拉取外部源码、依赖和镜像，构建结果只向内网发布的场景。只编译网关时执行第 1 节即可。准备完整环境时，按下表选择后续步骤。
 
-适用于能拉外网、只向内网发布的开发环境。只编译网关时执行第一节即可。全新部署还需要准备 CubeSandbox、镜像仓库和计算节点。企业 DSH 插件由内网团队维护。
+| 目标 | 构建后继续 |
+| --- | --- |
+| 单节点开发 | [安装说明](START-HERE.md)。使用 `site.env`、`k8s/deploy.py` 和普通 DSH 模板 |
+| 生产多副本 | [生产部署](production/README.md)。使用 `production/deploy.py` 和独立站点 YAML。构建与模板注册脚本仍从 `site.env` 读镜像和集群信息 |
 
 ## 1　拉取源码并检查
 
-以下命令在 Linux x86_64 glibc、Bash、Node 24 的环境运行。可在用户级 npm 配置中指定内网源。仓库包含网关和部署脚本，DSH 是 `template/package-lock.json` 锁定的 npm 依赖。
+以下命令在 Linux x86_64 glibc、Bash、Node 24 的环境运行。可在用户级 npm 配置中指定内网源。仓库包含网关和部署脚本，DSH 是 `template/package-lock.json` 锁定的 npm 依赖。推荐保留外部仓库为只读上游，以下远端命令用于全新克隆。
 
 ```bash
 git clone -b codex/enterprise-gateway --single-branch https://github.com/jixianyihao/aresclaw-cloud.git
@@ -19,7 +22,7 @@ npm test
 npm run build
 ```
 
-用 `git remote add origin <内网仓库地址>` 绑定内网项目，之后向 origin 提交，外部更新仅用 `git fetch upstream` 获取。保留 Git 主机的访问控制。外部仓库不接收企业插件、内网变量、凭据和用户数据。
+用 `git remote add origin <内网仓库地址>` 绑定内网项目，之后显式向 origin 提交，外部更新仅用 `git fetch upstream` 获取。保留 Git 主机的访问控制。外部仓库不接收企业插件、内网变量、凭据和用户数据。
 
 ## 2　准备独立部署目录
 
@@ -55,18 +58,19 @@ cp -a cube/upstream/deploy/kubernetes/chart cube/chart
 python3 k8s/deploy.py check --site site.env.example
 ```
 
-## 3　构建网关和 DSH
+## 3　准备内网 npm 缓存并构建
 
-从 `kit` 目录执行。复用本机 npm 缓存，`--download` 表示允许从锁文件中的 npm 官方源补缺。若只走内网 npm，先在源码目录执行 `npm ci --prefix template --ignore-scripts` 补充缓存，去掉 `--download`，按缺包清单补齐。离线缓存按 Linux x64 glibc 筛选并逐项核验 SHA512。
+从 `kit` 目录执行。先用内网 npm 源填充依赖缓存，`make-cache.mjs` 按 Linux x64 glibc 和锁文件中的 SHA-512 提取归档。缺少包时可从其他已填充的缓存补齐。仅在允许访问公网 npm 时才为 `make-cache.mjs` 追加 `--download`。详见 [离线重建](source/README.md)。
 
 ```bash
 mkdir -p tools
 tar -xzf assets/node-v24.22.3-linux-x64.tar.gz -C tools --strip-components=1
-tools/bin/node source/make-cache.mjs "$repo" assets/npm-linux-x64.tgz "$(npm config get cache)" --download
+npm ci --prefix "$repo/template" --ignore-scripts --no-audit --no-fund
+tools/bin/node source/make-cache.mjs "$repo" assets/npm-linux-x64.tgz "$(npm config get cache)"
 bash source/rebuild.sh "$repo" all
 ```
 
-后续只改网关时在 `kit` 目录执行 `bash source/rebuild.sh source/aresclaw-cloud gateway`。锁文件变化后需重新生成缓存。按 [安装说明第 1 节](START-HERE.md) 编辑 `site.env` 并完成预检，跳过重复的复制和离线包校验。按 [插件说明](template/README.md) 编辑构建目录下的 overlay 或指定已有模板。
+后续只改网关时在 `kit` 目录执行 `bash source/rebuild.sh source/aresclaw-cloud gateway`。根目录或 `template/` 的锁文件变化后都需重新生成缓存，避免旧版离线归档缺少依赖。单节点开发按 [安装说明第 1 节](START-HERE.md) 编辑 `site.env` 并完成预检。生产环境先为 `site.env` 填写 `REGISTRY`、`GATEWAY_TAG`、`DSH_IMAGE_TAG`、`CONTEXT` 和 `NS`，与生产站点 YAML 核对。按 [插件说明](template/README.md) 编辑构建目录下的 overlay 或指定已有模板。
 
 ## 4　在线拉取基础镜像，推送至内网
 
@@ -74,7 +78,6 @@ bash source/rebuild.sh "$repo" all
 
 ```bash
 source ./site.env
-python3 k8s/deploy.py check
 docker login "$(cut -d/ -f1 <<< "$REGISTRY")"
 python3 - "$REGISTRY" <<'PY'
 import json, pathlib, subprocess, sys
@@ -91,7 +94,9 @@ egress=cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-egress:v0.9.1-rc1
 docker pull --platform=linux/amd64 "$egress"
 docker save -o assets/cube-egress.tar "$egress"
 bash gateway/build.sh
-bash template/build.sh
 ```
 
-用已有兼容模板时跳过最后一行和模板注册。从 [安装说明第 3 节](START-HERE.md) 继续部署。后续仅更新网关时，换一个 `GATEWAY_TAG`，重新构建、推送网关并执行 `python3 k8s/deploy.py gateway`。
+`gateway/build.sh` 会直接把应用镜像推送到 `REGISTRY`。镜像含网关和 Restic 代理两个入口。计算节点另需 `assets/cube-egress.tar`。
+
+- **单节点开发**　执行 `bash template/build.sh`，再按 [安装说明第 3 节](START-HERE.md) 安装控制面。已提供兼容模板时跳过模板构建和注册。
+- **生产多副本**　按 [模板说明](template/README.md) 准备工具镜像、CA 和插件，构建 `--production`，需要只读受管镜像时再构建 `--standard`。按 [生产部署](production/README.md) 安装并验证，避免在生产命名空间执行开发脚本。

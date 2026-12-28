@@ -1,277 +1,161 @@
-<mxfile host="app.diagrams.net" agent="AresClaw Cloud Architecture" version="24.7.17">
-  <diagram id="sandbox-fsm-v1" name="1. 沙盒生命周期状态机 (FSM)">
-    <mxGraphModel dx="1422" dy="820" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1360" pageHeight="820" math="0" shadow="0">
+<mxfile host="app.diagrams.net" version="24.7.17">
+  <diagram id="sandbox-fsm-v1" name="1. 交互式沙盒生命周期">
+    <mxGraphModel dx="1440" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1440" pageHeight="900" math="0" shadow="0">
       <root>
         <mxCell id="0"/>
         <mxCell id="1" parent="0"/>
-
-        <!-- Title Banner -->
-        <mxCell id="title" value="AresClaw Cloud · 沙盒生命周期精确状态机（4 核心主态 + 3 原子过渡态 + 伴生项目挂载态）" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;whiteSpace=wrap;fontSize=16;fontStyle=1;fontColor=#1e293b;" vertex="1" parent="1">
-          <mxGeometry x="40" y="10" width="900" height="30" as="geometry"/>
+        <mxCell id="title" value="01   一个逻辑沙盒的生命周期" style="text;align=left;strokeColor=none;fillColor=none;fontSize=28;fontColor=#0F2540;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="26" width="1340" height="48" as="geometry"/>
         </mxCell>
-        <mxCell id="legend" value="图例：  ■ 实线粗框=稳定态   □ 虚线框=带超时原子过渡态   ── 绿色=正常主干   ── 蓝色=暂停/唤醒   ── 紫色=回收停止   - - 橙色=安全回退   - - 红色=故障/404降级" style="text;html=1;strokeColor=#cbd5e1;fillColor=#f8fafc;rounded=1;align=left;verticalAlign=middle;spacingLeft=10;fontSize=11;fontColor=#475569;" vertex="1" parent="1">
-          <mxGeometry x="40" y="758" width="1250" height="32" as="geometry"/>
+        <mxCell id="subtitle" value="以 workspaces.sandbox_state 为准。每个 workspace_id 独立变化，销毁实例后仍可用原工作区和会话 ID 打开。" style="text;align=left;strokeColor=none;fillColor=none;fontSize=16;fontColor=#40566A;fontStyle=0;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="81" width="1340" height="35" as="geometry"/>
         </mxCell>
-
-        <!-- Start Node -->
-        <mxCell id="start" value="" style="ellipse;fillColor=#1e293b;strokeColor=#1e293b;" vertex="1" parent="1">
-          <mxGeometry x="103" y="150" width="24" height="24" as="geometry"/>
+        <mxCell id="terminated" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;terminated  ·  暂无实例&lt;/b&gt;&lt;br&gt;工作区记录仍在&lt;br&gt;保留归档与最近快照指针&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="60" y="230" width="300" height="116" as="geometry"/>
         </mxCell>
-        <mxCell id="e-start" edge="1" source="start" target="stopped" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#475569;strokeWidth=1.5;endArrow=classic;">
+        <mxCell id="restoring" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#92400E;&quot;&gt;restoring  ·  新建或重建&lt;/b&gt;&lt;br&gt;按业务模板分配实例&lt;br&gt;有快照时先恢复，再启动 DSH&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#FFFBEB;strokeColor=#D97706;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="560" y="230" width="300" height="116" as="geometry"/>
+        </mxCell>
+        <mxCell id="running" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;running  ·  运行中&lt;/b&gt;&lt;br&gt;一个工作区绑定一台实例&lt;br&gt;任意副本均可通过 CubeProxy 访问&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="1060" y="230" width="300" height="116" as="geometry"/>
+        </mxCell>
+        <mxCell id="paused" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;paused  ·  已暂停&lt;/b&gt;&lt;br&gt;保留原 Cube 实例绑定&lt;br&gt;释放运行配额&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="1060" y="540" width="300" height="116" as="geometry"/>
+        </mxCell>
+        <mxCell id="link1" value="预占配额与恢复名额" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#D97706;fontColor=#92400E;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="terminated" target="restoring" parent="1">
           <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-
-        <!-- STOPPED -->
-        <mxCell id="stopped" value="&lt;b&gt;STOPPED · 停止&lt;/b&gt;&lt;br&gt;&lt;font color='#64748b'&gt;稳定态 · 0 算力 / 0 配额&lt;br&gt;离线查历史与传产物可用&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#475569;strokeWidth=2.5;fontSize=12;fontColor=#0f172a;" vertex="1" parent="1">
-          <mxGeometry x="40" y="220" width="150" height="96" as="geometry"/>
+        <mxCell id="link2" value="DSH 就绪并登记绑定" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#059669;fontColor=#065F46;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="restoring" target="running" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-
-        <!-- CREATING -->
-        <mxCell id="creating" value="&lt;b&gt;CREATING · 创建中&lt;/b&gt;&lt;br&gt;&lt;font color='#b45309'&gt;过渡态 (DDL 300s)&lt;br&gt;epoch+1 · 建VM · 按需恢复&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;dashPattern=6 4;fillColor=#fffbeb;strokeColor=#d97706;strokeWidth=2;fontSize=12;fontColor=#78350f;" vertex="1" parent="1">
-          <mxGeometry x="280" y="220" width="165" height="96" as="geometry"/>
-        </mxCell>
-
-        <!-- RUNNING Container -->
-        <mxCell id="running" value="&lt;b&gt;RUNNING · 运行中&lt;/b&gt;（稳定态 · 全副本 0 锁直连 CubeProxy）" style="swimlane;startSize=36;rounded=1;fillColor=#ecfdf5;strokeColor=#059669;strokeWidth=2.5;fontSize=12;fontColor=#065f46;collapsible=0;" vertex="1" parent="1">
-          <mxGeometry x="540" y="155" width="320" height="190" as="geometry"/>
-        </mxCell>
-        <mxCell id="idle" value="&lt;b&gt;IDLE · 空闲保活&lt;/b&gt;&lt;br&gt;&lt;font color='#475569'&gt;无在途任务&lt;br&gt;开始计空闲时钟&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#10b981;strokeWidth=1.6;fontSize=11;fontColor=#0f172a;" vertex="1" parent="running">
-          <mxGeometry x="16" y="54" width="122" height="114" as="geometry"/>
-        </mxCell>
-        <mxCell id="busy" value="&lt;b&gt;BUSY · 执行中&lt;/b&gt;&lt;br&gt;&lt;font color='#b91c1c'&gt;强保护子态&lt;br&gt;禁空闲暂停/销毁&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef2f2;strokeColor=#ef4444;strokeWidth=1.8;fontSize=11;fontColor=#7f1d1d;" vertex="1" parent="running">
-          <mxGeometry x="182" y="54" width="122" height="114" as="geometry"/>
-        </mxCell>
-        <mxCell id="t04" value="T04 开始" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#dc2626;strokeWidth=1.5;fontSize=10;labelBackgroundColor=#ecfdf5;" edge="1" source="idle" target="busy" parent="running">
+        <mxCell id="link3" value="启动失败时清理新实例，保留原快照" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#D97706;fontColor=#92400E;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;dashed=1;dashPattern=6 4;" edge="1" source="restoring" target="terminated" parent="1">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="160" y="92"/>
+              <mxPoint x="710" y="155"/>
+              <mxPoint x="210" y="155"/>
             </Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="t05" value="T05 结束" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#059669;strokeWidth=1.5;fontSize=10;labelBackgroundColor=#ecfdf5;" edge="1" source="busy" target="idle" parent="running">
+        <mxCell id="link4" value="主动销毁或空闲回收，先同步再确认销毁" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#7C3AED;fontColor=#5B21B6;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=0.2;exitY=1;exitDx=0;exitDy=0;entryX=1;entryY=0.85;entryDx=0;entryDy=0;" edge="1" source="running" target="terminated" parent="1">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="160" y="138"/>
+              <mxPoint x="1120" y="416"/>
+              <mxPoint x="452" y="416"/>
+              <mxPoint x="452" y="328.6"/>
             </Array>
           </mxGeometry>
         </mxCell>
-
-        <!-- PAUSING -->
-        <mxCell id="pausing" value="&lt;b&gt;PAUSING · 暂停中&lt;/b&gt;&lt;br&gt;&lt;font color='#1d4ed8'&gt;过渡态 (DDL 120s)&lt;br&gt;强刷已挂项目 → pause()&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;dashPattern=6 4;fillColor=#eff6ff;strokeColor=#2563eb;strokeWidth=2;fontSize=11;fontColor=#1e3a8a;" vertex="1" parent="1">
-          <mxGeometry x="955" y="120" width="150" height="76" as="geometry"/>
-        </mxCell>
-
-        <!-- PAUSED -->
-        <mxCell id="paused" value="&lt;b&gt;PAUSED · 暂停&lt;/b&gt;&lt;br&gt;&lt;font color='#1d4ed8'&gt;稳定态 · 0 运行配额&lt;br&gt;保留原节点内存与盘现场&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;strokeWidth=2.5;fontSize=12;fontColor=#1e3a8a;" vertex="1" parent="1">
-          <mxGeometry x="1145" y="220" width="150" height="96" as="geometry"/>
-        </mxCell>
-
-        <!-- WAKING -->
-        <mxCell id="waking" value="&lt;b&gt;WAKING · 唤醒中&lt;/b&gt;&lt;br&gt;&lt;font color='#1d4ed8'&gt;过渡态 (DDL 60s)&lt;br&gt;epoch+1 · 原节点 connect()&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;dashPattern=6 4;fillColor=#eff6ff;strokeColor=#2563eb;strokeWidth=2;fontSize=11;fontColor=#1e3a8a;" vertex="1" parent="1">
-          <mxGeometry x="955" y="325" width="150" height="76" as="geometry"/>
-        </mxCell>
-
-        <!-- STOPPING -->
-        <mxCell id="stopping" value="&lt;b&gt;STOPPING · 停止中&lt;/b&gt;&lt;br&gt;&lt;font color='#6d28d9'&gt;过渡态 (DDL 120s)&lt;br&gt;最终强刷/收产物 → destroy()&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;dashPattern=6 4;fillColor=#f5f3ff;strokeColor=#7c3aed;strokeWidth=2;fontSize=12;fontColor=#4c1d95;" vertex="1" parent="1">
-          <mxGeometry x="590" y="440" width="220" height="76" as="geometry"/>
-        </mxCell>
-
-        <!-- Main Edges -->
-        <mxCell id="t01" value="T01 开工 / 批处理提交" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#059669;strokeWidth=2.2;fontSize=11;fontStyle=1;fontColor=#065f46;labelBackgroundColor=#ffffff;" edge="1" source="stopped" target="creating" parent="1">
-          <mxGeometry y="14" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="235" y="250"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t03" value="T03 失败立即回滚" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#dc2626;strokeWidth=1.8;fontSize=11;fontColor=#b91c1c;labelBackgroundColor=#ffffff;" edge="1" source="creating" target="stopped" parent="1">
-          <mxGeometry y="-16" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="235" y="294"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t02" value="T02 就绪" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#059669;strokeWidth=2.2;fontSize=11;fontStyle=1;fontColor=#065f46;labelBackgroundColor=#ffffff;" edge="1" source="creating" target="running" parent="1">
-          <mxGeometry y="14" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="492" y="268"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-
-        <!-- Pause / Wake Cycle -->
-        <mxCell id="t07" value="T07/08 空闲/手动" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#2563eb;strokeWidth=2;fontSize=11;fontColor=#1d4ed8;labelBackgroundColor=#ffffff;exitX=1;exitY=0.12;entryX=0;entryY=0.5;" edge="1" source="running" target="pausing" parent="1">
-          <mxGeometry y="14" relative="1" as="geometry"><mxPoint as="offset"/></mxGeometry>
-        </mxCell>
-        <mxCell id="t09" value="T09 强刷+pause成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#2563eb;strokeWidth=2;fontSize=11;fontColor=#1d4ed8;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;entryX=0.5;entryY=0;" edge="1" source="pausing" target="paused" parent="1">
-          <mxGeometry y="12" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1220" y="158"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t10" value="T10 有任务/刷盘失败回退" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#d97706;strokeWidth=1.8;fontSize=10;fontColor=#b45309;labelBackgroundColor=#ffffff;exitX=0.35;exitY=1;entryX=1;entryY=0.38;" edge="1" source="pausing" target="running" parent="1">
-          <mxGeometry y="-12" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1008" y="227"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t11" value="T11 回来唤醒" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#2563eb;strokeWidth=2;fontSize=11;fontColor=#1d4ed8;labelBackgroundColor=#ffffff;exitX=0.4;exitY=1;entryX=1;entryY=0.5;" edge="1" source="paused" target="waking" parent="1">
-          <mxGeometry y="-14" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1205" y="363"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t12" value="T12 唤醒成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#059669;strokeWidth=2.2;fontSize=11;fontStyle=1;fontColor=#065f46;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;entryX=1;entryY=0.88;" edge="1" source="waking" target="running" parent="1">
-          <mxGeometry y="-14" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="905" y="363"/><mxPoint x="905" y="322"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t13" value="T13 临时报错回退" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#d97706;strokeWidth=1.8;fontSize=10;fontColor=#b45309;labelBackgroundColor=#ffffff;exitX=0.65;exitY=0;entryX=0;entryY=0.5;" edge="1" source="waking" target="paused" parent="1">
-          <mxGeometry y="12" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1052" y="268"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-
-        <!-- Stop / Reclaim Flows -->
-        <mxCell id="t06" value="T06 批处理完成 / T16 空闲kill·手动停止" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#7c3aed;strokeWidth=2;fontSize=10;fontColor=#5b21b6;labelBackgroundColor=#ffffff;exitX=0.38;exitY=1;entryX=0.33;entryY=0;" edge="1" source="running" target="stopping" parent="1">
-          <mxGeometry x="-0.1" y="-16" relative="1" as="geometry"><mxPoint as="offset"/></mxGeometry>
-        </mxCell>
-        <mxCell id="t19" value="T19 刷盘失败阻断销毁" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#d97706;strokeWidth=1.8;fontSize=10;fontColor=#b45309;labelBackgroundColor=#ffffff;exitX=0.72;exitY=0;entryX=0.65;entryY=1;" edge="1" source="stopping" target="running" parent="1">
-          <mxGeometry x="0.1" y="14" relative="1" as="geometry"><mxPoint as="offset"/></mxGeometry>
-        </mxCell>
-        <mxCell id="t17" value="T17 暂停满24h清理 / 手动销毁" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#7c3aed;strokeWidth=2;fontSize=11;fontColor=#5b21b6;labelBackgroundColor=#ffffff;exitX=0.75;exitY=1;entryX=1;entryY=0.5;" edge="1" source="paused" target="stopping" parent="1">
-          <mxGeometry y="14" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1258" y="478"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t18" value="T18 刷盘并销毁完成" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#7c3aed;strokeWidth=2;fontSize=11;fontColor=#5b21b6;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;entryX=0.65;entryY=1;" edge="1" source="stopping" target="stopped" parent="1">
-          <mxGeometry y="14" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="138" y="478"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-
-        <!-- Bottom Bypass: T14 WAKING -> CREATING (404 rebuild) -->
-        <mxCell id="t14" value="T14 原节点确认404 + 已开备份 → 自动降级健康节点冷重建" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#dc2626;strokeWidth=2;fontSize=11;fontColor=#b91c1c;labelBackgroundColor=#ffffff;exitX=0.35;exitY=1;entryX=0.5;entryY=1;" edge="1" source="waking" target="creating" parent="1">
-          <mxGeometry y="-12" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1008" y="562"/><mxPoint x="362" y="562"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-
-        <!-- Top Highway: T20 Node 404 Fault -->
-        <mxCell id="t20a" value="T20 物理机故障独立确认404失联 → 清理绑定（旧机复活写入被 backup-proxy 返 409 拦截）" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#dc2626;strokeWidth=2;fontSize=11;fontColor=#b91c1c;labelBackgroundColor=#ffffff;exitX=0.5;exitY=0;entryX=0.5;entryY=0;" edge="1" source="running" target="stopped" parent="1">
-          <mxGeometry y="14" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="700" y="72"/><mxPoint x="115" y="72"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="t20b" value="T20 失联" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#dc2626;strokeWidth=1.8;fontSize=10;fontColor=#b91c1c;labelBackgroundColor=#ffffff;exitX=0.8;exitY=0;entryX=0.5;entryY=0;" edge="1" source="paused" target="stopped" parent="1">
-          <mxGeometry x="-0.82" y="12" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1265" y="72"/><mxPoint x="115" y="72"/></Array>
-            <mxPoint as="offset"/>
-          </mxGeometry>
-        </mxCell>
-
-        <!-- Companion Lane: ProjectMountFSM -->
-        <mxCell id="pm-lane" value="伴生状态机 · 项目挂载态（ProjectMountFSM，仅在 standard / developer 沙盒 RUNNING 时流转，绝不新建第二台 VM）" style="swimlane;startSize=30;rounded=1;fillColor=#f8fafc;strokeColor=#94a3b8;strokeWidth=1.5;dashed=1;fontSize=12;fontStyle=1;fontColor=#334155;collapsible=0;" vertex="1" parent="1">
-          <mxGeometry x="40" y="600" width="1255" height="142" as="geometry"/>
-        </mxCell>
-        <mxCell id="pm-cloud" value="&lt;b&gt;CLOUD_ONLY&lt;/b&gt;&lt;br&gt;仅存 S3 独立仓库（未落盘·绝不误删）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#64748b;strokeWidth=2;fontSize=11;" vertex="1" parent="pm-lane">
-          <mxGeometry x="26" y="48" width="230" height="58" as="geometry"/>
-        </mxCell>
-        <mxCell id="pm-hyd" value="&lt;b&gt;HYDRATING&lt;/b&gt;&lt;br&gt;按 last_snapshot_id 解包 (1~3s)" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#fffbeb;strokeColor=#d97706;strokeWidth=1.8;fontSize=11;" vertex="1" parent="pm-lane">
-          <mxGeometry x="350" y="48" width="220" height="58" as="geometry"/>
-        </mxCell>
-        <mxCell id="pm-mnt" value="&lt;b&gt;MOUNTED&lt;/b&gt;&lt;br&gt;写入 hydrated.json · 45s 增量备份" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ecfdf5;strokeColor=#059669;strokeWidth=2;fontSize=11;" vertex="1" parent="pm-lane">
-          <mxGeometry x="665" y="48" width="235" height="58" as="geometry"/>
-        </mxCell>
-        <mxCell id="pm-deh" value="&lt;b&gt;DEHYDRATING&lt;/b&gt;&lt;br&gt;强刷快照确认 → 移出清单删本地" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#f5f3ff;strokeColor=#7c3aed;strokeWidth=1.8;fontSize=11;" vertex="1" parent="pm-lane">
-          <mxGeometry x="995" y="48" width="230" height="58" as="geometry"/>
-        </mxCell>
-        <mxCell id="pm-e1" value="打开项目" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#059669;strokeWidth=1.8;fontSize=10;labelBackgroundColor=#f8fafc;" edge="1" source="pm-cloud" target="pm-hyd" parent="pm-lane">
+        <mxCell id="link5" value="同步后暂停&lt;br&gt;Cube 确认" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#2563EB;fontColor=#1E40AF;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=0.88;exitY=1;exitDx=0;exitDy=0;entryX=0.88;entryY=0;entryDx=0;entryDy=0;" edge="1" source="running" target="paused" parent="1">
           <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-        <mxCell id="pm-e2" value="解包+DSH绑定" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#059669;strokeWidth=1.8;fontSize=10;labelBackgroundColor=#f8fafc;" edge="1" source="pm-hyd" target="pm-mnt" parent="pm-lane">
+        <mxCell id="link6" value="预占配额&lt;br&gt;connect 原实例" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#059669;fontColor=#065F46;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=0.49;exitY=0;exitDx=0;exitDy=0;entryX=0.49;entryY=1;entryDx=0;entryDy=0;" edge="1" source="paused" target="running" parent="1">
           <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-        <mxCell id="pm-e3" value="卸载/释空间" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#7c3aed;strokeWidth=1.8;fontSize=10;labelBackgroundColor=#f8fafc;" edge="1" source="pm-mnt" target="pm-deh" parent="pm-lane">
-          <mxGeometry relative="1" as="geometry"/>
-        </mxCell>
-        <mxCell id="pm-e4" value="卸载完成 / 沙盒进入 STOPPED 自动归位（S3 完好）" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#64748b;strokeWidth=1.6;fontSize=10;labelBackgroundColor=#f8fafc;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" edge="1" source="pm-deh" target="pm-cloud" parent="pm-lane">
-          <mxGeometry y="-10" relative="1" as="geometry">
-            <Array as="points"><mxPoint x="1110" y="126"/><mxPoint x="141" y="126"/></Array>
-            <mxPoint as="offset"/>
+        <mxCell id="link7" value="主动销毁，或有可用快照且暂停保留期已满" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#7C3AED;fontColor=#5B21B6;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" source="paused" target="terminated" parent="1">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="210" y="598"/>
+            </Array>
           </mxGeometry>
+        </mxCell>
+        <mxCell id="policy" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;暂停前检查&lt;/b&gt;&lt;br&gt;若任务仍在执行、定时任务临近或同步失败，&lt;br&gt;网关中止本次暂停。Cube 的 pausing&lt;br&gt;表示正在等待暂停确认。&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=1;align=left;spacingLeft=16;fontSize=15;fillColor=#F8FAFC;strokeColor=#CBD5E1;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="60" y="714" width="414" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="loss" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;连接失败与实例丢失&lt;/b&gt;&lt;br&gt;连接超时不等于实例已销毁。确认丢失后&lt;br&gt;按备份条件重建。无文件备份的暂停实例&lt;br&gt;丢失时保留记录并报错。&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=1;align=left;spacingLeft=16;fontSize=15;fillColor=#F8FAFC;strokeColor=#CBD5E1;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="504" y="714" width="414" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="identity" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;区分唤醒和重建&lt;/b&gt;&lt;br&gt;原生唤醒沿用 cube_sandbox_id。&lt;br&gt;重建使用新的完整实例 ID 和网关短 ID。&lt;br&gt;两个操作都保留 workspace_id。&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=1;align=left;spacingLeft=16;fontSize=15;fillColor=#F8FAFC;strokeColor=#CBD5E1;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="948" y="714" width="414" height="130" as="geometry"/>
         </mxCell>
       </root>
     </mxGraphModel>
   </diagram>
-
-  <diagram id="s3-sync-v1" name="2. 三大资产 S3 同步数据流">
-    <mxGraphModel dx="1422" dy="760" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1280" pageHeight="620" math="0" shadow="0">
+  <diagram id="s3-sync-v1" name="2. 网关路由与 S3 归档">
+    <mxGraphModel dx="1440" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1440" pageHeight="900" math="0" shadow="0">
       <root>
         <mxCell id="0"/>
         <mxCell id="1" parent="0"/>
-        <mxCell id="s3-title" value="AresClaw Cloud · 会话 / 工作空间 / 产物 三路独立 S3 同步数据流" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=16;fontStyle=1;fontColor=#1e293b;" vertex="1" parent="1">
-          <mxGeometry x="40" y="16" width="800" height="30" as="geometry"/>
+        <mxCell id="title" value="02   请求如何找到原实例，数据如何恢复" style="text;align=left;strokeColor=none;fillColor=none;fontSize=28;fontColor=#0F2540;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="26" width="1340" height="48" as="geometry"/>
         </mxCell>
-
-        <!-- Lane 1: Workspace -->
-        <mxCell id="l1" value="通道 1 · 项目工作空间目录（1 沙盒内按需挂载多目录 · S3 按项目独立分仓防误删）" style="swimlane;startSize=30;rounded=1;fillColor=#f0fdf4;strokeColor=#16a34a;fontSize=12;fontStyle=1;fontColor=#166534;collapsible=0;" vertex="1" parent="1">
-          <mxGeometry x="40" y="64" width="1200" height="156" as="geometry"/>
+        <mxCell id="subtitle" value="交互式部署  ·  一个账号可有多个工作区。浏览器或 SDK 选择 workspace_id，网关校验所属账号后访问对应的 DSH。" style="text;align=left;strokeColor=none;fillColor=none;fontSize=16;fontColor=#40566A;fontStyle=0;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="81" width="1340" height="35" as="geometry"/>
         </mxCell>
-        <mxCell id="w1" value="&lt;b&gt;用户 1 台 MicroVM&lt;/b&gt;&lt;br&gt;/workspace/projects/proj-A&lt;br&gt;/workspace/projects/proj-B" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#16a34a;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l1">
-          <mxGeometry x="24" y="48" width="220" height="84" as="geometry"/>
+        <mxCell id="hot" value="运行中访问    /    缓存未命中时，从 PG 的工作区和加密绑定恢复路由" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#065F46;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="138" width="1320" height="36" as="geometry"/>
         </mxCell>
-        <mxCell id="w2" value="&lt;b&gt;ac-backupd (root)&lt;/b&gt;&lt;br&gt;仅扫 hydrated.json&lt;br&gt;45s + 0~29s jitter 错峰" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#16a34a;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l1">
-          <mxGeometry x="316" y="48" width="210" height="84" as="geometry"/>
+        <mxCell id="client" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;浏览器或个人 SDK&lt;/b&gt;&lt;br&gt;指定目标工作区&lt;br&gt;续聊还需 session_id&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="192" width="248" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="w3" value="&lt;b&gt;backup-proxy (沙盒外)&lt;/b&gt;&lt;br&gt;验 (owner, proj, epoch) → 409&lt;br&gt;流式 SHA-256 · 回写 PG 快照" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fffbeb;strokeColor=#d97706;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l1">
-          <mxGeometry x="606" y="48" width="230" height="84" as="geometry"/>
+        <mxCell id="gateway" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;任意网关副本&lt;/b&gt;&lt;br&gt;校验 owner_sub&lt;br&gt;解析工作区和 DSH 授权&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="392" y="192" width="248" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="w4" value="&lt;b&gt;S3 按项目独立 Restic 仓&lt;/b&gt;&lt;br&gt;restic/v1/users/u/projects/proj/&lt;br&gt;未挂载项目零触碰" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ecfdf5;strokeColor=#059669;strokeWidth=2;fontSize=11;" vertex="1" parent="l1">
-          <mxGeometry x="916" y="48" width="256" height="84" as="geometry"/>
+        <mxCell id="route" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;路由查询&lt;/b&gt;&lt;br&gt;Redis 加密路由缓存 30 秒&lt;br&gt;失效时回查 PG 绑定&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="734" y="192" width="272" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="we1" value="fwalk 过滤" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#16a34a;strokeWidth=2;fontSize=10;" edge="1" source="w1" target="w2" parent="l1"><mxGeometry relative="1" as="geometry"/></mxCell>
-        <mxCell id="we2" value="900s JWT" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#d97706;strokeWidth=2;fontSize=10;" edge="1" source="w2" target="w3" parent="l1"><mxGeometry relative="1" as="geometry"/></mxCell>
-        <mxCell id="we3" value="If-None-Match:*" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#059669;strokeWidth=2;fontSize=10;" edge="1" source="w3" target="w4" parent="l1"><mxGeometry relative="1" as="geometry"/></mxCell>
-
-        <!-- Lane 2: Sessions -->
-        <mxCell id="l2" value="通道 2 · 会话与个人状态（按单 Session 拆分去重 · 门户离线可读 · standard 强制剔除 profiles/）" style="swimlane;startSize=30;rounded=1;fillColor=#eff6ff;strokeColor=#2563eb;fontSize=12;fontStyle=1;fontColor=#1e40af;collapsible=0;" vertex="1" parent="1">
-          <mxGeometry x="40" y="242" width="1200" height="156" as="geometry"/>
+        <mxCell id="proxy" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;CubeProxy → DSH&lt;/b&gt;&lt;br&gt;直连原实例&lt;br&gt;HTTP 或 WebSocket&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="1110" y="192" width="276" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="s1" value="&lt;b&gt;DSH 回合结束 / 60s 周期&lt;/b&gt;&lt;br&gt;WS 捕获 turn/end&lt;br&gt;fingerprint() 跳过未变" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2563eb;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l2">
-          <mxGeometry x="24" y="48" width="220" height="84" as="geometry"/>
+        <mxCell id="link8" value="请求" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#059669;fontColor=#065F46;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="client" target="gateway" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-        <mxCell id="s2" value="&lt;b&gt;单会话分片去重&lt;/b&gt;&lt;br&gt;未变会话 HEAD ETag 复用&lt;br&gt;standard 剔除 profiles/" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2563eb;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l2">
-          <mxGeometry x="316" y="48" width="210" height="84" as="geometry"/>
+        <mxCell id="link9" value="解析" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#059669;fontColor=#065F46;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="gateway" target="route" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-        <mxCell id="s3" value="&lt;b&gt;网关 S3 乐观 CAS&lt;/b&gt;&lt;br&gt;If-Match: oldETag (412)&lt;br&gt;写后必做回读 SHA-256" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2563eb;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l2">
-          <mxGeometry x="606" y="48" width="230" height="84" as="geometry"/>
+        <mxCell id="link10" value="转发" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#059669;fontColor=#065F46;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="route" target="proxy" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
-        <mxCell id="s4" value="&lt;b&gt;S3 会话分片与离线索引&lt;/b&gt;&lt;br&gt;manifest.json + index.json&lt;br&gt;sessions/{sid}/{ver}.tar.zst" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;strokeWidth=2;fontSize=11;" vertex="1" parent="l2">
-          <mxGeometry x="916" y="48" width="256" height="84" as="geometry"/>
+        <mxCell id="change" value="需要启动时    /    同一工作区的状态变更受 PG 短期租约保护，正常转发无需等待该操作" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#1E40AF;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="361" width="1320" height="36" as="geometry"/>
         </mxCell>
-        <mxCell id="se1" value="拆分" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#2563eb;strokeWidth=2;fontSize=10;" edge="1" source="s1" target="s2" parent="l2"><mxGeometry relative="1" as="geometry"/></mxCell>
-        <mxCell id="se2" value="直传/回落" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#2563eb;strokeWidth=2;fontSize=10;" edge="1" source="s2" target="s3" parent="l2"><mxGeometry relative="1" as="geometry"/></mxCell>
-        <mxCell id="se3" value="CAS提交" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#1d4ed8;strokeWidth=2;fontSize=10;" edge="1" source="s3" target="s4" parent="l2"><mxGeometry relative="1" as="geometry"/></mxCell>
-
-        <!-- Lane 3: Artifacts -->
-        <mxCell id="l3" value="通道 3 · 输入与输出产物（免启沙盒 · 300s 预签名直传直下 · 网关 0 字节中转）" style="swimlane;startSize=30;rounded=1;fillColor=#faf5ff;strokeColor=#7c3aed;fontSize=12;fontStyle=1;fontColor=#5b21b6;collapsible=0;" vertex="1" parent="1">
-          <mxGeometry x="40" y="420" width="1200" height="156" as="geometry"/>
+        <mxCell id="open" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#334155;&quot;&gt;显式打开或任务唤醒&lt;/b&gt;&lt;br&gt;按 workspace_id 操作&lt;br&gt;检查已有实例和运行配额&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="415" width="248" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="a1" value="&lt;b&gt;浏览器门户 / 业务 SDK&lt;/b&gt;&lt;br&gt;上传材料 / 下载报告&lt;br&gt;单文件 ≤ 16 MiB · 0 沙盒" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#7c3aed;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l3">
-          <mxGeometry x="24" y="48" width="220" height="84" as="geometry"/>
+        <mxCell id="lease" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;PG 状态与绑定&lt;/b&gt;&lt;br&gt;ac_environments 互斥&lt;br&gt;workspaces 记录实例与代次&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="392" y="415" width="248" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="a2" value="&lt;b&gt;无状态网关签发预签名&lt;/b&gt;&lt;br&gt;强签 If-None-Match:* &amp; SHA256&lt;br&gt;下载前 HEAD 验元信息 + If-Match" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#7c3aed;strokeWidth=1.8;fontSize=11;" vertex="1" parent="l3">
-          <mxGeometry x="360" y="48" width="250" height="84" as="geometry"/>
+        <mxCell id="compute" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#1E40AF;&quot;&gt;CubeSandbox&lt;/b&gt;&lt;br&gt;可唤醒时 connect 原实例&lt;br&gt;重建时分配新实例并恢复数据&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#EFF6FF;strokeColor=#2563EB;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="734" y="415" width="272" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="a3" value="&lt;b&gt;S3 独立产物命名空间&lt;/b&gt;&lt;br&gt;projects/{proj}/artifacts/{sid}/{uuid}&lt;br&gt;SDK 独立: artifacts/sdk:{hash}/" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f3e8ff;strokeColor=#6d28d9;strokeWidth=2;fontSize=11;" vertex="1" parent="l3">
-          <mxGeometry x="916" y="48" width="256" height="84" as="geometry"/>
+        <mxCell id="served" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#065F46;&quot;&gt;发布运行绑定&lt;/b&gt;&lt;br&gt;DSH 就绪后更新 PG&lt;br&gt;刷新 Redis 路由&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#ECFDF5;strokeColor=#059669;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="1110" y="415" width="276" height="118" as="geometry"/>
         </mxCell>
-        <mxCell id="ae1" value="POST presign" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#7c3aed;strokeWidth=2;fontSize=10;" edge="1" source="a1" target="a2" parent="l3"><mxGeometry relative="1" as="geometry"/></mxCell>
-        <mxCell id="ae2" value="浏览器 / SDK 直连 S3 PUT / GET（不经网关缓冲）" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;strokeColor=#6d28d9;strokeWidth=2;fontSize=10;" edge="1" source="a2" target="a3" parent="l3"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="link11" value="申请" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#2563EB;fontColor=#1E40AF;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="open" target="lease" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="link12" value="执行" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#2563EB;fontColor=#1E40AF;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="lease" target="compute" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="link13" value="确认" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#059669;fontColor=#065F46;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="compute" target="served" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="storage" value="归档与重建    /    备份代理和网关各用自己的 S3 前缀，重建按 PG 的 last_snapshot_id 读取指定快照" style="text;align=left;strokeColor=none;fillColor=none;fontSize=17;fontColor=#5B21B6;fontStyle=1;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="584" width="1320" height="36" as="geometry"/>
+        </mxCell>
+        <mxCell id="helper" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;来宾 ac-backupd&lt;/b&gt;&lt;br&gt;文件和 DSH 数据&lt;br&gt;按工作区策略过滤&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="638" width="248" height="126" as="geometry"/>
+        </mxCell>
+        <mxCell id="backup" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;备份代理&lt;/b&gt;&lt;br&gt;校验账号、工作区、代次&lt;br&gt;写入后更新 PG 快照指针&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="392" y="638" width="248" height="126" as="geometry"/>
+        </mxCell>
+        <mxCell id="store" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;S3 对象存储&lt;/b&gt;&lt;br&gt;每个工作区独立 Restic 仓库&lt;br&gt;清单、会话、配置与产物&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="734" y="638" width="272" height="126" as="geometry"/>
+        </mxCell>
+        <mxCell id="checkpoint" value="&lt;div style=&quot;line-height:1.5;&quot;&gt;&lt;b style=&quot;font-size:18px;color:#5B21B6;&quot;&gt;网关归档&lt;/b&gt;&lt;br&gt;按沙盒保存 DSH 分片与索引&lt;br&gt;产物可独立于实例保留&lt;/div&gt;" style="rounded=1;arcSize=12;strokeWidth=2;align=center;fontSize=15;fillColor=#F5F3FF;strokeColor=#7C3AED;fontColor=#1E293B;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="1110" y="638" width="276" height="126" as="geometry"/>
+        </mxCell>
+        <mxCell id="link14" value="Restic" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#7C3AED;fontColor=#5B21B6;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="helper" target="backup" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="link15" value="快照" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#7C3AED;fontColor=#5B21B6;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="backup" target="store" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="link16" value="对象" style="edgeStyle=orthogonalEdgeStyle;orthogonalLoop=1;jettySize=auto;rounded=1;html=1;strokeWidth=2;strokeColor=#7C3AED;fontColor=#5B21B6;fontSize=14;labelBackgroundColor=#FFFFFF;endArrow=block;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" source="checkpoint" target="store" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="footer" value="SDK 会话历史通过 DSH 查询，可能唤醒沙盒。完成任务的产物可用执行记录和对象存储读取，无需唤醒。" style="text;align=left;strokeColor=none;fillColor=none;fontSize=16;fontColor=#475569;fontStyle=0;whiteSpace=wrap;html=1;verticalAlign=middle;fontFamily=Helvetica;" vertex="1" parent="1">
+          <mxGeometry x="50" y="810" width="1330" height="36" as="geometry"/>
+        </mxCell>
       </root>
     </mxGraphModel>
   </diagram>

@@ -1,66 +1,78 @@
-# 两个库如何安装与升级
+# PostgreSQL 安装、迁移与模板绑定
 
-本套使用一台 PostgreSQL 15 实例。新数据卷首次启动时创建两个独立角色和数据库。建库由 `k8s/deploy.py control` 负责，以下两份 `pg_dump --schema-only` 是原环境的结构快照，不含行数据、密码和所有权。
+部署需要两个逻辑库，可以共用一个 PostgreSQL 15 实例。开发脚本在 K8s 的 `ac-pg` 首次初始化空卷时建库。生产环境由 DBA 预建两个库与角色。
 
-| 数据库 | 角色 | 结构与升级 |
+| 库 | 所有者 | 建表依据 |
 | --- | --- | --- |
-| `aresclaw` | `aresclaw` | [原有 5 张表](aresclaw.sql)，包括 `business_templates`。迁移到 003 后共 11 张表，新增会话表 `ac_web_sessions`、暂停表 `ac_paused_sandboxes`、迁移记录 `ac_schema_migrations` 和下文的 3 张工作区表 |
-| `aresclaw_cube` | `cube` | [控制面 40 张表](aresclaw_cube.sql)。新装或升级均由配套版本的 CubeSandbox 服务初始化和管理 |
+| `aresclaw` | `aresclaw` | 网关业务库，按 [migrations](migrations/) 顺序升级。使用 [aresclaw.sql](aresclaw.sql) 只能还原初始结构，仍需执行迁移 |
+| `aresclaw_cube` | `cube` | CubeSandbox 控制面自管。可用 [aresclaw_cube.sql](aresclaw_cube.sql) 对照上游版本的结构 |
 
-正常部署执行 `control` 或 `gateway` 会自动应用 [业务库迁移](migrations/)。不用先导入快照。仅需对照或在隔离空库复现旧结构时，用 PostgreSQL 15.20 的 psql 以相应库的所有者导入同名 SQL。不要向现有库重复导入完整快照，也不要将两份 SQL 交叉使用。
+这两份 SQL 是 `pg_dump --schema-only` 快照，不含行数据、密码和所有权。新装无需手工导入。若要复现基础结构，使用匹配的 PostgreSQL 15.20 客户端，以两个库各自的所有者向对应空库导入。已有环境先备份，避免重复导入快照。
 
-## 单独检查或升级业务库
+## 应用迁移
 
-从部署包根目录执行。第一条仅输出迁移事务，第二条在目标集群执行。升级前备份两库及相关 Secret。
+从部署目录根执行。`python3 k8s/migrate.py` 只打印生成的 psql 脚本。按环境选择一条执行路径。
 
-```bash
-python3 k8s/migrate.py
-python3 k8s/deploy.py migrate
-source ./site.env
-kubectl --context "$CONTEXT" -n "$NS" exec ac-pg-0 -c postgres -- psql -X -U aresclaw -d aresclaw -c '\dt' -c '\d business_templates' -c 'SELECT version, applied_at FROM ac_schema_migrations ORDER BY version'
-kubectl --context "$CONTEXT" -n "$NS" exec ac-pg-0 -c postgres -- psql -X -U cube -d aresclaw_cube -c '\dt'
-```
+- **开发**　`python3 k8s/deploy.py control` 和 `gateway` 会自动执行迁移。仅升级业务库用 `python3 k8s/deploy.py migrate`。
+- **生产**　在更新应用之前单独执行 `python3 production/deploy.py migrate --site "$site"`。迁移 Job 使用 `ac-pg-migrator` 和 CA 直连业务库。`apps` 不执行迁移。
 
-迁移在同一事务内加锁并校验历史版本的 SHA256。失败整体回滚。以后新增 `004_用途.sql` 时用英文小写字母、数字或下划线命名，保留已有文件原文。回退镜像前先确认新表结构和加密格式与旧版本兼容。需要回退数据时从匹配的备份恢复。
+迁移器在同一事务里申请 PG 咨询锁、校验已有版本的 SHA-256、执行缺少的版本并登记 `ac_schema_migrations`。失败时整体回滚。新变更在 [迁移目录](migrations/) 末尾追加连续的三位编号和小写文件名，已发布文件保留原样。启动时网关会检查部分表和索引，不能替代迁移。
 
-若旧表已有业务行但没有 code，先在业务库确认业务与编码的对应关系。可用 `ALTER TABLE public.business_templates ADD COLUMN IF NOT EXISTS code text;` 补列，按真实 id 为每行填写唯一且非空的编码，核对后再执行迁移。脚本不会替已有业务猜测编码。
-
-## 工作区与配额
-
-[003_workspaces.sql](migrations/003_workspaces.sql) 只新增表和索引，不改已有账号和模板。启用 `ARES_WORKSPACE_POLICIES=1` 后，独立运行的网关也会检查并创建这些表。部署脚本仍负责迁移版本记录。
-
-| 表 | 用途 |
+| 版本 | 数据及用途 |
 | --- | --- |
-| `workspaces` | 网站账号同时作为 `workspace_id` 和 `owner_sub`。`policy_version=0` 表示尚未编辑策略。每次新持有者接管后 `lease_epoch` 加一，续租不会改变它。`upstream_host` 记录网关 Pod IP，使用时要核对 `ac_environments` 的持有者与过期时间。 |
-| `sandbox_runs` | 一次配额预占对应一个 `run_id`。创建前 `sandbox_id` 为空，创建后绑定网关使用的沙盒 ID。暂停释放配额，再次唤醒同一 ID 会保留上一条历史。SDK 批处理按任务和 worker 记录，不创建网站工作区。 |
-| `tenant_quotas` | `human` 按网站账号计数，`sdk_client` 按应用 ID 独立计数。数量、CPU 毫核和内存 MiB 任一超限即拒绝新预占，已运行实例继续执行。 |
+| [001](migrations/001_gateway.sql) | 环境转换锁、任务、调度、沙盒凭据、业务模板 |
+| [002](migrations/002_gateway_state.sql) | `ac_web_sessions` 密码登录状态和 `ac_paused_sandboxes` 加密恢复记录。后者也用于登记运行中实例 |
+| [003](migrations/003_workspaces.sql) | `workspaces` 逻辑沙盒、`sandbox_runs` 实例占用、`tenant_quotas` 主体配额 |
+| [004](migrations/004_stateless_gateway.sql) | `cluster_id`、`ac_sandbox_jobs`、`ac_oauth_state` |
+| [005](migrations/005_sandbox_profiles.sql) | 业务模板策略、沙盒的 `profile_code` 和 `cube_sandbox_id` |
+| [006](migrations/006_user_governance_and_metrics.sql) | 分级策略、用户覆盖项、账号汇总、项目统计和策略审计。仅初始化策略等级，未创建业务模板 |
 
-首次预占时默认创建每个主体最多 2 个运行实例、4000 毫核、4096 MiB 的配额。单个实例默认按 1000 毫核、2048 MiB 预占。可在业务库按主体调整限额。下例参数依次为主体类型、账号或应用 ID、运行数上限、CPU 毫核上限、内存 MiB 上限。
+老库的 `business_templates` 若缺少 `code` 且已有业务行，先由管理员执行 `ALTER TABLE public.business_templates ADD COLUMN IF NOT EXISTS code text;`，按真实业务为每条记录分配非空且唯一的编码。迁移不会猜测编码。
 
-```sql
-INSERT INTO tenant_quotas (principal_type, principal_id, max_running_sandboxes, max_cpu_mcpu, max_mem_mb)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (principal_type, principal_id) DO UPDATE SET
-    max_running_sandboxes = EXCLUDED.max_running_sandboxes,
-    max_cpu_mcpu = EXCLUDED.max_cpu_mcpu,
-    max_mem_mb = EXCLUDED.max_mem_mb;
-```
-
-同一业务库的网关共用恢复并发额度。所有副本应设置相同的 `ARES_RESTORE_CONCURRENCY`，默认 12，最多 15。恢复超过 300 秒自动让出名额，旧恢复不能再提交为运行状态。统计实际配额占用时，用 `ended_at IS NULL AND (expires_ms IS NULL OR expires_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)` 排除已过期的临时预占。
-
-## 业务模板如何生效
-
-没有配置业务编码时可以空表启动。要用业务模板，先在 CubeSandbox 注册对应模板，再在业务库录入 `name`、`code`、`cube_template_id`（模板 ID 或别名）。下例是参数化 SQL，参数由内网管理程序传入。
+在业务库核对迁移结果。开发环境可使用 `kubectl --context "$CONTEXT" -n "$NS" exec -it ac-pg-0 -c postgres -- psql -X -U aresclaw -d aresclaw` 进入 psql。
 
 ```sql
-INSERT INTO business_templates (name, code, cube_template_id, enabled, visible)
-VALUES ($1, $2, $3, true, $4);
+SELECT version, applied_at FROM ac_schema_migrations ORDER BY version;
+SELECT code, cube_template_id, enabled, visible, workspace_backup,
+       session_persist, profile_persist, allow_skill_install
+FROM business_templates ORDER BY code;
 ```
 
-新建沙盒时，按以下顺序选择模板。
+## 绑定业务模板
 
-1. 包根可选的 `account-templates.json`，格式为 `{"已有账号":"业务编码"}`。
-2. `site.env` 的 `BUSINESS_TEMPLATE_CODE`。
-3. 未指定编码时直接用 `CUBE_TEMPLATE`。
+`business_templates.code` 是业务方选择的稳定编码，`cube_template_id` 是 Cube 里已注册的 ID 或别名。首次启用多沙盒时先在 Cube 检查别名和可用节点，再在业务库插入绑定。下面的示例假定已按 [模板说明](../template/README.md) 注册受管和开发者镜像。仅启用其中一类时按现场调整，避免登记尚未可用的模板。
 
-显式指定编码必须能查到 `enabled=true` 的模板，否则返回错误。`visible` 供业务系统筛选展示，允许后台显式分配隐藏模板。网关不读取 `default_model` 或 `config` 设置模型。本版没有模板选择页面。修改站点文件后重新部署网关。新映射仅影响新建实例。暂停和运行中的实例继续使用原模板。
+```sql
+INSERT INTO business_templates
+  (code, name, cube_template_id, allow_skill_install, profile_persist,
+   workspace_backup, session_persist, user_policy_mutable,
+   default_cpu_mcpu, default_mem_mb, idle_pause_sec)
+VALUES
+  ('standard', '标准受管沙盒', 'dsh-standard', false, false, true, true, false, 1000, 2048, 1800),
+  ('developer', '研发自定义沙盒', 'dsh-interactive', true, true, true, true, true, 2000, 4096, 900)
+ON CONFLICT (code) DO NOTHING;
+```
+
+示例保留已有绑定，执行后重新查询核对。`workspace_backup=true` 的模板需要来宾备份助手、Restic 代理及其网络和凭据。SQL 策略无法给旧镜像安装助手，也无法把可写目录改为受管只读。生产站点可将 `businessTemplateCode` 指向已登记的 `standard`，这样未绑定的默认沙盒也会使用受管镜像。
+
+- 门户 `GET /_ac/api/profiles` 按 `enabled` 和 `visible` 展示。查询结果为空时界面仍可能列出内置选项。显式编码必须能命中启用的业务行。`POST /_ac/api/workspaces` 的 `profileCode` 缺省为 `standard`。隐藏的非标准模板不能通过这个入口自选。
+- 已有沙盒依照 `workspaces.profile_code` 解析。未绑定的默认沙盒先读账号映射，再读站点默认编码，均缺省时使用 `CUBE_TEMPLATE` 和内置标准策略。用户治理策略还可指定默认编码。开发部署的映射来自 `account-templates.json` 和 `BUSINESS_TEMPLATE_CODE`，生产来自 `accountTemplates` 和 `businessTemplateCode`。
+- `enabled=false` 会阻止该编码后续解析。只想停止展示时可先关 `visible`，同时核查已有绑定。`default_model` 和 `config` 不会自动配置模型。内网模型接入由 DSH 插件负责。
+- 更换模板绑定不会主动重建运行中或暂停的虚机，也不会批量改写已有记录的 `backup_enabled`、`session_persist` 等策略。切换前验证旧快照与新模板兼容。
+
+## 沙盒与配额
+
+一个 `owner_sub` 可拥有多个 `workspace_id`。默认沙盒的 ID 等于账号，新建沙盒使用独立 ID。`sandbox_id` 是网关实例标识，`cube_sandbox_id` 是 Cube 原生实例 ID。销毁计算实例后重新创建，两者都可能变化，业务方保留稳定的 `workspace_id`。`lease_epoch` 用于隔离不同代的状态写入。正常跨副本访问运行中实例无需更换代次，`upstream_host` 不用作网关转发地址。
+
+`sandbox_runs` 记录创建前的预占和绑定后的资源，暂停或回收后释放。`tenant_quotas` 按网站账号 `human` 和批处理应用 `sdk_client` 分别计数。首次预占默认上限为 2 个运行实例、4000 毫核、4096 MiB，和用户可创建的逻辑沙盒数分开计算。超限时交互路径可尝试暂停同一用户的其他空闲实例，仍超限会拒绝预占。
+
+```sql
+SELECT principal_type, principal_id, count(*) AS occupied,
+       sum(cpu_mcpu) AS cpu_mcpu, sum(mem_mb) AS mem_mb
+FROM sandbox_runs
+WHERE ended_at IS NULL
+  AND (expires_ms IS NULL OR expires_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)
+GROUP BY principal_type, principal_id;
+```
+
+同一业务库的网关共用恢复并发额度。所有副本使用相同的 `ARES_RESTORE_CONCURRENCY`，默认 12，范围 1 到 15。恢复占用在 300 秒后过期，旧恢复不能再提交为运行状态。

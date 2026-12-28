@@ -1,6 +1,12 @@
 # 内网生产部署
 
-适用于独立生产命名空间、外置 PostgreSQL 15、Redis Sentinel、HTTPS S3、K8s 控制面和集群外 Linux 计算节点。与单机开发版 `k8s/deploy.py` 分开操作，禁止向同一命名空间叠加两套资源。工具不创建账号、数据库、桶、DNS、LB 控制器、集群权限或机器防火墙。
+适用于独立生产命名空间、外置 PostgreSQL 15、Redis Sentinel、HTTPS S3、K8s 控制面和集群外 Linux 计算节点。与单节点开发脚本 `k8s/deploy.py` 使用不同命名空间。工具不创建账号、数据库、桶、DNS、LB 控制器、集群权限或机器防火墙。
+
+| 入口 | 配置和职责 |
+| --- | --- |
+| `gateway/build.sh` 和 `template/*.sh` | 从 `site.env` 读取镜像仓库和标签。模板注册还用到 `CONTEXT`、`NS` |
+| `production/deploy.py` | 读取 [站点 YAML](site.example.yaml)。管理业务库迁移、Cube 控制面、3 个网关副本、2 个备份代理副本、网络和入口 |
+| `compute/node.py` | 每台集群外主机使用独立的 `prod.env`，见 [计算节点](../compute/README.md) |
 
 ## 一、离线检查
 
@@ -9,9 +15,12 @@
 ```bash
 python3 production/test_production.py
 python3 production/deploy.py check
-cp production/site.example.yaml "$HOME/ares-production.yaml"
 site="$HOME/ares-production.yaml"
+if [ ! -e "$site" ]; then cp production/site.example.yaml "$site"; fi
 # 按内网现场编辑该文件，不存入密钥或外部仓库。
+# 后续 kubectl 使用同一目标。可从站点 YAML 读取，避免误用开发命名空间。
+CONTEXT=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["context"])' "$site")
+NS=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["namespace"])' "$site")
 python3 production/deploy.py check --site "$site"
 python3 production/deploy.py render --site "$site" > "$HOME/ares-review.yaml"
 python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.json"
@@ -26,16 +35,17 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 - 预先指定平台支持的私有 `lbClass` 和 `lbAnnotations`。要求 LB 直达 Pod、保留客户端源 IP、执行 `loadBalancerSourceRanges`，并支持 `externalTrafficPolicy=Local` 和关闭业务 NodePort。某些平台仍会分配 healthCheckNodePort，须在安全组仅允许健康检查源。内网类和注解取决于具体厂商，脚本无法证明 LB 是否私有。上线前从 LB 控制台及被拒绝来源双向核实。更换 LB 类需要独立迁移 Service。
 - `computeCidrs` 填独立计算节点经 SNAT 后的真实源地址，`podCidrs` 填集群 Pod 地址，使用互不重叠的 RFC1918 网段。Master 8089 和 Ops 3010 的 LB 仅放行两类地址，Pod 入口进一步限制到计算节点和 Cube 控制面。计算节点防火墙仅向 Master 放行 9999、Ops 放行 8890、Proxy 放行 20000–29999。必须按真实路由和源地址核对。若计算节点 SNAT 统一为集群节点 IP，需先解决网络隔离，不能把全内网加入白名单。
 - CubeAPI 3000、CubeProxy 80 仅允许业务网关访问。Master 单独访问 Proxy 8082 以失效路由缓存。TemplateCenter 仅接受 Master。WebUI 禁止普通 Pod 入站，运维经授权的 `kubectl port-forward` 访问。Cube 控制面到 PG、Redis、计算节点及网关到 Cube 使用上游协议，需隔离管理网络、启用受信传输通道。未开启集群 CoreDNS 修改或 Proxy Ingress。
-- 选择支持 NGINX 注解、WebSocket Upgrade、上游 TLS 验证的内网 Ingress Controller。匹配 `ingressClass`、`ingressNamespace` 及 `ingressLabels`。网站对外 HTTPS，后端再次建立 TLS，使用网站域名做 SNI 校验。读写超时均为 3600 秒，关闭请求和响应缓冲。代理链的空闲超时与上传限制也需匹配。Headless Service 只选本组网关，副本互访走 HTTPS 4318，无需粘性会话。
+- 选择支持 NGINX 注解、WebSocket Upgrade、上游 TLS 验证的内网 Ingress Controller。匹配 `ingressClass`、`ingressNamespace` 及 `ingressLabels`。网站对外 HTTPS，后端再次建立 TLS，使用网站域名做 SNI 校验。读写超时均为 3600 秒，关闭请求和响应缓冲。代理链的空闲超时与上传限制也需匹配。Ingress 将请求发送到 `ac-gateway:4318` 的任一就绪副本。副本经 CubeProxy 直连目标沙盒，无需会话粘滞或网关间转发。WebSocket 断线后客户端需重新连接。
+- `workspaceDomain` 留空时，其他沙盒使用 `/w/{workspace_id}/`。启用独立子域名时，准备 `*.workspaceDomain` 的 DNS 和覆盖该通配域及 `publicHost` 的证书。将 `cookieDomain` 设为门户和沙盒共同使用的受控父域。检查所有可接收该 Cookie 的子域都属于受信服务。
 - PostgreSQL 15 预建两个逻辑库，业务库 `aresclaw` 归 `aresclaw` 所有，控制库 `aresclaw_cube` 归 `cube` 所有。使用稳定的读写主地址，预留连接，确认备份可恢复。Cube 自行迁移控制库，业务库重放 [迁移目录](../sql/migrations)，含 business_templates、workspaces、sandbox_runs、tenant_quotas。详见 [SQL 说明](../sql/README.md)。
-- 外部 Sentinel 配三台不同实例，Redis 数据面和 Sentinel 分别提供密码，使用独立实例组的 DB 0。S3 预建四个独立桶并启用路径寻址。计算节点也要能访问 S3 和 `resticHost`。确认桶访问策略、证书链及备份恢复可用，验证 Ops、Master 所用镜像对内网 CA 的信任。
-- 按 [构建说明](../FROM-GIT.md) 导入镜像并用 `bash gateway/build.sh` 构建发布。构建的 `REGISTRY`、`GATEWAY_TAG` 与本站点的 `registry`、`gatewayTag` 一致，标签不可复用。确认镜像包含 `dist/index.js` 和 `dist/backup-proxy/index.js`。双池使用 `dsh-interactive`、`dsh-sdk`，网关只开启 DSH 插件模式。模型配置由插件维护。按现场配置 `allowOut` 的 DNS、镜像源及插件所需出站目标，程序追加备份代理与 S3。
+- 配置至少三个不同的 Sentinel 地址。Cube 和网关都读取 `redisMaster` 和 `sentinels`，默认使用 DB 0。分别为控制面和网关提供数据面及 Sentinel 的认证信息。S3 预建四个独立桶并启用路径寻址。计算节点也要能访问 S3 和 `resticHost`。确认桶访问策略、证书链及备份恢复可用，验证 Ops、Master 所用镜像对内网 CA 的信任。
+- 按 [构建说明](../FROM-GIT.md) 导入镜像并用 `bash gateway/build.sh` 构建发布。构建的 `REGISTRY`、`GATEWAY_TAG` 与本站点的 `registry`、`gatewayTag` 一致，标签不可复用。确认镜像包含 `dist/index.js` 和 `dist/backup-proxy/index.js`。生产清单启用 DSH 插件模式，模型配置由插件维护。按现场配置 `allowOut` 的 DNS、镜像源及插件所需出站目标。程序自动加入 `resticHost:443` 和预签名地址所在的 S3 入口，未指定预签名地址时使用 `s3Endpoint`。
 
 ### 门户通过预签名 URL 直传 S3
 
 `s3Endpoint` 映射为服务端 `S3_ENDPOINT`。如果浏览器不能直连该地址，填写可从用户网络访问、指向同一归档桶的 `s3PresignEndpoint`。仅网关接收 `ARES_S3_PRESIGN_ENDPOINT`，省略或留空时默认使用 `S3_ENDPOINT`。两个地址都填 HTTPS 源地址，不含桶名、路径、凭据或查询。转发层保留签名的 Host、路径、查询和请求头，放行 OPTIONS 预检，避免把带签名的 URL 写入访问日志。
 
-`cors` 仅生成 S3 API 格式的 JSON。由桶管理员核对后将规则合并到 `buckets.archives`，保留原有业务规则。仅允许门户源 `https://<publicHost>` 的 GET、PUT，以及 Content-Type、If-Match、If-None-Match、x-amz-checksum-sha256、x-amz-meta-filename 和 x-amz-meta-sha256 六个请求头。Content-Length 由浏览器根据文件生成。不要为 restic、工件和 Ops 桶添加此规则。核对门户 CSP 的 connect-src 包含预签名源，在浏览器验证门户可上传、下载，其他来源预检不获准。
+`cors` 仅生成 S3 API 格式的 JSON。由桶管理员核对后将规则合并到 `buckets.archives`，保留原有业务规则。生成规则仅允许门户源 `https://<publicHost>` 的 GET、PUT，以及 Content-Type、If-Match、If-None-Match、x-amz-checksum-sha256、x-amz-meta-filename 和 x-amz-meta-sha256 六个请求头。Content-Length 由浏览器根据文件生成。独立子域名发起直传时，还需按实际浏览器 Origin 核对授权范围。不要为 restic、工件和 Ops 桶添加此规则。核对门户 CSP 的 connect-src 包含预签名源，在浏览器验证门户可上传、下载，其他来源预检不获准。
 
 ## 三、敏感配置
 
@@ -44,12 +54,13 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 | 对象 | 键与用途 |
 | --- | --- |
 | Secret `ac-cube-input` | `postgres-password` 为 cube 用户密码，`redis-password`、`sentinel-password`、`s3-access-key`、`s3-secret-key`。S3 只授工件和 Ops 两个桶 |
+| Secret `ac-gateway-redis` | 网关连接同组 Redis 的 `password`、`sentinel-password`。清单将两个键标为可选，`apps` 不会检查它们。服务端需要认证时必须提供，不能用 `ac-cube-input` 代替 |
 | Secret `cube-api-key` | `key` 由 CubeAPI 和网关引用 |
 | Secret `ac-pg-migrator` | `password` 为业务表所有者 aresclaw 的密码，迁移 Job 使用 |
 | Secret `ac-gateway-db`、`ac-restic-db` | 各自的 `url` 为 PostgreSQL URI，主机和端口与站点一致，路径 `/aresclaw?sslmode=verify-full`。密码需 URL 编码。网关当前启动时仍会尝试建表和索引，使用业务表所有者。代理用独立受限角色 |
 | Secret `ac-gateway-state` | `key` 为三副本共用的随机 32 字节，64 位十六进制，保留原值并备份。已有加密状态时严禁临时重建 |
 | Secret `ac-web-users` | `accounts` 沿用现有 ARES_ACCOUNTS 格式和账号，使用 scrypt 校验值 |
-| Secret `ac-web-oauth` | `oauth: true` 时需要 `issuer`、`client-id`、`client-secret`、`users`，可选 `scope` 含 openid。`users` 为含 issuer、sub、user 的 JSON 对象数组，显式映射到已有账号。回调路径 `/_ac/oauth/callback`。密码登录不提供 w3-sso |
+| Secret `ac-web-oauth` | `oauth: true` 时需要 `issuer`、`client-id`、`client-secret`、`users`，可选 `scope` 含 openid。`users` 为含 issuer、sub、user 的 JSON 对象数组，显式映射到已有账号。回调路径 `/_ac/oauth/callback`。网关在建立 DSH 登录态时把 access_token 作为 `w3-sso` Cookie 交给插件。密码登录不提供该 Cookie |
 | Secret `ac-sdk-clients` | `sdkClients: true` 时需要 `clients`，沿用 ARES_AGENT_CLIENTS 的 JSON 数组。启用 SDK OAuth 时同时提供 `issuer`、`audience`、`jwks-url`。API 访问令牌仅保存 SHA-256 摘要。与网页 OAuth 分开 |
 | Secret `ac-archives`、`ac-restic-store` | 各自的 `access-key`、`secret-key`。网关仅访问 archives 桶 `aresclaw/v1/`，代理仅访问 restic 桶 `restic/v1/`，仅可删除仓库内的 `locks/*`。离线 GC 使用另配身份 |
 | Secret `ac-restic-signing` | `key` 为另一个独立随机 32 字节，64 位十六进制，由网关和代理共享 |
@@ -58,7 +69,7 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 | Secret `ac-web-upstream-ca` | `ca.crt` 用于 Ingress 校验网关证书，按控制器要求配置验证链。如控制器要求提供客户端证书，另备对应 tls.crt 和 tls.key |
 | ConfigMap `caConfigMap` | 内网 CA 时指定现有对象，键 `ca.crt`，仅存受信 CA 合集。供 Node、PG 迁移、TemplateCenter、Master、Ops 使用。留空时迁移单独使用 ConfigMap `ac-pg-ca` 的 `ca.crt`。计算机和沙盒镜像也需信任实际 CA |
 
-跨副本 OAuth 使用 HTTPS 和共享的 ARES_STATE_KEY。单个 Set-Cookie 上限 4096 字节，请用真实 IdP 核实令牌长度。登录最长 8 小时，退出后清理浏览器 Cookie，不保证即时吊销已复制到其他客户端的 Cookie。
+跨副本 OAuth 使用 HTTPS 和共享的 `ARES_STATE_KEY`。网关限制 OAuth 的 `Set-Cookie` 长度为 4096 字符，登录最长 8 小时。用真实 IdP 核实令牌长度，并验证换副本后刷新、登出和拒绝旧 Cookie。
 
 当前 Chart 的控制库、Sentinel 和 S3 工件配置需要明文值。发布端通过标准输入交给 Helm，保留上游 Secret 模板与自动生成的内部令牌。**Helm release 历史 Secret 也包含这些值**。严格限制读取权限，不要输出 helm get values、helm get manifest 或启用 shell 调试。网关和代理通过 Secret 引用取值，线上凭据不会写进离线预览稿。
 
@@ -88,20 +99,25 @@ kubectl --context "$CONTEXT" -n "$NS" get svc ac-cube-master ac-cube-ops
 kubectl --context "$CONTEXT" -n "$NS" port-forward svc/ac-cube-webui 12088:12088
 ```
 
-首次登录先按 Cube 运维要求修改初始密码。按 [计算节点](../compute/README.md) 将真实内网 Master、Ops 地址和端口填入节点 prod.env，确认心跳、时间同步、池配额和防火墙。按 [模板说明](../template/README.md) 构建并分节点注册两个别名。Agent 所用 CA 必须能验证 resticHost 证书。确认原生模板状态可用后执行业务发布。
+首次登录先按 Cube 运维要求修改初始密码。发布网关前完成以下检查。
+
+1. 按 [计算节点](../compute/README.md) 将实际 Master、Ops 地址和端口填入节点 `prod.env`，确认心跳、时间同步、池配额和防火墙。
+2. 按 [模板说明](../template/README.md) 构建生产镜像并注册到对应节点。`interactiveTemplate`、`batchTemplate` 默认对应 `dsh-interactive`、`dsh-sdk`。只读受管模板 `dsh-standard` 需要额外构建和注册，与开发者模板共用交互节点。来宾系统必须信任 `resticHost` 的证书。
+3. 在业务库 [登记模板编码](../sql/README.md)。迁移不会创建 `standard`、`developer` 行。若使用门户默认的 `standard`，确认该编码指向可用镜像。未绑定的账号可通过 `businessTemplateCode` 选择默认模板，按需设置 `accountTemplates`。如修改站点配置，重新执行离线检查。
+4. 将 `publicHost` 指向内网 Ingress。为备份代理准备内网 DNS，取得私有 LB 地址后绑定 `resticHost`。在代理可达前不要开放需要备份的业务流量。
 
 ```bash
 python3 production/deploy.py apps --site "$site"
 python3 production/deploy.py status --site "$site"
 ```
 
-`apps` 先发布独立代理两副本，再发布网关三副本，等待就绪后应用 Ingress。按实际地址将 resticHost 指向 `restic-proxy` 的私有 LB，publicHost 指向内网 Ingress。代理 443 转 HTTPS 8443，只接收计算节点源地址。网关不挂共享 RWO 卷，Pod 本地目录为临时空间。
+`apps` 先发布独立代理两副本，再发布网关三副本，等待就绪后应用 Ingress。代理 443 转 HTTPS 8443，只接收计算节点源地址。网关不挂共享 RWO 卷，Pod 本地目录为临时空间。
 
 需要定期清理备份时单独部署 [GC CronJob](../backup-proxy/gc-cronjob.yaml)。按现场填写镜像、S3 和 CA，准备独立的 `ac-restic-gc` Secret，含 `database-url`、`access-key`、`secret-key`，复用 `ac-restic-repository` 的仓库密码。默认仅预览。确认保留策略和恢复演练后再启用清理。
 
-`status` 只读核对副本、镜像、LB 分配、Service、PDB、Ingress 和预期策略。还要在站点入口验证 `/_ac/health` 与 `/_ac/ready`，从计算节点验证 `https://<resticHost>/healthz`。实际演练跨副本登录、WebSocket 101 和重连、原沙盒接管、备份恢复、旧 epoch、未授权访问拒绝、双池隔离。核对端到端时延和 RPO。离线通过或 Pod Ready 均不能代替 [现场验收](../acceptance/)。
+`status` 只读核对副本、镜像、LB 分配、Service、PDB、Ingress 和预期策略。还要在站点入口验证 `/_ac/health` 与 `/_ac/ready`，从计算节点验证 `https://<resticHost>/healthz`。实际演练跨副本登录、WebSocket 101 和重连、原沙盒接管、备份恢复、旧 epoch、未授权访问拒绝、双池隔离。核对端到端时延和 RPO。离线通过或 Pod Ready 均不能代替 [现场验收](../acceptance/README.md)。
 
-SDK 默认关闭。启用后 `runConcurrency` 默认为每副本 4 个任务。200 并发演练需在独立压测环境把三副本的单副本并发调整到至少 67，并核对测试应用的 tenant_quotas、节点 CPU 和内存、创建速率及实际运行中的实例数。提交 200 个请求进入队列不能证明 200 个任务同时运行。
+示例 `sdkClients: false` 不注入业务客户端。启用后 `runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。验证时按运行中的任务数统计。清单没有配置 `ARES_ADMIN_TOKEN`，需要治理管理接口时单独配置其认证。
 
 ## 五、升级与回退
 

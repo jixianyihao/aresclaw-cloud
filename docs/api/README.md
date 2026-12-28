@@ -8,24 +8,40 @@
 | 入口 | 常用功能 | 如何调用 |
 | --- | --- | --- |
 | **网站功能** | [登录与沙盒](#s1-1) · [发消息与选模型](#s1-2) · [会话记录与导出](#s1-3) · [文件与工作区](#s1-4) · [网页定时任务](#s1-5) | 登录网站后沿用 Cookie |
-| **外部系统接入** | [会话与历史](#sdk-sessions) · [执行任务](#s2-1) · [任务输入与结果文件](#s2-2) · [定时计划](#s2-3) | 使用单独的 Bearer 令牌 |
+| **外部系统接入** | [会话与历史](#s2-4) · [执行任务](#s2-1) · [任务输入与结果文件](#s2-2) · [定时计划](#s2-3) · [默认沙盒操作](#s2-5) | 使用单独的 Bearer 令牌 |
 | **开发与维护** | [智能体与工具](#s3-1) · [终端与后台进程](#s3-2) · [模型服务与设置](#s3-3) · [账号与设备](#s3-4) · [插件管理](#s3-5) · [客户端与桌面](#s3-6) · [健康检查与网页资源](#s3-7) | 按功能查看权限及运行条件 |
+| **管理与治理** | [用量与审计](#s4-1) · [治理策略](#s4-2) | 管理员单独使用 `ARES_ADMIN_TOKEN` |
+
+## 如何选择沙盒
+
+| 接口 | 路由方式 |
+| --- | --- |
+| 门户 `/_ac/api/*` | `GET /_ac/api/profiles` 选择模板。用 `POST /_ac/api/workspaces` 提交 `{"name":"项目分析","profileCode":"developer"}`，从响应或列表读取 `workspaceId`。访问 `POST /_ac/api/wake?ws=<workspaceId>` |
+| 原生 DSH HTTP 和 WebSocket | 在唤醒响应的 `redirect` 入口下调用。例如 `/w/<workspaceId>/api/session/create`、`/w/<workspaceId>/api/remote.mux`。启用子域名时使用返回的主机，子域名优先。DSH 路径不会读取门户的 `?ws=` |
+| SDK 会话、个人任务和计划 | 对 `/v1/agent/sessions` 系列 GET 使用查询参数 `workspace_id`，POST 使用 JSON。个人任务和计划在 JSON 中传入同一 `workspace_id`，续聊同时传 `session_id`。省略沙盒 ID 时操作账号默认沙盒 |
+| 直接执行命令和管理文件 | `/v1/agent/sandbox` 仅操作绑定账号的默认沙盒。暂停或销毁必须提交最近取得的计算实例 `sandboxId`。实例销毁重建后该值会改变 |
+
+`workspaceId` 与 SDK 的 `workspace_id` 标识同一个逻辑沙盒。DSH 自身的工作区和会话由该沙盒内的 DSH 管理。业务系统接入见 [SDK 用法](../../sdk/SANDBOX.md)。
 
 ## 常用调用顺序
 
-将 `baseUrl` 设为实际网关地址。`http://127.0.0.1:14318` 是内网端口转发示例。本地开发默认使用 `http://127.0.0.1:4318`。浏览器同源请求的 Origin 需匹配站点地址。外部系统单独配置 `agentToken`。
+将 `baseUrl` 设为实际网关地址。`http://127.0.0.1:14318` 是内网端口转发示例。本地开发默认使用 `http://127.0.0.1:4318`。浏览器同源请求的 Origin 需匹配站点地址。在 Postman 中，业务客户端使用 `agentToken`，管理员使用 `adminToken`。指定沙盒时把逻辑 ID 填入 `targetWorkspace`，并启用门户请求的 `ws` 参数。
 
 | 目的 | 顺序 | 要点 |
 | --- | --- | --- |
 | 第一次发消息 | 登录 → 唤醒 → 新建对话 → 发送消息 → 等待回答 | [查看对话示例](#chat)。返回 accepted 只表示已收到请求 |
 | 休眠后续聊 | 唤醒 → 查找原对话 → 发送消息 | 有 `sessionId` 时可跳过查找。需要流式回复时先[建立订阅](#stream) |
 | 切换模型 | 列出可选模型 → 切换当前会话模型 | 需要 `sessionId`、`provider` 和 `model` |
-| 查已同步内容 | 登录 → [会话列表](#s1-3) 或 [文件列表](#s1-4) → 查看详情或下载 | 无需唤醒沙盒。刚编辑的内容要等下次同步 |
+| 查已同步内容 | 登录 → [会话列表](#s1-3) 或 [文件列表](#s1-4) → 查看详情或下载 | 仅返回归档索引。来宾 Restic 快照中的文件需在实例恢复后读取 |
 | 外部系统执行任务 | 可选上传文件 → 提交任务 → 按 `run_id` 查询结果 → 按需下载 | [查看接入示例](#sdk)。有定时需求时用[外部定时计划](#s2-3) |
 
-**如何区分同名功能**　网页定时任务由沙盒执行，外部定时计划由客户端凭据管理。工作区的“隐藏会话”只改变列表显示，保存会话和文件用 `POST /_ac/api/sync`。
+**如何区分同名功能**　网页定时任务由沙盒执行，外部定时计划由客户端凭据管理。工作区的“隐藏会话”只改变列表显示，手动同步用 `POST /_ac/api/sync`。会话、工作区和用户配置的持久化范围取决于模板与沙盒策略。
 
 下表按用途列出全部请求。WS 行表示同一个 `/api/remote.mux` 连接里的订阅名。每个调用的请求体示例见 [离线目录](index.html)。
+
+<!-- API:BEGIN -->
+
+网关 71 个 HTTP 操作，DSH 模板 0.3.0-rc.3 180 个 HTTP 操作，合计 251 个 HTTP 操作。另有 24 个 WebSocket 逻辑流。
 
 <a id="area1"></a>
 ## 网站功能
@@ -35,32 +51,45 @@
 <a id="s1-1"></a>
 ### 登录与沙盒
 
-先通过浏览器登录。OAuth 模式由认证中心回调，密码模式提交表单。查看上次同步的内容无需唤醒。
+网站使用登录 Cookie。创建逻辑沙盒后，通过 ws 选择目标，唤醒结果中的 redirect 是 DSH 访问入口。
 
 **登录与退出**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 打开登录页或发起 OAuth 登录 | `GET /_ac/login` | 无必填参数 |
-| 接收 OAuth 登录回调 | `GET /_ac/oauth/callback` | 查询 code、state，iss 可选 |
 | 使用账号和密码登录 | `POST /_ac/login` | 表单 user、pass |
-| 退出网站并清除 Cookie | `POST /_ac/logout` | 无请求体 |
+| 接收 OAuth 登录回调 | `GET /_ac/oauth/callback` | 查询 code，查询 state，查询 iss（可选） |
+| 退出网站并清除 Cookie | `POST /_ac/logout` | 无必填参数 |
+
+**业务模板与沙盒**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 列出可选业务模板 | `GET /_ac/api/profiles` | 无必填参数 |
+| 列出当前账号的沙盒 | `GET /_ac/api/workspaces` | 无必填参数 |
+| 按业务模板新建沙盒 | `POST /_ac/api/workspaces` | JSON 必填 name |
+| 删除已终止的非默认沙盒记录 | `DELETE /_ac/api/workspaces/{workspaceId}` | 路径 workspaceId |
+| 查询沙盒回收与备份策略 | `GET /_ac/api/workspace/policy` | 查询 ws（可选） |
+| 调整沙盒回收与备份策略 | `POST /_ac/api/workspace/policy` | 查询 ws（可选），JSON 必填 mode，expectedVersion |
 
 **查看运行情况**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 查看账号、沙盒和最近同步的内容 | `GET /_ac/api/overview` | 无必填参数 |
-| 查询沙盒状态和最近同步时间 | `GET /_ac/api/state` | 无必填参数 |
-| 记录用户活动，更新空闲时间 | `POST /_ac/api/activity` | 无请求体 |
+| 查看账号、沙盒和最近同步的内容 | `GET /_ac/api/overview` | 查询 ws（可选） |
+| 查询沙盒状态和最近同步时间 | `GET /_ac/api/state` | 查询 connection（可选），查询 ws（可选） |
+| 记录用户活动，更新空闲时间 | `POST /_ac/api/activity` | 查询 ws（可选） |
+| 查看账号的用量与配额 | `GET /_ac/api/account/summary` | 无必填参数 |
 
 **唤醒、同步与休眠**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 唤醒或复用当前用户的沙盒 | `POST /_ac/api/wake` | 无请求体 |
-| 立即同步会话和工作区文件 | `POST /_ac/api/sync` | 无请求体 |
-| 保存数据并休眠沙盒 | `POST /_ac/api/sleep` | 无请求体 |
+| 唤醒或复用当前用户的沙盒 | `POST /_ac/api/wake` | 查询 ws（可选） |
+| 立即同步会话和工作区文件 | `POST /_ac/api/sync` | 查询 ws（可选） |
+| 保存数据并休眠沙盒 | `POST /_ac/api/sleep` | 查询 ws（可选） |
+| 重连运行中的沙盒 | `POST /_ac/api/reconnect` | 查询 ws（可选） |
 
 <a id="s1-2"></a>
 ### 发消息与选模型
@@ -112,8 +141,8 @@
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 列出上次同步的会话 | `GET /_ac/api/sessions` | 无必填参数 |
-| 读取已同步的消息与工具记录 | `GET /_ac/api/sessions/{sessionId}` | 路径 sessionId |
+| 列出上次同步的会话 | `GET /_ac/api/sessions` | 查询 ws（可选） |
+| 读取已同步的消息与工具记录 | `GET /_ac/api/sessions/{sessionId}` | 路径 sessionId，查询 ws（可选） |
 
 **查找与导出在线记录**
 
@@ -153,14 +182,20 @@
 <a id="s1-4"></a>
 ### 文件与工作区
 
-取回上次保存的文件可直接下载。读取正在编辑的文件时先唤醒沙盒。发给模型的附件在“发消息与选模型”中。
+归档下载只针对包含工作区归档包的版本。来宾 Restic 快照需要在恢复后的实例里读取。在线文件方法使用 DSH 会话。
 
 **上次同步的文件 · 无需唤醒**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 列出上次同步的文件 | `GET /_ac/api/files` | 无必填参数 |
-| 按工作区相对路径下载已同步文件 | `GET /_ac/api/files/download` | 查询 path |
+| 列出上次同步的文件 | `GET /_ac/api/files` | 查询 ws（可选） |
+| 按工作区相对路径下载已同步文件 | `GET /_ac/api/files/download` | 查询 path，查询 ws（可选） |
+
+**网页会话文件**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 申请网页会话文件的 S3 签名 | `POST /_ac/api/artifacts/presign` | 查询 ws（可选），请求头 Origin，JSON 必填 sessionId、name、bytes、sha256 或 sessionId、id |
 
 **查看在线文件**
 
@@ -230,105 +265,39 @@
 
 业务客户端使用独立的 Bearer 令牌。网站登录和 DSH 插件的凭据不用于这些操作。
 
-<a id="sdk-sessions"></a>
-### DSH 会话与历史
-
-仅限绑定账号的客户端。用 AresClaw 的 `workspace_id` 选沙盒，省略时使用该账号的默认沙盒。POST 在 JSON 中传，GET 在查询参数中传。查询也会按需唤醒目标沙盒。
-
-| 操作 | 接口 | 说明 |
-|---|---|---|
-| 创建 | `POST /v1/agent/sessions` | 请求体为 `{"workspace_id":"ws-..."}` 或 `{}`。返回 `workspace_id` 和 `session_id`，请一起保存 |
-| 列表 | `GET /v1/agent/sessions` | 只返回所选沙盒的会话 |
-| 详情 | `GET /v1/agent/sessions/{sessionId}` | 查询运行状态、队列和待处理输入 |
-| 历史 | `GET /v1/agent/sessions/{sessionId}/messages` | `records` 是按时间正序排列的 DSH 原生事件，默认读取最近 50 条消息 |
-| 恢复 | `POST /v1/agent/sessions/{sessionId}/restore` | 请求体同创建。返回原会话状态和最近一页历史，不会再次提交消息 |
-| 续聊 | `POST /v1/agent/runs` | 同时传两项 ID 和新的 `prompt`，按 `run_id` 取结果 |
-
-翻看更早的历史时，将第一页的 `cursor` 固定传给 `through_seq`，将上一页的 `next_before_seq` 传给 `before_seq`，直到 `has_more=false`。可用 `max_messages` 调整每页消息数。
-
-沙盒销毁后只能恢复已按工作区策略保存的会话。目标沙盒找不到会话时返回 404，不会切换到其他沙盒或创建替代会话。
-
-```typescript
-const session = await client.createSession(workspaceId)
-const first = await client.continueSession(session, '列出项目文件')
-await client.wait(first.run_id)
-const restored = await client.restoreSession(session)
-const next = await client.continueSession(restored, '继续分析其中的测试文件')
-```
-
-Python SDK 对应方法为 `create_session`、`list_sessions`、`get_session`、`session_messages`、`restore_session` 和 `continue_session`。创建结果或列表中的单条记录可直接作为会话参数。
-
 <a id="s2-1"></a>
 ### 执行任务
 
-用 prompt 提交任务，保存 run_id，按这个 ID 查询进度和最终回答。
-
-**实时输出**
-
-同一个 `POST /v1/agent/runs` 加 `Accept: text/event-stream` 即返回 SSE。普通提交仍返回 202 JSON。续聊时传目标工作区和会话，网关只订阅该沙盒的 DSH 原生 WebSocket。
-
-```typescript
-const session = { workspace_id: workspaceId, session_id: sessionId }
-for await (const event of client.stream({ ...session, prompt: '继续分析' })) {
-  if (event.type === 'text.delta') process.stdout.write(event.text)
-}
-```
-
-```python
-for event in client.stream("继续分析", workspace_id=workspace_id, session_id=session_id):
-    if event["type"] == "text.delta":
-        print(event["text"], end="", flush=True)
-```
-
-保存 `run.started` 的 `run_id`。工具事件为 `tool.started` 和 `tool.completed`，完成时 `run.completed.text` 是完整回答，避免重复拼接。断开订阅不会取消任务。若中途断流，可按 `run_id` 查询最终结果。用相同幂等键和请求体重试只返回已有任务快照，不补发历史增量。
+提交 prompt，默认返回 202 和 run_id。流式提交使用 Accept: text/event-stream，返回 200 和 SSE。
 
 **提交与查询**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 提交一次任务，获取 run_id | `POST /v1/agent/runs` | 请求头 Idempotency-Key（可选），JSON 必填 prompt |
-| 查询任务进度、回答和结果文件 | `GET /v1/agent/runs/{runId}` | 路径 runId |
 | 列出最近提交的任务 | `GET /v1/agent/runs` | 无必填参数 |
+| 查询任务进度、回答和结果文件 | `GET /v1/agent/runs/{runId}` | 路径 runId |
 | 取消指定任务 | `POST /v1/agent/runs/{runId}/cancel` | 路径 runId |
 
 <a id="s2-2"></a>
 ### 任务输入与结果文件
 
-**按 DSH 会话保存和下载产物**
+用 outputs 指定工作区根目录文件名。成功的 personal 任务按客户端、沙盒和会话保留产物，销毁计算实例后仍可下载。
 
-在普通提交、流式提交或续聊时，用 `outputs` 指定要保留的工作区根目录文件名。每次最多 20 个，合计不超过 16 MiB。任务成功后，网关已将这些文件保存到沙盒外。同名文件按轮次保留，每份都有独立的 `id` 和来源 `run_id`。未声明的工作区文件不会自动成为会话产物。
-
-| 操作 | 接口 | 说明 |
-| --- | --- | --- |
-| 列出会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts?workspace_id=...` | `items` 按任务创建时间倒序排列，包含 `id`、`name`、`bytes`、`sha256`、`run_id` 和 `created_at`（毫秒） |
-| 下载指定版本 | `GET /v1/agent/sessions/{sessionId}/artifacts/{artifactId}?workspace_id=...` | 返回文件字节，文件不存在或不属于该会话时返回 404 |
-
-两项操作都使用原 SDK 客户端及其绑定账号，省略 `workspace_id` 时使用默认工作区。只查询已成功的个人任务，沙盒销毁后仍可调用，无需先恢复会话。保存好创建会话时返回的两个 ID 即可。
-
-```typescript
-const run = await client.continueSession(session, '把分析写到 report.txt', { outputs: ['report.txt'] })
-await client.wait(run.run_id)
-const { items } = await client.listArtifacts(session)
-const report = items.find(item => item.run_id === run.run_id && item.name === 'report.txt')
-if (report) await client.downloadArtifact(session, report.id)
-```
-
-```python
-run = client.continue_session(session, "把分析写到 report.txt", outputs=["report.txt"])
-client.wait(run["run_id"])
-for item in client.list_artifacts(session)["items"]:
-    if item["run_id"] == run["run_id"] and item["name"] == "report.txt":
-        data = client.download_artifact(session, item["id"])
-```
-
-**批处理输入与按 ID 下载**
-
-上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。
+**会话产物**
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 上传任务输入文件 | `POST /v1/artifacts` | 查询 name，原始文件字节（application/octet-stream） |
+| 查询 DSH 会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts` | 路径 sessionId，查询 workspace_id（可选） |
+| 下载 DSH 会话产物 | `GET /v1/agent/sessions/{sessionId}/artifacts/{artifactId}` | 路径 sessionId，路径 artifactId，查询 workspace_id（可选） |
+
+**上传与下载**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 上传任务输入文件 | `POST /v1/artifacts` | 查询 name，原始文件字节 |
 | 下载任务文件 | `GET /v1/artifacts/{artifactId}` | 路径 artifactId |
+| 申请任务文件的 S3 签名 | `POST /v1/artifacts/presign` | JSON 必填 name、bytes、sha256 或 id |
 
 <a id="s2-3"></a>
 ### 定时计划
@@ -339,7 +308,7 @@ for item in client.list_artifacts(session)["items"]:
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 创建一次性或周期计划 | `POST /v1/agent/schedules` | 请求头 Idempotency-Key（可选），JSON 必填 prompt 和 at 或 cron |
+| 创建一次性或周期计划 | `POST /v1/agent/schedules` | 请求头 Idempotency-Key（可选），JSON 必填 prompt，at 或 cron |
 | 列出当前客户端的计划 | `GET /v1/agent/schedules` | 无必填参数 |
 | 查看计划详情和下次执行时间 | `GET /v1/agent/schedules/{scheduleId}` | 路径 scheduleId |
 
@@ -347,11 +316,55 @@ for item in client.list_artifacts(session)["items"]:
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
+| 删除计划 | `DELETE /v1/agent/schedules/{scheduleId}` | 路径 scheduleId |
 | 立即额外执行一次 | `POST /v1/agent/schedules/{scheduleId}/run` | 路径 scheduleId，请求头 Idempotency-Key（可选） |
 | 查看计划历次执行结果 | `GET /v1/agent/schedules/{scheduleId}/runs` | 路径 scheduleId |
 | 暂停计划 | `POST /v1/agent/schedules/{scheduleId}/pause` | 路径 scheduleId |
 | 恢复计划 | `POST /v1/agent/schedules/{scheduleId}/resume` | 路径 scheduleId |
-| 删除计划 | `DELETE /v1/agent/schedules/{scheduleId}` | 路径 scheduleId |
+
+<a id="s2-4"></a>
+### DSH 会话与历史
+
+仅限绑定账号的业务客户端。workspace_id 指定逻辑沙盒，GET 用查询参数，POST 用 JSON，省略时使用账号默认沙盒。会话读写按需唤醒实例。
+
+**会话管理**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 在指定沙盒创建 DSH 会话 | `POST /v1/agent/sessions` | JSON 对象，workspace_id 可选 |
+| 查询指定沙盒的会话列表 | `GET /v1/agent/sessions` | 查询 workspace_id（可选） |
+| 查询 DSH 会话状态 | `GET /v1/agent/sessions/{sessionId}` | 路径 sessionId，查询 workspace_id（可选） |
+| 分页读取 DSH 历史消息 | `GET /v1/agent/sessions/{sessionId}/messages` | 路径 sessionId，查询 workspace_id（可选），查询 before_seq（可选），查询 through_seq（可选），查询 max_messages（可选） |
+| 恢复原 DSH 会话 | `POST /v1/agent/sessions/{sessionId}/restore` | 路径 sessionId，JSON 对象，workspace_id 可选 |
+
+<a id="s2-5"></a>
+### 默认沙盒操作
+
+仅面向绑定账号的默认 CubeSandbox。需要匹配操作的 aresclaw.sandbox.* 权限。无法通过 workspace_id 选择其他沙盒。
+
+**实例生命周期**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 查看默认沙盒状态 | `GET /v1/agent/sandbox` | 无必填参数 |
+| 唤醒默认沙盒 | `POST /v1/agent/sandbox/wake` | 无必填参数 |
+| 暂停默认沙盒 | `POST /v1/agent/sandbox/pause` | JSON 必填 sandboxId |
+| 销毁默认沙盒的计算实例 | `POST /v1/agent/sandbox/destroy` | JSON 必填 sandboxId |
+
+**命令**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 执行命令 | `POST /v1/agent/sandbox/commands` | JSON 必填 command |
+| 查询后台命令 | `GET /v1/agent/sandbox/commands/{commandId}` | 路径 commandId |
+
+**在线文件**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 读取文件或列目录 | `GET /v1/agent/sandbox/files` | 查询 path（可选），查询 list（可选） |
+| 创建或覆盖文件 | `PUT /v1/agent/sandbox/files` | 查询 path，原始文件字节 |
+| 删除普通文件 | `DELETE /v1/agent/sandbox/files` | 查询 path |
 
 [回到目录](#top)
 
@@ -620,6 +633,7 @@ for item in client.list_artifacts(session)["items"]:
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 检查网关运行和存储模式 | `GET /_ac/health` | 无必填参数 |
+| 检查网关是否就绪 | `GET /_ac/ready` | 无必填参数 |
 
 **网页入口**
 
@@ -638,9 +652,56 @@ for item in client.list_artifacts(session)["items"]:
 | 加载门户脚本 | `GET /_ac/portal.js` | 无必填参数 |
 | 加载活动上报脚本 | `GET /_ac/activity.mjs` | 无必填参数 |
 | 加载浏览器兼容脚本 | `GET /_ac/http-compat.js` | 无必填参数 |
-| 获取已缓存的前端资源清单 | `GET /_ac/api/web-assets` | 无必填参数 |
 
 [回到目录](#top)
+
+<a id="area4"></a>
+## 管理与治理
+
+管理员使用独立的 Bearer 令牌。未启用治理服务或未配置 ARES_ADMIN_TOKEN 时返回 404。
+
+<a id="s4-1"></a>
+### 用量与审计
+
+查询按账号汇总的运行和存储指标，以及策略修改记录。要查看某个账号拥有的多个逻辑沙盒，使用其网页登录态下的 GET /_ac/api/workspaces。
+
+**集群和账号**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 查看治理总览 | `GET /_ac/admin/overview` | 无必填参数 |
+| 查询账号沙盒用量 | `GET /_ac/admin/sandboxes` | 查询 state（可选），查询 tier（可选），查询 profile（可选），查询 dept（可选），查询 sort（可选），查询 limit（可选），查询 offset（可选） |
+| 查看指定账号的用量与配额 | `GET /_ac/admin/users/{user}/summary` | 路径 user |
+
+**策略变更**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 查询策略审计日志 | `GET /_ac/admin/audit` | 查询 targetType（可选），查询 targetId（可选），查询 limit（可选） |
+
+<a id="s4-2"></a>
+### 治理策略
+
+档位定义共享配置，用户覆盖项用于单独调整。写操作可带 X-Admin-Actor 标注操作者。
+
+**档位**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 查看策略档位 | `GET /_ac/admin/tiers` | 无必填参数 |
+| 创建或覆盖档位 | `PUT /_ac/admin/tiers/{tierCode}` | 路径 tierCode，请求头 X-Admin-Actor（可选），JSON 必填 idlePolicy |
+
+**用户覆盖**
+
+| 我要做什么 | 请求或订阅名 | 参数 |
+| --- | --- | --- |
+| 查看用户策略 | `GET /_ac/admin/users/{user}/policy` | 路径 user |
+| 修改用户策略 | `PUT /_ac/admin/users/{user}/policy` | 路径 user，请求头 X-Admin-Actor（可选），JSON 对象 |
+| 删除用户策略覆盖 | `DELETE /_ac/admin/users/{user}/policy` | 路径 user，请求头 X-Admin-Actor（可选） |
+
+[回到目录](#top)
+
+<!-- API:END -->
 
 <a id="chat"></a>
 ## 示例一 · 登录后发消息
@@ -650,9 +711,9 @@ for item in client.list_artifacts(session)["items"]:
    - **OAuth 2.0 / OIDC**　网关返回 302 并写入临时 HttpOnly Cookie，浏览器前往认证中心。认证完成后，由同一浏览器在 300 秒内回到 `GET /_ac/oauth/callback`，携带 `code` 和 `state`。如传 `iss`，它应匹配配置的发行方。网关通过 PKCE 授权码流程校验身份，按 `issuer + sub` 映射已有账号，成功后返回 303，跳转到 `/_ac/`。认证中心不可用时登录入口可返回 502，回调失败或账号未映射时返回 401。Postman 中的回调条目只供查阅，请勿复制或重放真实授权码。
    - **账号密码**　未启用 OAuth 时返回登录页。可在 Postman 设置 `user` 和 `pass`，以 URL 编码表单发送 `POST /_ac/login`，成功返回 303。OAuth 启用时此接口返回 405。
 
-   两种登录方式都使用网关会话 Cookie。HTTP 回环环境使用 `acaccess`，启用安全 Cookie 时使用 `__Host-acaccess`。门户退出调用 `POST /_ac/logout`，上游登录状态由认证中心管理。
+   两种登录方式都使用网关会话 Cookie。HTTPS 且未指定共享 Cookie 域时使用 `__Host-acaccess`，其他情况下使用 `acaccess`。门户退出调用 `POST /_ac/logout`，上游登录状态由认证中心管理。
 
-2. 发送 `POST /_ac/api/wake`，等待 `state=running`。采用 OAuth 时，网关在建立或重新建立 DSH 登录态时向认证插件发送 `Cookie: w3-sso=<access_token>`。业务调用方无需提交该 Cookie。后续 HTTP 与 WebSocket 代理仅使用 DSH 登录后签发的会话 Cookie。手动休眠调用 `POST /_ac/api/sleep`，再用 `wake` 恢复。
+2. 发送 `POST /_ac/api/wake`，按需加 `?ws=<workspaceId>`，等待 `state=running`。下文以默认沙盒为例，其他沙盒沿用返回的 `redirect` 路径或子域名。采用 OAuth 时，网关在建立或重新建立 DSH 登录态时向认证插件发送 `Cookie: w3-sso=<access_token>`。业务调用方无需提交该 Cookie。后续 HTTP 与 WebSocket 代理仅使用 DSH 登录后签发的会话 Cookie。手动休眠调用 `POST /_ac/api/sleep`，再用 `wake` 恢复。
 
 3. 发起 `POST /api/session/create` 创建会话。集合会保存 `result.value.sessionId`。续聊时，用 `POST /api/session/list` 找到已有会话，将其 ID 填入 `sessionId`。列表参数是 `{"_request":{}}`。`GET /_ac/api/sessions` 读取最近归档，和在线会话列表的时点可能不同。
 4. 由企业 DSH 插件提供模型。可先调 `POST /api/models/catalog` 查询当前账号可用模型，再调 `POST /api/session/selectModel` 更改会话选择。集合中模型标识仅作示例。
@@ -688,7 +749,7 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 <a id="stream"></a>
 ## 示例二 · 实时接收回复
 
-使用 `ws://127.0.0.1:14318/api/remote.mux`，HTTPS 部署使用 wss。连接要携带相同站点的登录 Cookie。带 Origin 时必须与网关同源。Postman 普通 HTTP 集合不含 WebSocket 连接。
+使用 `ws://127.0.0.1:14318/api/remote.mux`，HTTPS 部署使用 wss。连接要携带相同站点的登录 Cookie。Origin 必须符合站点同源或已配置的沙盒子域名规则。Postman 普通 HTTP 集合不含 WebSocket 连接。
 
 用真实会话 ID 替换 `example-session`，以文本帧发送以下 JSON。
 
@@ -742,12 +803,30 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 }
 ```
 
-## 导入与版本
+### 会话恢复和流式输出
 
-导入 [完整 OpenAPI](aresclaw-all.openapi.json) 或 [Postman 集合](aresclaw-gateway.postman_collection.json)。也可单独导入 [网关部分](aresclaw-gateway.openapi.json) 或 [DSH 部分](dsh.openapi.json)。请按需逐条发送请求，集合含删除、休眠和运行模型等操作。
+先用 `POST /v1/agent/sessions` 创建会话，默认沙盒提交 `{}`，其他沙盒提交 `{"workspace_id":"ws-0123456789ab"}`。将响应中的两个 ID 用于个人任务，例如
 
-网关 OpenAPI 包含 41 个 HTTP 操作。DSH `0.3.0-rc.3` 默认模板声明 180 个 HTTP 操作，共 221 个 HTTP 操作。另有 24 个 WebSocket 逻辑流。
+```json
+{
+  "mode": "personal",
+  "workspace_id": "ws-0123456789ab",
+  "session_id": "example-session",
+  "prompt": "请整理项目概况并保存到 report.txt",
+  "outputs": ["report.txt"]
+}
+```
 
-- 网关路由依据 `src/server/app.ts`、`src/server/portal-api.ts`、`src/server/web-assets.ts`、`src/agent/http.ts` 与 `src/agent/tasks.ts`。登录与代理逻辑见 `src/auth/web-oauth.ts`、`src/runtime/pool.ts` 及 `src/proxy/dsh-client.ts`。
-- [DSH 方法目录](dsh-catalog.json) 按默认 Linux Web 模板静态分类。可选插件、桌面专用和未启用的方法不计入默认清单。企业插件和实际权限会影响可用方法及模型。
-- 本目录已按源码整理，具体上线状态需在内网核对。`GET /_ac/api/web-assets` 可查询预缓存网页资源。模型代理、CubeAPI、envd、运维平台不在网站外部 API 范围内。
+- `POST /v1/agent/runs` 默认返回 202。需要流式输出时加 `Accept: text/event-stream`，网关订阅目标沙盒的 DSH 原生 WebSocket，对客户端返回 SSE。保存 `run.started` 的 `run_id`，按 `text.delta` 渲染增量，`run.completed.text` 是完整回答。断流后按 `run_id` 查询结果，同一幂等键重试不补发历史增量。
+- 读取原会话用 `POST /v1/agent/sessions/{sessionId}/restore`，请求体同创建。按 ID 查找原记录，不会重发消息。翻页时将 `cursor` 固定为 `through_seq`，上页的 `next_before_seq` 作为 `before_seq`，直到 `has_more=false`。重建后只能恢复策略允许且已保存的历史。
+- 任务产物由 `outputs` 指定，每轮最多 20 个工作区根目录文件，合计最多 16 MiB。会话产物查询和下载按原客户端、沙盒和会话定位，只读取已成功的个人任务，计算实例销毁后也无需唤醒。同名文件用 `run_id` 与产物 `id` 区分。
+- S3 直传使用 `POST /v1/artifacts/presign`。上传提供 `name`、`bytes` 和小写十六进制 `sha256`，下载提供 `id`，按响应的 `method`、`url` 和 `headers` 发起请求。网页会话使用 `POST /_ac/api/artifacts/presign`，额外需要合法的 `Origin` 与 `sessionId`，两种文件权限独立。
+
+## 导入与维护
+
+导入 [完整 OpenAPI](aresclaw-all.openapi.json) 或 [Postman 集合](aresclaw-gateway.postman_collection.json)。也可分别导入 [网关](aresclaw-gateway.openapi.json) 和 [DSH](dsh.openapi.json)。请逐条发送请求，集合含删除、策略更新、命令执行与模型调用。
+
+- 网关接口来自 [Fastify 路由](../../src/server/routes)、[门户 API](../../src/server/portal-api.ts) 和 [业务客户端 API](../../src/agent/http.ts)。管理接口需要单独授权。模板选择通过门户提供，`/v1/agent/runs` 和计划不接受 `code`、`template` 或 `model`。
+- [DSH 方法目录](dsh-catalog.json) 是默认 Linux Web 模板的静态快照。插件、运行平台、账号与权限会影响实际可用方法。模型提供商、CubeAPI 和 envd 不在此目录内。
+- 更新时维护两份独立 OpenAPI 和 Postman 请求示例。新分组、原生 DSH 示例和导航流程在 `index.html` 的 `data` 中维护。网关条目按 OpenAPI 自动生成。调整说明时编辑本文件自动目录标记以外的部分。
+- 从仓库根目录运行 `python scripts/refresh-gateway-api.py` 刷新离线文件，提交前用 `python scripts/refresh-gateway-api.py --check` 检查导出是否同步。脚本不连接线上环境。

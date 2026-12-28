@@ -3,7 +3,7 @@
   "info": {
     "title": "AresClaw 接口手册",
     "version": "0.1.0",
-    "description": "网页先访问 GET /_ac/login。启用 OAuth 2.0 时在浏览器完成 OIDC 授权码登录，否则使用表单。后续网页请求使用网关 Cookie。外部系统的 /v1 接口另用 Bearer 令牌。 网关在建立或重建 DSH 登录态时通过 Cookie: w3-sso=<access_token> 传给沙盒认证插件。后续 HTTP 和 WebSocket 请求只使用 DSH 会话 Cookie。"
+    "description": "网页先访问 GET /_ac/login，随后使用网关 Cookie。OAuth 登录时，网关在建立或重建 DSH 登录态时通过 w3-sso Cookie 向认证插件传递 access_token。业务客户端使用独立的 /v1 Bearer 令牌，治理操作使用管理员令牌。"
   },
   "servers": [
     {
@@ -14,7 +14,7 @@
   "tags": [
     {
       "name": "网站功能 / 登录与沙盒",
-      "description": "先通过浏览器登录。OAuth 模式由认证中心回调，密码模式提交表单。查看上次同步的内容无需唤醒。"
+      "description": "网站使用登录 Cookie。创建逻辑沙盒后，通过 ws 选择目标，唤醒结果中的 redirect 是 DSH 访问入口。"
     },
     {
       "name": "网站功能 / 发消息与选模型",
@@ -26,7 +26,7 @@
     },
     {
       "name": "网站功能 / 文件与工作区",
-      "description": "取回上次保存的文件可直接下载。读取正在编辑的文件时先唤醒沙盒。发给模型的附件在“发消息与选模型”中。"
+      "description": "归档下载只针对包含工作区归档包的版本。来宾 Restic 快照需要在恢复后的实例里读取。在线文件方法使用 DSH 会话。"
     },
     {
       "name": "网站功能 / 网页定时任务",
@@ -34,15 +34,23 @@
     },
     {
       "name": "外部系统接入 / 执行任务",
-      "description": "用 prompt 提交任务，保存 run_id，按这个 ID 查询进度和最终回答。"
+      "description": "提交 prompt，默认返回 202 和 run_id。流式提交使用 Accept: text/event-stream，返回 200 和 SSE。"
     },
     {
       "name": "外部系统接入 / 任务输入与结果文件",
-      "description": "上传返回的 id 可传给批处理任务。执行成功后，从任务结果的 artifacts 中获取下载 ID。"
+      "description": "用 outputs 指定工作区根目录文件名。成功的 personal 任务按客户端、沙盒和会话保留产物，销毁计算实例后仍可下载。"
     },
     {
       "name": "外部系统接入 / 定时计划",
       "description": "用 at 约定单次执行时间，或用 cron 配置周期。用 schedule_id 管理计划，用 run_id 查询某一次执行。"
+    },
+    {
+      "name": "外部系统接入 / DSH 会话与历史",
+      "description": "仅限绑定账号的业务客户端。workspace_id 指定逻辑沙盒，GET 用查询参数，POST 用 JSON，省略时使用账号默认沙盒。会话读写按需唤醒实例。"
+    },
+    {
+      "name": "外部系统接入 / 默认沙盒操作",
+      "description": "仅面向绑定账号的默认 CubeSandbox。需要匹配操作的 aresclaw.sandbox.* 权限。无法通过 workspace_id 选择其他沙盒。"
     },
     {
       "name": "开发与维护 / 智能体与工具",
@@ -71,6 +79,14 @@
     {
       "name": "开发与维护 / 健康检查与网页资源",
       "description": "仅检查服务是否可访问时，调用健康检查即可。页面和脚本供浏览器加载。"
+    },
+    {
+      "name": "管理与治理 / 用量与审计",
+      "description": "查询按账号汇总的运行和存储指标，以及策略修改记录。要查看某个账号拥有的多个逻辑沙盒，使用其网页登录态下的 GET /_ac/api/workspaces。"
+    },
+    {
+      "name": "管理与治理 / 治理策略",
+      "description": "档位定义共享配置，用户覆盖项用于单独调整。写操作可带 X-Admin-Actor 标注操作者。"
     }
   ],
   "paths": {
@@ -337,7 +353,7 @@
         ],
         "operationId": "logout",
         "summary": "退出网站并清除 Cookie",
-        "description": "清除当前站点会话并跳转。最后一个网站会话退出时异步尝试保存工作区并回收沙盒。此操作不注销上游认证中心会话。",
+        "description": "结束当前网站会话，不注销上游认证中心。最后一个网站会话退出时，网关异步尝试保存并回收该账号的默认沙盒。",
         "security": [
           {
             "WebSession": []
@@ -398,6 +414,403 @@
         "x-use-case": "登录与退出"
       }
     },
+    "/_ac/api/profiles": {
+      "get": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "listProfiles",
+        "summary": "列出可选业务模板",
+        "description": "使用返回的 code 作为创建时的 profileCode。查看文件、会话、个人配置及 Skill 的策略。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "profiles": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BusinessProfile"
+                      }
+                    }
+                  },
+                  "required": [
+                    "profiles"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/业务模板与沙盒",
+        "x-use-case": "业务模板与沙盒"
+      }
+    },
+    "/_ac/api/workspaces": {
+      "get": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "listWorkspaces",
+        "summary": "列出当前账号的沙盒",
+        "description": "返回逻辑沙盒及其 entryUrl。sandboxId 随计算实例重建而变化。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "workspaces": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Workspace"
+                      }
+                    }
+                  },
+                  "required": [
+                    "workspaces"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/业务模板与沙盒",
+        "x-use-case": "业务模板与沙盒"
+      },
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "createWorkspace",
+        "summary": "按业务模板新建沙盒",
+        "description": "创建逻辑沙盒记录，首次唤醒时分配计算实例。name 去除首尾空格后为 1 至 64 个字符。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "profileCode": {
+                    "type": "string",
+                    "default": "standard"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              },
+              "example": {
+                "name": "项目分析",
+                "profileCode": "standard"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Http415"
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/业务模板与沙盒",
+        "x-use-case": "业务模板与沙盒"
+      }
+    },
+    "/_ac/api/workspaces/{workspaceId}": {
+      "delete": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "deleteWorkspace",
+        "summary": "删除已终止的非默认沙盒记录",
+        "description": "只允许删除当前用户已终止的非默认沙盒。该操作不销毁运行或暂停中的实例，也不清空 S3。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "workspaceId": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "workspaceId"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Http409"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/业务模板与沙盒",
+        "x-use-case": "业务模板与沙盒"
+      }
+    },
+    "/_ac/api/workspace/policy": {
+      "get": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "getWorkspacePolicy",
+        "summary": "查询沙盒回收与备份策略",
+        "description": "读取当前策略和 version。服务未配置工作区策略时返回 404。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspacePolicy"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/业务模板与沙盒",
+        "x-use-case": "业务模板与沙盒",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "setWorkspacePolicy",
+        "summary": "调整沙盒回收与备份策略",
+        "description": "使用最新 version 作为 expectedVersion。禁止自行修改的模板返回 403。无备份且采用 kill 回收时需显式确认数据丢失。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "ephemeral",
+                      "standalone",
+                      "pause",
+                      "kill"
+                    ]
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0
+                  },
+                  "backupEnabled": {
+                    "type": "boolean"
+                  },
+                  "sessionPersist": {
+                    "type": "boolean"
+                  },
+                  "confirmDataLoss": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "expectedVersion"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "mode": "pause",
+                "expectedVersion": 0
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspacePolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Http409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Http415"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/业务模板与沙盒",
+        "x-use-case": "业务模板与沙盒",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
+      }
+    },
     "/_ac/api/overview": {
       "get": {
         "tags": [
@@ -405,7 +818,7 @@
         ],
         "operationId": "overview",
         "summary": "查看账号、沙盒和最近同步的内容",
-        "description": "登录后即可查看。sessions 和 files 来自上次同步，sandbox 是当前运行状态。\n\n沙盒状态、生命周期事件、最近一次归档的会话和文件。配置资源缓存时可能有 webAssets。",
+        "description": "显示沙盒当前状态和生命周期事件。sessions 和 files 来自最近的归档索引。webAssets 为 true 表示配置了静态资源缓存。",
         "security": [
           {
             "WebSession": []
@@ -456,7 +869,12 @@
           }
         },
         "x-apifox-folder": "网站功能/登录与沙盒/查看运行情况",
-        "x-use-case": "查看运行情况"
+        "x-use-case": "查看运行情况",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
       }
     },
     "/_ac/api/state": {
@@ -466,7 +884,7 @@
         ],
         "operationId": "state",
         "summary": "查询沙盒状态和最近同步时间",
-        "description": "登录后即可查看。sandbox.state 表示运行状态，manifest 为 null 表示尚无同步记录。\n\n仅读取状态和归档摘要。manifest 在首次归档前为 null。",
+        "description": "默认返回当前沙盒和归档状态。带 connection 参数时只返回 workspaceId、sandbox.state 和 reconnect。",
         "security": [
           {
             "WebSession": []
@@ -481,7 +899,39 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/State"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/State"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reconnect": {
+                          "type": "boolean"
+                        },
+                        "workspaceId": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+                        },
+                        "sandbox": {
+                          "type": "object",
+                          "properties": {
+                            "state": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "state"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "reconnect",
+                        "workspaceId",
+                        "sandbox"
+                      ]
+                    }
+                  ]
                 }
               }
             }
@@ -517,7 +967,21 @@
           }
         },
         "x-apifox-folder": "网站功能/登录与沙盒/查看运行情况",
-        "x-use-case": "查看运行情况"
+        "x-use-case": "查看运行情况",
+        "parameters": [
+          {
+            "name": "connection",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "出现此参数时仅返回连接状态和是否需要重连。"
+          },
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
       }
     },
     "/_ac/api/activity": {
@@ -527,7 +991,7 @@
         ],
         "operationId": "activity",
         "summary": "记录用户活动，更新空闲时间",
-        "description": "上报用户活动时间。响应 204，无需读取返回体。\n\n更新活跃时间。请求体与响应体均为空。",
+        "description": "上报用户活动时间。响应 204，无需读取返回体。",
         "security": [
           {
             "WebSession": []
@@ -571,6 +1035,52 @@
           }
         },
         "x-apifox-folder": "网站功能/登录与沙盒/查看运行情况",
+        "x-use-case": "查看运行情况",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
+      }
+    },
+    "/_ac/api/account/summary": {
+      "get": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "accountSummary",
+        "summary": "查看账号的用量与配额",
+        "description": "治理统计按账号汇总。计量有更新周期，不能代替实时沙盒清单。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountSummary"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/查看运行情况",
         "x-use-case": "查看运行情况"
       }
     },
@@ -581,7 +1091,7 @@
         ],
         "operationId": "wake",
         "summary": "唤醒或复用当前用户的沙盒",
-        "description": "等待 state=running 后再调用 DSH。复用在线沙盒，已暂停时先尝试连接原实例。网关在建立或重建 DSH 登录态时通过 Cookie: w3-sso=<access_token> 传给沙盒认证插件。后续 HTTP 和 WebSocket 请求只使用 DSH 会话 Cookie。",
+        "description": "按 ws 复用、恢复或创建计算实例。state=running 后在 redirect 指定的入口访问 DSH。workspaceId 标识逻辑沙盒，sandboxId 标识当前计算实例。",
         "security": [
           {
             "WebSession": []
@@ -604,26 +1114,29 @@
                         "running"
                       ]
                     },
+                    "workspaceId": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+                    },
                     "sandboxId": {
                       "type": "string"
                     },
                     "redirect": {
-                      "type": "string",
-                      "enum": [
-                        "/"
-                      ]
+                      "type": "string"
                     }
                   },
                   "required": [
                     "state",
+                    "workspaceId",
                     "sandboxId",
                     "redirect"
                   ]
                 },
                 "example": {
                   "state": "running",
-                  "sandboxId": "example-sandbox",
-                  "redirect": "/"
+                  "workspaceId": "ws-0123456789ab",
+                  "sandboxId": "abcdef123456",
+                  "redirect": "/w/ws-0123456789ab/"
                 }
               }
             }
@@ -691,10 +1204,18 @@
                 "description": "建议 2 秒后重试"
               }
             }
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
           }
         },
         "x-apifox-folder": "网站功能/登录与沙盒/唤醒、同步与休眠",
-        "x-use-case": "唤醒、同步与休眠"
+        "x-use-case": "唤醒、同步与休眠",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
       }
     },
     "/_ac/api/sync": {
@@ -704,7 +1225,7 @@
         ],
         "operationId": "sync",
         "summary": "立即同步会话和工作区文件",
-        "description": "保存当前工作区与会话。成功后可根据 revision 和 updatedAt 确认本次同步。\n\n归档工作区与会话，返回归档版本和条目数。无请求体。",
+        "description": "按当前沙盒策略同步，返回最近归档的版本、时间和索引计数。使用来宾 Restic 快照时，fileCount 不代表快照中的文件数。",
         "security": [
           {
             "WebSession": []
@@ -816,7 +1337,12 @@
           }
         },
         "x-apifox-folder": "网站功能/登录与沙盒/唤醒、同步与休眠",
-        "x-use-case": "唤醒、同步与休眠"
+        "x-use-case": "唤醒、同步与休眠",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
       }
     },
     "/_ac/api/sleep": {
@@ -826,7 +1352,7 @@
         ],
         "operationId": "sleep",
         "summary": "保存数据并休眠沙盒",
-        "description": "先保存再尝试暂停或回收。下次使用 wake 恢复，返回状态以 state 为准。\n\n保存状态并尝试暂停或回收，实际状态以 state 为准。无请求体。",
+        "description": "先保存再尝试暂停或回收。下次使用 wake 恢复，返回状态以 state 为准。",
         "security": [
           {
             "WebSession": []
@@ -940,7 +1466,84 @@
           }
         },
         "x-apifox-folder": "网站功能/登录与沙盒/唤醒、同步与休眠",
-        "x-use-case": "唤醒、同步与休眠"
+        "x-use-case": "唤醒、同步与休眠",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
+      }
+    },
+    "/_ac/api/reconnect": {
+      "post": {
+        "tags": [
+          "网站功能 / 登录与沙盒"
+        ],
+        "operationId": "reconnect",
+        "summary": "重连运行中的沙盒",
+        "description": "仅尝试重新绑定当前运行的实例。无法连接时返回 409，可重新查询状态。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "connected": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "connected"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "409": {
+            "description": "未能重连",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "connected": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "connected"
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "网站功能/登录与沙盒/唤醒、同步与休眠",
+        "x-use-case": "唤醒、同步与休眠",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
       }
     },
     "/api/session/create": {
@@ -5719,7 +6322,7 @@
         ],
         "operationId": "archiveSessions",
         "summary": "列出上次同步的会话",
-        "description": "登录即可查看。用 sessions 数组中的 sessionId 查询对应的已同步消息。\n\n读取归档索引，未归档时 revision 为 0，updatedAt 为 null。",
+        "description": "从归档索引读取 sessionId。未归档时 revision 为 0，updatedAt 为 null。",
         "security": [
           {
             "WebSession": []
@@ -5793,7 +6396,12 @@
           }
         },
         "x-apifox-folder": "网站功能/会话记录与导出/上次同步的会话 · 无需唤醒",
-        "x-use-case": "上次同步的会话 · 无需唤醒"
+        "x-use-case": "上次同步的会话 · 无需唤醒",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
       }
     },
     "/_ac/api/sessions/{sessionId}": {
@@ -5803,7 +6411,7 @@
         ],
         "operationId": "archiveSession",
         "summary": "读取已同步的消息与工具记录",
-        "description": "传入已同步的 sessionId。如果要接着聊天，先唤醒沙盒，再用同一个会话 ID 发消息。\n\n包含消息、思考和工具记录。使用已归档的会话 ID。",
+        "description": "传入已同步的 sessionId。如果要接着聊天，先唤醒沙盒，再用同一个会话 ID 发消息。",
         "security": [
           {
             "WebSession": []
@@ -5821,6 +6429,9 @@
               "type": "string"
             },
             "description": "归档会话 ID，不能包含斜杠"
+          },
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
           }
         ],
         "responses": {
@@ -11242,7 +11853,7 @@
         ],
         "operationId": "archiveFiles",
         "summary": "列出上次同步的文件",
-        "description": "无需唤醒。下一步把列表中的 path 用作下载接口的查询参数。\n\n读取最近一次归档的文件索引。",
+        "description": "读取最近一次归档的文件索引。使用来宾 Restic 快照或关闭文件备份时，此索引可为空，不能据此判断沙盒内文件是否存在。",
         "security": [
           {
             "WebSession": []
@@ -11316,7 +11927,12 @@
           }
         },
         "x-apifox-folder": "网站功能/文件与工作区/上次同步的文件 · 无需唤醒",
-        "x-use-case": "上次同步的文件 · 无需唤醒"
+        "x-use-case": "上次同步的文件 · 无需唤醒",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          }
+        ]
       }
     },
     "/_ac/api/files/download": {
@@ -11326,7 +11942,7 @@
         ],
         "operationId": "archiveDownload",
         "summary": "按工作区相对路径下载已同步文件",
-        "description": "使用上次同步所得的相对路径，查询参数需 URL 编码。返回文件字节。\n\n按工作区相对路径读取最近归档。路径须 URL 编码。",
+        "description": "仅适用于包含工作区归档包的清单。来宾 Restic 快照不提供该下载，返回 404 workspace-archive-unavailable。",
         "security": [
           {
             "WebSession": []
@@ -11344,6 +11960,9 @@
               "type": "string"
             },
             "description": "从 files 列表取得的相对路径"
+          },
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
           }
         ],
         "responses": {
@@ -11396,7 +12015,7 @@
             "description": "同源校验失败"
           },
           "404": {
-            "description": "归档或文件不存在",
+            "description": "归档、文件或工作区归档包不可用。来宾 Restic 快照对应 workspace-archive-unavailable。",
             "content": {
               "application/json": {
                 "schema": {
@@ -11424,6 +12043,136 @@
         },
         "x-apifox-folder": "网站功能/文件与工作区/上次同步的文件 · 无需唤醒",
         "x-use-case": "上次同步的文件 · 无需唤醒"
+      }
+    },
+    "/_ac/api/artifacts/presign": {
+      "post": {
+        "tags": [
+          "网站功能 / 文件与工作区"
+        ],
+        "operationId": "presignWebArtifact",
+        "summary": "申请网页会话文件的 S3 签名",
+        "description": "上传时提供 name、bytes 和小写十六进制 sha256，下载时提供 id。按返回的 method、url、headers 直接访问 S3，签名有效期 300 秒，单文件最多 16 MiB。必须带 Origin 和会话 sessionId。",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "SecureWebSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebWorkspace"
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "sessionId": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "bytes": {
+                        "type": "integer",
+                        "format": "int64",
+                        "minimum": 0,
+                        "maximum": 16777216
+                      },
+                      "sha256": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      }
+                    },
+                    "required": [
+                      "sessionId",
+                      "name",
+                      "bytes",
+                      "sha256"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "sessionId": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                      },
+                      "id": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    },
+                    "required": [
+                      "sessionId",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "example": {
+                "name": "example.txt",
+                "bytes": 0,
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "sessionId": "example-session"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedTransfer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Http415"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "网站功能/文件与工作区/网页会话文件",
+        "x-use-case": "网页会话文件"
       }
     },
     "/api/workspaceFiles/list": {
@@ -23859,502 +24608,6 @@
         "x-use-case": "查询与清理"
       }
     },
-    "/v1/agent/sessions": {
-      "post": {
-        "tags": [
-          "外部系统接入 / 执行任务"
-        ],
-        "operationId": "createAgentSession",
-        "summary": "在指定沙盒创建 DSH 会话",
-        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 workspace_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。",
-        "security": [
-          {
-            "AgentToken": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SessionTarget"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "会话已创建",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SessionRef"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/AgentSessionError400"
-          },
-          "401": {
-            "$ref": "#/components/responses/AgentSessionError401"
-          },
-          "403": {
-            "$ref": "#/components/responses/AgentSessionError403"
-          },
-          "404": {
-            "$ref": "#/components/responses/AgentSessionError404"
-          },
-          "405": {
-            "$ref": "#/components/responses/AgentSessionError405"
-          },
-          "413": {
-            "$ref": "#/components/responses/AgentSessionError413"
-          },
-          "415": {
-            "$ref": "#/components/responses/AgentSessionError415"
-          },
-          "500": {
-            "$ref": "#/components/responses/AgentSessionError500"
-          },
-          "502": {
-            "$ref": "#/components/responses/AgentSessionError502"
-          },
-          "503": {
-            "$ref": "#/components/responses/AgentSessionError503"
-          }
-        },
-        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
-        "x-use-case": "会话管理"
-      },
-      "get": {
-        "tags": [
-          "外部系统接入 / 执行任务"
-        ],
-        "operationId": "listAgentSessions",
-        "summary": "查询指定沙盒的会话列表",
-        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。只返回该工作区中的 DSH 会话。",
-        "security": [
-          {
-            "AgentToken": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/SessionWorkspace"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentSessionList"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/AgentSessionError400"
-          },
-          "401": {
-            "$ref": "#/components/responses/AgentSessionError401"
-          },
-          "403": {
-            "$ref": "#/components/responses/AgentSessionError403"
-          },
-          "404": {
-            "$ref": "#/components/responses/AgentSessionError404"
-          },
-          "405": {
-            "$ref": "#/components/responses/AgentSessionError405"
-          },
-          "500": {
-            "$ref": "#/components/responses/AgentSessionError500"
-          },
-          "502": {
-            "$ref": "#/components/responses/AgentSessionError502"
-          },
-          "503": {
-            "$ref": "#/components/responses/AgentSessionError503"
-          }
-        },
-        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
-        "x-use-case": "会话管理"
-      }
-    },
-    "/v1/agent/sessions/{sessionId}": {
-      "get": {
-        "tags": [
-          "外部系统接入 / 执行任务"
-        ],
-        "operationId": "getAgentSession",
-        "summary": "查询 DSH 会话状态",
-        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。按原 ID 读取会话的运行状态和待处理输入。",
-        "security": [
-          {
-            "AgentToken": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/AgentSessionId"
-          },
-          {
-            "$ref": "#/components/parameters/SessionWorkspace"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentSessionDetails"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/AgentSessionError400"
-          },
-          "401": {
-            "$ref": "#/components/responses/AgentSessionError401"
-          },
-          "403": {
-            "$ref": "#/components/responses/AgentSessionError403"
-          },
-          "404": {
-            "$ref": "#/components/responses/AgentSessionError404"
-          },
-          "405": {
-            "$ref": "#/components/responses/AgentSessionError405"
-          },
-          "500": {
-            "$ref": "#/components/responses/AgentSessionError500"
-          },
-          "502": {
-            "$ref": "#/components/responses/AgentSessionError502"
-          },
-          "503": {
-            "$ref": "#/components/responses/AgentSessionError503"
-          }
-        },
-        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
-        "x-use-case": "会话管理"
-      }
-    },
-    "/v1/agent/sessions/{sessionId}/messages": {
-      "get": {
-        "tags": [
-          "外部系统接入 / 执行任务"
-        ],
-        "operationId": "getAgentSessionMessages",
-        "summary": "分页读取 DSH 历史消息",
-        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。默认读取最近一页。向前翻页时使用上次响应的 next_before_seq 和首个响应的 cursor。",
-        "security": [
-          {
-            "AgentToken": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/AgentSessionId"
-          },
-          {
-            "$ref": "#/components/parameters/SessionWorkspace"
-          },
-          {
-            "name": "before_seq",
-            "in": "query",
-            "description": "只读该序号之前的记录。",
-            "schema": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "through_seq",
-            "in": "query",
-            "description": "固定到首个响应的 cursor，避免翻页时混入新消息。",
-            "schema": {
-              "type": "integer",
-              "minimum": -1
-            }
-          },
-          {
-            "name": "max_messages",
-            "in": "query",
-            "description": "每页消息数。",
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "default": 50
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentSessionHistory"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/AgentSessionError400"
-          },
-          "401": {
-            "$ref": "#/components/responses/AgentSessionError401"
-          },
-          "403": {
-            "$ref": "#/components/responses/AgentSessionError403"
-          },
-          "404": {
-            "$ref": "#/components/responses/AgentSessionError404"
-          },
-          "405": {
-            "$ref": "#/components/responses/AgentSessionError405"
-          },
-          "500": {
-            "$ref": "#/components/responses/AgentSessionError500"
-          },
-          "502": {
-            "$ref": "#/components/responses/AgentSessionError502"
-          },
-          "503": {
-            "$ref": "#/components/responses/AgentSessionError503"
-          }
-        },
-        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
-        "x-use-case": "会话管理"
-      }
-    },
-    "/v1/agent/sessions/{sessionId}/artifacts": {
-      "get": {
-        "tags": [
-          "外部系统接入 / 任务输入与结果文件"
-        ],
-        "operationId": "listAgentSessionArtifacts",
-        "summary": "查询 DSH 会话产物",
-        "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。仅列出成功的 personal 任务通过 outputs 保存的文件。按任务创建时间倒序排列，保留各轮同名文件。没有匹配的产物时返回空列表。",
-        "security": [
-          {
-            "AgentToken": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/AgentSessionId"
-          },
-          {
-            "$ref": "#/components/parameters/SessionWorkspace"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "会话产物列表",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentSessionArtifacts"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/AgentSessionError400"
-          },
-          "401": {
-            "$ref": "#/components/responses/AgentSessionError401"
-          },
-          "403": {
-            "$ref": "#/components/responses/AgentSessionError403"
-          },
-          "405": {
-            "$ref": "#/components/responses/AgentSessionError405"
-          },
-          "500": {
-            "$ref": "#/components/responses/AgentSessionError500"
-          }
-        },
-        "x-apifox-folder": "外部系统接入/任务输入与结果文件/会话产物",
-        "x-use-case": "会话产物"
-      }
-    },
-    "/v1/agent/sessions/{sessionId}/artifacts/{artifactId}": {
-      "get": {
-        "tags": [
-          "外部系统接入 / 任务输入与结果文件"
-        ],
-        "operationId": "downloadAgentSessionArtifact",
-        "summary": "下载 DSH 会话产物",
-        "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。下载指定产物，服务端校验 SHA-256 后返回附件。",
-        "security": [
-          {
-            "AgentToken": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/AgentSessionId"
-          },
-          {
-            "name": "artifactId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "pattern": "^[0-9a-f-]{36}$"
-            },
-            "description": "会话产物列表中的 id"
-          },
-          {
-            "$ref": "#/components/parameters/SessionWorkspace"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "二进制文件",
-            "headers": {
-              "Content-Disposition": {
-                "schema": {
-                  "type": "string"
-                },
-                "description": "附件及 UTF-8 文件名"
-              }
-            },
-            "content": {
-              "application/octet-stream": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/AgentSessionError400"
-          },
-          "401": {
-            "$ref": "#/components/responses/AgentSessionError401"
-          },
-          "403": {
-            "$ref": "#/components/responses/AgentSessionError403"
-          },
-          "404": {
-            "description": "产物不存在或不属于当前客户端、账号、工作区和会话",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "405": {
-            "$ref": "#/components/responses/AgentSessionError405"
-          },
-          "500": {
-            "$ref": "#/components/responses/AgentSessionError500"
-          },
-          "503": {
-            "description": "数据缺失或校验失败",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "example": {
-                  "error": "artifact-incomplete"
-                }
-              }
-            }
-          }
-        },
-        "x-apifox-folder": "外部系统接入/任务输入与结果文件/会话产物",
-        "x-use-case": "会话产物"
-      }
-    },
-    "/v1/agent/sessions/{sessionId}/restore": {
-      "post": {
-        "tags": [
-          "外部系统接入 / 执行任务"
-        ],
-        "operationId": "restoreAgentSession",
-        "summary": "恢复原 DSH 会话",
-        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。返回原会话状态和最近一页历史，不复制会话或重发消息。续聊时将 workspace_id 和 session_id 一并传入 POST /v1/agent/runs。",
-        "security": [
-          {
-            "AgentToken": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/AgentSessionId"
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SessionTarget"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RestoredSession"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/AgentSessionError400"
-          },
-          "401": {
-            "$ref": "#/components/responses/AgentSessionError401"
-          },
-          "403": {
-            "$ref": "#/components/responses/AgentSessionError403"
-          },
-          "404": {
-            "$ref": "#/components/responses/AgentSessionError404"
-          },
-          "405": {
-            "$ref": "#/components/responses/AgentSessionError405"
-          },
-          "413": {
-            "$ref": "#/components/responses/AgentSessionError413"
-          },
-          "415": {
-            "$ref": "#/components/responses/AgentSessionError415"
-          },
-          "500": {
-            "$ref": "#/components/responses/AgentSessionError500"
-          },
-          "502": {
-            "$ref": "#/components/responses/AgentSessionError502"
-          },
-          "503": {
-            "$ref": "#/components/responses/AgentSessionError503"
-          }
-        },
-        "x-apifox-folder": "外部系统接入/执行任务/会话管理",
-        "x-use-case": "会话管理"
-      }
-    },
     "/v1/agent/runs": {
       "post": {
         "tags": [
@@ -24362,7 +24615,7 @@
         ],
         "operationId": "createRun",
         "summary": "提交一次任务，获取 run_id",
-        "description": "prompt 必填。personal 需要绑定网站账号，可复用会话。batch 使用独立环境，仅该模式接受输入制品。默认返回 202 JSON，可按 run_id 查询结果。\n\n设置 Accept: text/event-stream 可在本次请求中接收 SSE。用同一幂等键重试相同请求时，run.existing 只返回任务快照，不重复执行或重放事件。",
+        "description": "personal 用 workspace_id 选择绑定账号下的沙盒，续聊时同时传 session_id。batch 使用独立环境，仅该模式接受输入产物。默认返回 202 JSON。设置 Accept: text/event-stream 可接收 SSE。相同幂等键和参数的重试只返回已有任务快照。",
         "security": [
           {
             "AgentToken": []
@@ -24399,7 +24652,8 @@
                   "value": {
                     "mode": "personal",
                     "prompt": "继续上一轮的讨论。",
-                    "session_id": "example-session"
+                    "session_id": "example-session",
+                    "workspace_id": "ws-0123456789ab"
                   }
                 },
                 "withFile": {
@@ -24661,7 +24915,7 @@
         ],
         "operationId": "getRun",
         "summary": "查询任务进度、回答和结果文件",
-        "description": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。\n\n成功后读取 text 和 artifacts。waiting 表示需要人工处理。unknown 时先确认原任务的执行结果。",
+        "description": "执行成功时读取 text 和 artifacts。waiting 表示等待人工处理，unknown 时先确认原任务的执行情况。",
         "security": [
           {
             "AgentToken": []
@@ -24869,6 +25123,153 @@
         "x-use-case": "提交与查询"
       }
     },
+    "/v1/agent/sessions/{sessionId}/artifacts": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 任务输入与结果文件"
+        ],
+        "operationId": "listAgentSessionArtifacts",
+        "summary": "查询 DSH 会话产物",
+        "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。仅列出成功的 personal 任务通过 outputs 保存的文件。按任务创建时间倒序排列，保留各轮同名文件。没有匹配的产物时返回空列表。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "会话产物列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionArtifacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/任务输入与结果文件/会话产物",
+        "x-use-case": "会话产物"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}/artifacts/{artifactId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 任务输入与结果文件"
+        ],
+        "operationId": "downloadAgentSessionArtifact",
+        "summary": "下载 DSH 会话产物",
+        "description": "按 SDK 客户端、绑定账号、工作区和会话隔离。沙盒销毁后仍可访问，无需唤醒。下载指定产物，服务端校验 SHA-256 后返回附件。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f-]{36}$"
+            },
+            "description": "会话产物列表中的 id"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "二进制文件",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "附件及 UTF-8 文件名"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "description": "产物不存在或不属于当前客户端、账号、工作区和会话",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "503": {
+            "description": "数据缺失或校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "artifact-incomplete"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/任务输入与结果文件/会话产物",
+        "x-use-case": "会话产物"
+      }
+    },
     "/v1/artifacts": {
       "post": {
         "tags": [
@@ -24876,7 +25277,7 @@
         ],
         "operationId": "uploadArtifact",
         "summary": "上传任务输入文件",
-        "description": "文件名放在查询参数 name，直接发送二进制文件，单个文件最大 16 MiB。返回的 id 传入 batch 任务的 input_artifact_ids。\n\nname 放在查询串，请求体直接传文件字节，最多 16 MiB。返回的 id 用于输入制品列表或下载。",
+        "description": "文件名放在查询参数 name，直接发送二进制文件，单个文件最大 16 MiB。返回的 id 传入 batch 任务的 input_artifact_ids。",
         "security": [
           {
             "AgentToken": []
@@ -24990,7 +25391,7 @@
         ],
         "operationId": "downloadArtifact",
         "summary": "下载任务文件",
-        "description": "用上传返回的 id，或执行结果 artifacts 中的 id 下载。\n\n当前客户端的制品，服务端校验 SHA-256 后返回附件。",
+        "description": "输入上传返回的 id 或任务结果 artifacts 中的 id。网关按客户端校验归属和 SHA-256 后返回附件。",
         "security": [
           {
             "AgentToken": []
@@ -25093,6 +25494,109 @@
         "x-use-case": "上传与下载"
       }
     },
+    "/v1/artifacts/presign": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 任务输入与结果文件"
+        ],
+        "operationId": "presignArtifact",
+        "summary": "申请任务文件的 S3 签名",
+        "description": "上传时提供 name、bytes 和小写十六进制 sha256，下载时提供 id。按返回的 method、url、headers 直接访问 S3，签名有效期 300 秒，单文件最多 16 MiB。文件属于当前客户端，与网页会话文件隔离。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "bytes": {
+                        "type": "integer",
+                        "format": "int64",
+                        "minimum": 0,
+                        "maximum": 16777216
+                      },
+                      "sha256": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "bytes",
+                      "sha256"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "example": {
+                "name": "example.txt",
+                "bytes": 0,
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedTransfer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Http415"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/任务输入与结果文件/上传与下载",
+        "x-use-case": "上传与下载"
+      }
+    },
     "/v1/agent/schedules": {
       "post": {
         "tags": [
@@ -25100,7 +25604,7 @@
         ],
         "operationId": "createSchedule",
         "summary": "创建一次性或周期计划",
-        "description": "at 和 cron 二选一。使用 at 指定带时区的日期时间，或用五段 cron 指定周期。默认时区 Asia/Shanghai。\n\n选择 at 或 cron 其中一项。at 必须带时区，cron 默认按 Asia/Shanghai 解析。",
+        "description": "at 和 cron 二选一。at 需包含 Z 或时区偏移，cron 使用五段表达式，timezone 默认 Asia/Shanghai。personal 可指定 workspace_id 及 session_id。计划与网页 DSH 定时任务独立。",
         "security": [
           {
             "AgentToken": []
@@ -25588,7 +26092,7 @@
         ],
         "operationId": "triggerSchedule",
         "summary": "立即额外执行一次",
-        "description": "按计划已有配置提交新任务。用返回的 run_id 查询本次结果。\n\n创建一次关联计划的独立任务，无请求体。",
+        "description": "按计划已有配置提交新任务。用返回的 run_id 查询本次结果。",
         "security": [
           {
             "AgentToken": []
@@ -26038,6 +26542,1020 @@
         },
         "x-apifox-folder": "外部系统接入/定时计划/执行与管理",
         "x-use-case": "执行与管理"
+      }
+    },
+    "/v1/agent/sessions": {
+      "post": {
+        "tags": [
+          "外部系统接入 / DSH 会话与历史"
+        ],
+        "operationId": "createAgentSession",
+        "summary": "在指定沙盒创建 DSH 会话",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 workspace_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionTarget"
+              },
+              "example": {
+                "workspace_id": "ws-0123456789ab"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "会话已创建",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRef"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "413": {
+            "$ref": "#/components/responses/AgentSessionError413"
+          },
+          "415": {
+            "$ref": "#/components/responses/AgentSessionError415"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/DSH 会话与历史/会话管理",
+        "x-use-case": "会话管理"
+      },
+      "get": {
+        "tags": [
+          "外部系统接入 / DSH 会话与历史"
+        ],
+        "operationId": "listAgentSessions",
+        "summary": "查询指定沙盒的会话列表",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。只返回该工作区中的 DSH 会话。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/DSH 会话与历史/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / DSH 会话与历史"
+        ],
+        "operationId": "getAgentSession",
+        "summary": "查询 DSH 会话状态",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。按原 ID 读取会话的运行状态和待处理输入。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionDetails"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/DSH 会话与历史/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}/messages": {
+      "get": {
+        "tags": [
+          "外部系统接入 / DSH 会话与历史"
+        ],
+        "operationId": "getAgentSessionMessages",
+        "summary": "分页读取 DSH 历史消息",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。默认读取最近一页。向前翻页时使用上次响应的 next_before_seq 和首个响应的 cursor。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          },
+          {
+            "$ref": "#/components/parameters/SessionWorkspace"
+          },
+          {
+            "name": "before_seq",
+            "in": "query",
+            "description": "只读该序号之前的记录。",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "through_seq",
+            "in": "query",
+            "description": "固定到首个响应的 cursor，避免翻页时混入新消息。",
+            "schema": {
+              "type": "integer",
+              "minimum": -1
+            }
+          },
+          {
+            "name": "max_messages",
+            "in": "query",
+            "description": "每页消息数。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionHistory"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/DSH 会话与历史/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
+    "/v1/agent/sessions/{sessionId}/restore": {
+      "post": {
+        "tags": [
+          "外部系统接入 / DSH 会话与历史"
+        ],
+        "operationId": "restoreAgentSession",
+        "summary": "恢复原 DSH 会话",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。返回原会话状态和最近一页历史，不复制会话或重发消息。续聊时将 workspace_id 和 session_id 一并传入 POST /v1/agent/runs。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentSessionId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionTarget"
+              },
+              "example": {
+                "workspace_id": "ws-0123456789ab"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoredSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AgentSessionError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/AgentSessionError401"
+          },
+          "403": {
+            "$ref": "#/components/responses/AgentSessionError403"
+          },
+          "404": {
+            "$ref": "#/components/responses/AgentSessionError404"
+          },
+          "405": {
+            "$ref": "#/components/responses/AgentSessionError405"
+          },
+          "413": {
+            "$ref": "#/components/responses/AgentSessionError413"
+          },
+          "415": {
+            "$ref": "#/components/responses/AgentSessionError415"
+          },
+          "500": {
+            "$ref": "#/components/responses/AgentSessionError500"
+          },
+          "502": {
+            "$ref": "#/components/responses/AgentSessionError502"
+          },
+          "503": {
+            "$ref": "#/components/responses/AgentSessionError503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/DSH 会话与历史/会话管理",
+        "x-use-case": "会话管理"
+      }
+    },
+    "/v1/agent/sandbox": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "getSandbox",
+        "summary": "查看默认沙盒状态",
+        "description": "不唤醒沙盒。仅操作绑定账号的默认沙盒。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Http409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/实例生命周期",
+        "x-use-case": "实例生命周期",
+        "x-required-scope": "aresclaw.sandbox.lifecycle"
+      }
+    },
+    "/v1/agent/sandbox/wake": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "wakeSandbox",
+        "summary": "唤醒默认沙盒",
+        "description": "按需创建、恢复或复用默认沙盒。仅操作绑定账号的默认沙盒。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Http409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/实例生命周期",
+        "x-use-case": "实例生命周期",
+        "x-required-scope": "aresclaw.sandbox.lifecycle"
+      }
+    },
+    "/v1/agent/sandbox/pause": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "pauseSandbox",
+        "summary": "暂停默认沙盒",
+        "description": "传入最近返回的实例 id 作为 sandboxId。仅操作绑定账号的默认沙盒。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "sandboxId": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "sandboxId"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "sandboxId": "example-instance"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Http409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/实例生命周期",
+        "x-use-case": "实例生命周期",
+        "x-required-scope": "aresclaw.sandbox.lifecycle"
+      }
+    },
+    "/v1/agent/sandbox/destroy": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "destroySandbox",
+        "summary": "销毁默认沙盒的计算实例",
+        "description": "传入最近返回的实例 id 作为 sandboxId。销毁后只能按已有备份及会话策略恢复。仅操作绑定账号的默认沙盒。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "sandboxId": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "sandboxId"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "sandboxId": "example-instance"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Http409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/实例生命周期",
+        "x-use-case": "实例生命周期",
+        "x-required-scope": "aresclaw.sandbox.lifecycle"
+      }
+    },
+    "/v1/agent/sandbox/commands": {
+      "post": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "executeCommand",
+        "summary": "执行命令",
+        "description": "以 user 身份从 /workspace/project 执行。sync 返回 JSON，stream 返回 NDJSON，background 返回任务 id。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "非空命令，最多 32768 字节。"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "sync",
+                      "stream",
+                      "background"
+                    ],
+                    "default": "sync"
+                  },
+                  "timeoutMs": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1000,
+                    "maximum": 900000,
+                    "default": 30000
+                  },
+                  "user": {
+                    "type": "string",
+                    "description": "兼容字段，不改变 Linux 执行身份。"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "command": "pwd",
+                "mode": "sync"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "同步模式返回 JSON，流式模式返回 NDJSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandResult"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "{\"type\":\"stdout\",\"data\":\"/workspace/project\\n\"}\n{\"type\":\"exit\",\"exitCode\":0}\n"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Http415"
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          },
+          "202": {
+            "description": "后台命令已启动",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandJob"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/命令",
+        "x-use-case": "命令",
+        "x-required-scope": "aresclaw.sandbox.exec"
+      }
+    },
+    "/v1/agent/sandbox/commands/{commandId}": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "getCommand",
+        "summary": "查询后台命令",
+        "description": "限发起命令的客户端。结果保留 300 秒，启用共享存储时可跨副本查询。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "commandId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandJob"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/命令",
+        "x-use-case": "命令",
+        "x-required-scope": "aresclaw.sandbox.exec"
+      }
+    },
+    "/v1/agent/sandbox/files": {
+      "get": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "readSandboxFile",
+        "summary": "读取文件或列目录",
+        "description": "传 path 读取文件，传 list=1 列目录，省略 path 表示根目录，最多 1000 项。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "list",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "目录清单或文件内容",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "file",
+                              "directory",
+                              "other"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "kind"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/在线文件",
+        "x-use-case": "在线文件",
+        "x-required-scope": "aresclaw.sandbox.files"
+      },
+      "put": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "writeSandboxFile",
+        "summary": "创建或覆盖文件",
+        "description": "直接发送二进制文件，父目录必须存在。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/在线文件",
+        "x-use-case": "在线文件",
+        "x-required-scope": "aresclaw.sandbox.files"
+      },
+      "delete": {
+        "tags": [
+          "外部系统接入 / 默认沙盒操作"
+        ],
+        "operationId": "deleteSandboxFile",
+        "summary": "删除普通文件",
+        "description": "仅删除指定的普通文件。默认沙盒按需唤醒，路径相对于 /workspace/project，单文件最多 16 MiB。",
+        "security": [
+          {
+            "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Http413"
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
+          }
+        },
+        "x-apifox-folder": "外部系统接入/默认沙盒操作/在线文件",
+        "x-use-case": "在线文件",
+        "x-required-scope": "aresclaw.sandbox.files"
       }
     },
     "/api/skills/list": {
@@ -57927,7 +59445,7 @@
         ],
         "operationId": "health",
         "summary": "检查网关运行和存储模式",
-        "description": "任何人都能查询网关运行模式和存储类型，不涉及登录或启动沙盒。\n\n无需登录。仅返回网关状态、运行模式和存储类型。",
+        "description": "任何人都能查询网关运行模式和存储类型，不涉及登录或启动沙盒。",
         "security": [],
         "responses": {
           "200": {
@@ -57982,6 +59500,42 @@
                 }
               }
             }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/服务检查",
+        "x-use-case": "服务检查"
+      }
+    },
+    "/_ac/ready": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "ready",
+        "summary": "检查网关是否就绪",
+        "description": "网关就绪时返回 200。启用生命周期管理时，停止接收请求的阶段返回 503。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Http503"
           }
         },
         "x-apifox-folder": "开发与维护/健康检查与网页资源/服务检查",
@@ -58405,20 +59959,17 @@
         "x-use-case": "静态资源"
       }
     },
-    "/_ac/api/web-assets": {
+    "/_ac/admin/overview": {
       "get": {
         "tags": [
-          "开发与维护 / 健康检查与网页资源"
+          "管理与治理 / 用量与审计"
         ],
-        "operationId": "webAssets",
-        "summary": "获取已缓存的前端资源清单",
-        "description": "仅在模板匹配且缓存非空时提供，不能添加查询参数。",
+        "operationId": "adminOverview",
+        "summary": "查看治理总览",
+        "description": "按治理库统计用户数、项目数、会话、产物与 S3 用量。",
         "security": [
           {
-            "WebSession": []
-          },
-          {
-            "SecureWebSession": []
+            "AdminToken": []
           }
         ],
         "responses": {
@@ -58427,59 +59978,674 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
+                  "$ref": "#/components/schemas/ClusterOverview"
                 }
               }
             }
           },
           "401": {
-            "description": "需要网页登录",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "example": {
-                  "error": "login-required"
-                }
-              }
-            }
+            "$ref": "#/components/responses/Http401"
           },
           "403": {
-            "description": "同源校验失败"
+            "$ref": "#/components/responses/Http403"
           },
           "404": {
-            "description": "没有可用资源清单",
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/用量与审计/集群和账号",
+        "x-use-case": "集群和账号"
+      }
+    },
+    "/_ac/admin/sandboxes": {
+      "get": {
+        "tags": [
+          "管理与治理 / 用量与审计"
+        ],
+        "operationId": "adminSandboxes",
+        "summary": "查询账号沙盒用量",
+        "description": "按账号汇总的治理记录。支持状态、档位、业务模板、部门筛选及排序，默认按 S3 用量排序。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stopped",
+                "creating",
+                "running",
+                "pausing",
+                "paused",
+                "waking",
+                "stopping"
+              ]
+            }
+          },
+          {
+            "name": "tier",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            }
+          },
+          {
+            "name": "profile",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "dept",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "s3",
+                "active",
+                "boots"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "maximum": 100000,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "example": {
-                  "error": "not-found"
+                  "type": "object",
+                  "properties": {
+                    "sandboxes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/GovernanceSandbox"
+                      }
+                    }
+                  },
+                  "required": [
+                    "sandboxes"
+                  ]
                 }
               }
             }
           },
-          "500": {
-            "description": "服务器内部错误",
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/用量与审计/集群和账号",
+        "x-use-case": "集群和账号"
+      }
+    },
+    "/_ac/admin/users/{user}/summary": {
+      "get": {
+        "tags": [
+          "管理与治理 / 用量与审计"
+        ],
+        "operationId": "adminSummary",
+        "summary": "查看指定账号的用量与配额",
+        "description": "返回账号的沙盒摘要、策略、项目、存储计量和配额警告。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "账号标识"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "example": {
-                  "error": "internal-error"
+                  "$ref": "#/components/schemas/AccountSummary"
                 }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/用量与审计/集群和账号",
+        "x-use-case": "集群和账号"
+      }
+    },
+    "/_ac/admin/audit": {
+      "get": {
+        "tags": [
+          "管理与治理 / 用量与审计"
+        ],
+        "operationId": "adminAudit",
+        "summary": "查询策略审计日志",
+        "description": "可按目标类型和目标 ID 筛选。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "targetType",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "tier",
+                "user",
+                "profile"
+              ]
+            }
+          },
+          {
+            "name": "targetId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "logs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "targetType": {
+                            "type": "string",
+                            "enum": [
+                              "tier",
+                              "user",
+                              "profile"
+                            ]
+                          },
+                          "targetId": {
+                            "type": "string"
+                          },
+                          "actor": {
+                            "type": "string"
+                          },
+                          "action": {
+                            "type": "string"
+                          },
+                          "beforeJson": {
+                            "type": "string",
+                            "nullable": true
+                          },
+                          "afterJson": {
+                            "type": "string",
+                            "nullable": true
+                          },
+                          "createdAt": {
+                            "type": "integer",
+                            "format": "int64"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "targetType",
+                          "targetId",
+                          "actor",
+                          "action",
+                          "beforeJson",
+                          "afterJson",
+                          "createdAt"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "logs"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/用量与审计/策略变更",
+        "x-use-case": "策略变更"
+      }
+    },
+    "/_ac/admin/tiers": {
+      "get": {
+        "tags": [
+          "管理与治理 / 治理策略"
+        ],
+        "operationId": "adminTiers",
+        "summary": "查看策略档位",
+        "description": "返回已配置档位及默认资源、配额和回收参数。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tiers": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/PolicyTier"
+                      }
+                    }
+                  },
+                  "required": [
+                    "tiers"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/治理策略/档位",
+        "x-use-case": "档位"
+      }
+    },
+    "/_ac/admin/tiers/{tierCode}": {
+      "put": {
+        "tags": [
+          "管理与治理 / 治理策略"
+        ],
+        "operationId": "adminPutTier",
+        "summary": "创建或覆盖档位",
+        "description": "整条写入。省略字段使用服务端默认值。修改已有档位前先读取当前配置。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tierCode",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+            }
+          },
+          {
+            "name": "X-Admin-Actor",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "description": "用于审计，省略时为 admin。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TierRequest"
+              },
+              "example": {
+                "idlePolicy": "pause",
+                "idlePauseSec": 1800
               }
             }
           }
         },
-        "x-apifox-folder": "开发与维护/健康检查与网页资源/静态资源",
-        "x-use-case": "静态资源"
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tier": {
+                      "$ref": "#/components/schemas/PolicyTier"
+                    }
+                  },
+                  "required": [
+                    "tier"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/治理策略/档位",
+        "x-use-case": "档位"
+      }
+    },
+    "/_ac/admin/users/{user}/policy": {
+      "get": {
+        "tags": [
+          "管理与治理 / 治理策略"
+        ],
+        "operationId": "getUserPolicy",
+        "summary": "查看用户策略",
+        "description": "返回用户覆盖项 override 和实际生效策略 effective。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "账号标识"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/治理策略/用户覆盖",
+        "x-use-case": "用户覆盖"
+      },
+      "put": {
+        "tags": [
+          "管理与治理 / 治理策略"
+        ],
+        "operationId": "putUserPolicy",
+        "summary": "修改用户策略",
+        "description": "省略字段保留原值，传 null 清除对应覆盖项。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "账号标识"
+          },
+          {
+            "name": "X-Admin-Actor",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "description": "用于审计，省略时为 admin。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserPolicyPatch"
+              },
+              "example": {
+                "idlePolicy": "pause",
+                "idlePauseSec": 1800
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/治理策略/用户覆盖",
+        "x-use-case": "用户覆盖"
+      },
+      "delete": {
+        "tags": [
+          "管理与治理 / 治理策略"
+        ],
+        "operationId": "deleteUserPolicy",
+        "summary": "删除用户策略覆盖",
+        "description": "移除该账号的策略覆盖，用户与沙盒记录保留。",
+        "security": [
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "账号标识"
+          },
+          {
+            "name": "X-Admin-Actor",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "description": "用于审计，省略时为 admin。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "deleted": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Http400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Http401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Http403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Http404"
+          }
+        },
+        "x-apifox-folder": "管理与治理/治理策略/用户覆盖",
+        "x-use-case": "用户覆盖"
       }
     }
   },
@@ -58489,13 +60655,13 @@
         "type": "apiKey",
         "in": "cookie",
         "name": "acaccess",
-        "description": "网页登录成功后由 Cookie 管理器自动保存。"
+        "description": "HTTP 本机回环环境或配置 Cookie 共享域的部署。"
       },
       "SecureWebSession": {
         "type": "apiKey",
         "in": "cookie",
         "name": "__Host-acaccess",
-        "description": "启用安全 Cookie 的 HTTPS 部署。"
+        "description": "HTTPS 且没有配置共享 Cookie 域。"
       },
       "AgentToken": {
         "type": "http",
@@ -58513,6 +60679,11 @@
         "in": "cookie",
         "name": "__Host-ac-oauth",
         "description": "发起 OIDC 登录的浏览器自动携带，仅限回调使用。"
+      },
+      "AdminToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "管理员使用部署时设置的 ARES_ADMIN_TOKEN。与 /v1 客户端令牌分离。"
       }
     },
     "parameters": {
@@ -58534,6 +60705,16 @@
           "pattern": "^[a-zA-Z0-9_.:-]{1,128}$"
         },
         "description": "目标沙盒中的 DSH 原生会话 ID。"
+      },
+      "WebWorkspace": {
+        "name": "ws",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+        },
+        "description": "AresClaw 逻辑沙盒 ID。子域名优先。未指定则使用账号默认沙盒。"
       }
     },
     "responses": {
@@ -58651,6 +60832,33 @@
             }
           }
         }
+      },
+      "Http400": {
+        "description": "请求参数或格式无效"
+      },
+      "Http401": {
+        "description": "未登录或令牌无效"
+      },
+      "Http403": {
+        "description": "缺少授权或来源不符合要求"
+      },
+      "Http404": {
+        "description": "资源不存在或功能未启用"
+      },
+      "Http409": {
+        "description": "状态或版本冲突"
+      },
+      "Http413": {
+        "description": "数据超出大小限制"
+      },
+      "Http415": {
+        "description": "请求体类型不符合要求"
+      },
+      "Http429": {
+        "description": "超过容量限制"
+      },
+      "Http503": {
+        "description": "服务暂时不可用"
       }
     },
     "schemas": {
@@ -59020,6 +61228,10 @@
             "items": {
               "$ref": "#/components/schemas/Event"
             }
+          },
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
           }
         },
         "required": [
@@ -59027,7 +61239,8 @@
           "activeSessions",
           "sandbox",
           "manifest",
-          "events"
+          "events",
+          "workspaceId"
         ]
       },
       "Overview": {
@@ -59070,6 +61283,10 @@
             "enum": [
               true
             ]
+          },
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
           }
         },
         "required": [
@@ -59079,7 +61296,8 @@
           "manifest",
           "events",
           "sessions",
-          "files"
+          "files",
+          "workspaceId"
         ]
       },
       "Login": {
@@ -59713,6 +61931,956 @@
           "next_at"
         ]
       },
+      "BusinessProfile": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "poolLabel": {
+            "type": "string"
+          },
+          "allowSkillInstall": {
+            "type": "boolean"
+          },
+          "profilePersist": {
+            "type": "boolean"
+          },
+          "workspaceBackup": {
+            "type": "boolean"
+          },
+          "sessionPersist": {
+            "type": "boolean"
+          },
+          "artifactsEnabled": {
+            "type": "boolean"
+          },
+          "restoreMode": {
+            "type": "string",
+            "enum": [
+              "on_demand",
+              "inputs_only"
+            ]
+          },
+          "defaultIdlePolicy": {
+            "type": "string",
+            "enum": [
+              "none",
+              "pause",
+              "kill"
+            ]
+          },
+          "userPolicyMutable": {
+            "type": "boolean"
+          },
+          "defaultCpuMcpu": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "defaultMemMb": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "poolLabel",
+          "allowSkillInstall",
+          "profilePersist",
+          "workspaceBackup",
+          "sessionPersist",
+          "artifactsEnabled",
+          "restoreMode",
+          "defaultIdlePolicy",
+          "userPolicyMutable",
+          "defaultCpuMcpu",
+          "defaultMemMb"
+        ]
+      },
+      "Workspace": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profileCode": {
+            "type": "string"
+          },
+          "isDefault": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string"
+          },
+          "sandboxId": {
+            "type": "string",
+            "nullable": true
+          },
+          "lastActiveAt": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "allowSkillInstall": {
+            "type": "boolean"
+          },
+          "userPolicyMutable": {
+            "type": "boolean"
+          },
+          "entryUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "name",
+          "profileCode",
+          "isDefault",
+          "state",
+          "sandboxId",
+          "lastActiveAt",
+          "createdAt",
+          "allowSkillInstall",
+          "userPolicyMutable",
+          "entryUrl"
+        ]
+      },
+      "WorkspacePolicy": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "ephemeral",
+              "standalone",
+              "pause",
+              "kill"
+            ]
+          },
+          "ephemeral": {
+            "type": "boolean"
+          },
+          "idlePolicy": {
+            "type": "string",
+            "enum": [
+              "none",
+              "pause",
+              "kill"
+            ]
+          },
+          "backupEnabled": {
+            "type": "boolean"
+          },
+          "sessionPersist": {
+            "type": "boolean"
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "idleMs": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "pauseRetentionMs": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          }
+        },
+        "required": [
+          "version",
+          "mode",
+          "ephemeral",
+          "idlePolicy",
+          "backupEnabled",
+          "sessionPersist",
+          "timeoutSeconds",
+          "idleMs",
+          "pauseRetentionMs"
+        ]
+      },
+      "AccountSummary": {
+        "type": "object",
+        "properties": {
+          "ownerSub": {
+            "type": "string"
+          },
+          "sandbox": {
+            "type": "object",
+            "nullable": true,
+            "description": "账号沙盒汇总记录，字段见 GovernanceSandbox。"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/EffectivePolicy"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "storage": {
+            "type": "object",
+            "properties": {
+              "projectsBytes": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "sessionsBytes": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "artifactsBytes": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "totalBytes": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "quotaBytes": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "quotaPct": {
+                "type": "number"
+              },
+              "warning": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "projectsBytes",
+              "sessionsBytes",
+              "artifactsBytes",
+              "totalBytes",
+              "quotaBytes",
+              "quotaPct",
+              "warning"
+            ]
+          }
+        },
+        "required": [
+          "ownerSub",
+          "sandbox",
+          "policy",
+          "projects",
+          "storage"
+        ]
+      },
+      "SignedTransfer": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Artifact"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "method": {
+                "type": "string",
+                "enum": [
+                  "GET",
+                  "PUT"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "expiresIn": {
+                "type": "integer",
+                "format": "int64",
+                "description": "有效期，单位为秒"
+              }
+            },
+            "required": [
+              "method",
+              "url",
+              "headers",
+              "expiresIn"
+            ]
+          }
+        ]
+      },
+      "InstanceStatus": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "nullable": true
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ]
+      },
+      "CommandResult": {
+        "type": "object",
+        "properties": {
+          "exitCode": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "exitCode",
+          "stdout",
+          "stderr"
+        ]
+      },
+      "CommandJob": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed"
+            ]
+          },
+          "exitCode": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ]
+      },
+      "TierRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "s3QuotaBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "maxProjects": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "scheduleEnabled": {
+            "type": "boolean"
+          },
+          "warmStandbyEnabled": {
+            "type": "boolean"
+          },
+          "idlePolicy": {
+            "type": "string",
+            "enum": [
+              "none",
+              "pause",
+              "kill"
+            ]
+          },
+          "idlePauseSec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "pauseRetentionSec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "nullable": true
+          },
+          "defaultCpuMcpu": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "defaultMemMb": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          }
+        },
+        "required": [
+          "idlePolicy"
+        ],
+        "additionalProperties": false
+      },
+      "PolicyTier": {
+        "type": "object",
+        "properties": {
+          "tierCode": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "s3QuotaBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "maxProjects": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "scheduleEnabled": {
+            "type": "boolean"
+          },
+          "warmStandbyEnabled": {
+            "type": "boolean"
+          },
+          "idlePolicy": {
+            "type": "string",
+            "enum": [
+              "none",
+              "pause",
+              "kill"
+            ]
+          },
+          "idlePauseSec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "pauseRetentionSec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "nullable": true
+          },
+          "defaultCpuMcpu": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "defaultMemMb": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "tierCode",
+          "name",
+          "s3QuotaBytes",
+          "maxProjects",
+          "scheduleEnabled",
+          "warmStandbyEnabled",
+          "idlePolicy",
+          "idlePauseSec",
+          "pauseRetentionSec",
+          "defaultCpuMcpu",
+          "defaultMemMb",
+          "updatedAt"
+        ]
+      },
+      "UserPolicyPatch": {
+        "type": "object",
+        "properties": {
+          "department": {
+            "type": "string",
+            "maxLength": 128,
+            "nullable": true
+          },
+          "tierCode": {
+            "type": "string",
+            "maxLength": 32,
+            "nullable": true
+          },
+          "profileCode": {
+            "type": "string",
+            "maxLength": 64,
+            "nullable": true
+          },
+          "cpuMcpu": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "memMb": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "remark": {
+            "type": "string",
+            "maxLength": 500,
+            "nullable": true
+          },
+          "s3QuotaBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "maxProjects": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "scheduleEnabled": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "warmStandbyEnabled": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "idlePolicy": {
+            "type": "string",
+            "enum": [
+              "none",
+              "pause",
+              "kill",
+              null
+            ],
+            "nullable": true
+          },
+          "idlePauseSec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "pauseRetentionSec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "EffectivePolicy": {
+        "type": "object",
+        "properties": {
+          "ownerSub": {
+            "type": "string"
+          },
+          "department": {
+            "type": "string",
+            "nullable": true
+          },
+          "tierCode": {
+            "type": "string",
+            "nullable": true
+          },
+          "profileCode": {
+            "type": "string"
+          },
+          "idlePolicy": {
+            "type": "string",
+            "enum": [
+              "none",
+              "pause",
+              "kill"
+            ]
+          },
+          "idlePauseSec": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "pauseRetentionSec": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "idleMs": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "pauseRetentionMs": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "cpuMcpu": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "memMb": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "s3QuotaBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "maxProjects": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "scheduleEnabled": {
+            "type": "boolean"
+          },
+          "warmStandbyEnabled": {
+            "type": "boolean"
+          },
+          "sources": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "tier",
+                "user",
+                "profile"
+              ]
+            }
+          }
+        },
+        "required": [
+          "ownerSub",
+          "department",
+          "tierCode",
+          "profileCode",
+          "idlePolicy",
+          "idlePauseSec",
+          "pauseRetentionSec",
+          "idleMs",
+          "pauseRetentionMs",
+          "cpuMcpu",
+          "memMb",
+          "s3QuotaBytes",
+          "maxProjects",
+          "scheduleEnabled",
+          "warmStandbyEnabled",
+          "sources"
+        ]
+      },
+      "UserPolicy": {
+        "type": "object",
+        "properties": {
+          "override": {
+            "type": "object",
+            "properties": {
+              "ownerSub": {
+                "type": "string"
+              },
+              "department": {
+                "type": "string",
+                "maxLength": 128,
+                "nullable": true
+              },
+              "tierCode": {
+                "type": "string",
+                "maxLength": 32,
+                "nullable": true
+              },
+              "profileCode": {
+                "type": "string",
+                "maxLength": 64,
+                "nullable": true
+              },
+              "cpuMcpu": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 1,
+                "nullable": true
+              },
+              "memMb": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 1,
+                "nullable": true
+              },
+              "remark": {
+                "type": "string",
+                "maxLength": 500,
+                "nullable": true
+              },
+              "s3QuotaBytes": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 1,
+                "nullable": true
+              },
+              "maxProjects": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 1,
+                "nullable": true
+              },
+              "scheduleEnabled": {
+                "type": "boolean",
+                "nullable": true
+              },
+              "warmStandbyEnabled": {
+                "type": "boolean",
+                "nullable": true
+              },
+              "idlePolicy": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "pause",
+                  "kill",
+                  null
+                ],
+                "nullable": true
+              },
+              "idlePauseSec": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 1,
+                "nullable": true
+              },
+              "pauseRetentionSec": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "nullable": true
+              },
+              "updatedAt": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "updatedBy": {
+                "type": "string",
+                "nullable": true
+              }
+            },
+            "required": [
+              "ownerSub",
+              "department",
+              "tierCode",
+              "profileCode",
+              "cpuMcpu",
+              "memMb",
+              "remark",
+              "s3QuotaBytes",
+              "maxProjects",
+              "scheduleEnabled",
+              "warmStandbyEnabled",
+              "idlePolicy",
+              "idlePauseSec",
+              "pauseRetentionSec",
+              "updatedAt",
+              "updatedBy"
+            ],
+            "nullable": true
+          },
+          "effective": {
+            "$ref": "#/components/schemas/EffectivePolicy"
+          }
+        },
+        "required": [
+          "override",
+          "effective"
+        ]
+      },
+      "GovernanceSandbox": {
+        "type": "object",
+        "properties": {
+          "ownerSub": {
+            "type": "string"
+          },
+          "sandboxId": {
+            "type": "string",
+            "nullable": true
+          },
+          "cubeSandboxId": {
+            "type": "string",
+            "nullable": true
+          },
+          "profileCode": {
+            "type": "string"
+          },
+          "tierCode": {
+            "type": "string",
+            "nullable": true
+          },
+          "department": {
+            "type": "string",
+            "nullable": true
+          },
+          "sandboxState": {
+            "type": "string",
+            "enum": [
+              "stopped",
+              "creating",
+              "running",
+              "pausing",
+              "paused",
+              "waking",
+              "stopping"
+            ]
+          },
+          "lastActiveAt": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "bootCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "s3TotalBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "projectCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessionCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "artifactCount": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "ownerSub",
+          "sandboxId",
+          "cubeSandboxId",
+          "profileCode",
+          "tierCode",
+          "department",
+          "sandboxState",
+          "lastActiveAt",
+          "bootCount",
+          "s3TotalBytes",
+          "projectCount",
+          "sessionCount",
+          "artifactCount"
+        ]
+      },
+      "ClusterOverview": {
+        "type": "object",
+        "properties": {
+          "totalUsers": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "vipAlwaysOnUsers": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "totalProjects": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "totalSessions": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "totalArtifacts": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "projectsS3Bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessionsS3Bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "artifactsS3Bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "s3TotalBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "usersOver80PctQuota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "byState": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        },
+        "required": [
+          "totalUsers",
+          "vipAlwaysOnUsers",
+          "totalProjects",
+          "totalSessions",
+          "totalArtifacts",
+          "projectsS3Bytes",
+          "sessionsS3Bytes",
+          "artifactsS3Bytes",
+          "s3TotalBytes",
+          "usersOver80PctQuota",
+          "byState"
+        ]
+      },
       "RpcError": {
         "type": "object",
         "properties": {
@@ -59751,7 +62919,9 @@
       "tags": [
         "外部系统接入 / 执行任务",
         "外部系统接入 / 任务输入与结果文件",
-        "外部系统接入 / 定时计划"
+        "外部系统接入 / 定时计划",
+        "外部系统接入 / DSH 会话与历史",
+        "外部系统接入 / 默认沙盒操作"
       ]
     },
     {
@@ -59764,6 +62934,13 @@
         "开发与维护 / 插件管理",
         "开发与维护 / 客户端与桌面",
         "开发与维护 / 健康检查与网页资源"
+      ]
+    },
+    {
+      "name": "管理与治理",
+      "tags": [
+        "管理与治理 / 用量与审计",
+        "管理与治理 / 治理策略"
       ]
     }
   ],

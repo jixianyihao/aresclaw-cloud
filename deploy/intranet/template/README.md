@@ -1,107 +1,111 @@
-# DSH 插件接入口与沙盒模板
+# DSH 沙盒模板构建与注册
 
-有内网仓库和 x86_64 Docker BuildKit 的机器负责构建。能运行 kubectl、Python 3.8+ 和 Bash 的 Linux 机器负责注册。两步可以在同一台机器执行。以下命令都从交付包根目录运行。
+以下命令在 [Git 构建目录](../FROM-GIT.md) 或离线包根目录执行。先确认 `assets/dsh-linux-amd64.tgz` 已由[源码构建](../source/README.md)生成。构建机需要 Linux x86_64、Docker BuildKit 和镜像推送权限，注册机需要 Bash、Python 3、kubectl，以及读取 `cube-api-key` 和转发 `service/ac-cube-api` 端口的权限。
 
-单节点开发按第 1 至 4 节操作。生产双池按第 1 节准备插件，再按第 5 至 7 节构建、分发和切换。
+## 选择镜像和业务模板
 
-## 1. 接入你们维护的 DSH 插件
+| 目标 | 构建参数 | 推送的镜像名 | 注册参数及默认 Cube 别名 |
+| --- | --- | --- | --- |
+| [单节点开发](../START-HERE.md) | 无 | `ac-dsh-warm` | 无池参数，读取 `CUBE_TEMPLATE`，默认 `ac-dsh-warm` |
+| 开发者交互 | `--production` | `ac-dsh-warm` | `--pool interactive` → `dsh-interactive` |
+| 标准受管交互 | `--standard`，基于同标签生产镜像 | `ac-dsh-standard` | `--pool standard` → `dsh-standard` |
+| SDK 批处理 | 复用 `--production` 镜像 | `ac-dsh-warm` | `--pool sdk-batch` → `dsh-sdk` |
 
-交付包只提供文件放置位置和认证传递。首次安装可以保留原样，先看网站、工作区和 DSH 会话。要使用内网模型和企业认证，请由插件维护方准备好 Linux x86_64 可运行的插件及其依赖。
+**三个注册选项对应两个计算池。** `interactive` 和 `standard` 可使用相同交互节点，`sdk-batch` 应使用独立节点。基础版和生产版共用镜像名，构建时用不同的 `DSH_IMAGE_TAG`，避免覆盖。基础版没有安装 `ac-backupd`，不能用来验证 Restic 工作区恢复。
 
-| 包内位置 | 沙盒内位置 | 用途 |
-| --- | --- | --- |
-| `template/overlay/dsh/` | `/opt/dsh/` | 按你们的插件加载方式放文件，目录可自行创建。若使用 npm 包，可在此目录下保留 `node_modules/` 的相对路径 |
-| [web.patch.yml](overlay/aresclaw/web.patch.yml) | `/opt/aresclaw/web.patch.yml` | 保留连接设置，按插件约定追加 DSH 加载配置 |
-| `site.env` 中的 `DSH_ALLOW_OUT` | CubeSandbox 网络策略 | 按 Cube 的 allowOut 语法填插件所需目标，请写具体主机或 IP，多个用英文逗号分开。在沙盒侧核对 DNS、证书信任和访问权限 |
+Cube 注册只生成镜像模板和别名。网关按 [业务模板表](../sql/README.md) 的 `code` 查找 `cube_template_id`，并分别读取 `profile_persist`、`allow_skill_install`、`workspace_backup`、`session_persist` 等策略。使用标准模板时将 `standard` 指向 `dsh-standard`，关闭个人配置和自装 Skill。需要保留自装 Skill 和个人配置时将 `developer` 指向 `dsh-interactive`，开启相应字段。两者可同时开启文件与会话备份。只改表中开关不能给只读镜像增加写权限。
 
-构建脚本将整个 `overlay/` 复制到 `/opt/`。文件由 UID 1000 读取，构建期间没有网络，也不会自动发现、安装或注册插件。请勿放入密钥、开发机的配置目录或个人令牌。网关使用 `ARES_DSH_PLUGIN_MODE=1`，由 DSH 插件管理模型、模型授权及连接。网关没有配置模型服务地址，未开通用互联网出口。
+[生产站点示例](../production/site.example.yaml) 的 `interactiveTemplate` 初始为 `dsh-interactive`，`batchTemplate` 为 `dsh-sdk`。使用受管版作为默认镜像时，核对 `interactiveTemplate`、`businessTemplateCode`、账号映射及实际模板表，确保未指定模板的请求也得到正确镜像。已有逻辑沙盒保留自己的 `workspaces.backup_enabled` 和 `session_persist`。
 
-OAuth 登录时，网关在首次建立 DSH 登录态及需要重建时将 `Cookie: w3-sso=<access_token>` 发给沙盒。认证插件在登录请求处理该 Cookie，后续对话使用 DSH 会话。密码登录没有 OAuth 令牌。请在内网验证插件能识别对应用户，并确认日志里没有令牌原文。
+## 放置企业插件
 
-## 2. 构建或沿用模板
+| 构建目录 | 沙盒位置或作用 |
+| --- | --- |
+| `template/overlay/dsh/` | 映射到 `/opt/dsh/`。放置 Linux amd64 插件及依赖，保留所需的 `node_modules/` 相对路径 |
+| [web.patch.yml](overlay/aresclaw/web.patch.yml) | 映射到 `/opt/aresclaw/web.patch.yml`。按插件约定配置加载入口 |
+| `site.env` 的 `DSH_ALLOW_OUT` 或生产站点的 `allowOut` | 填写 DNS、插件及依赖所需的具体出站目标。生产清单另加入备份代理和 S3 预签名端点 |
 
-新建别名用 1 到 64 位小写字母、数字或连字符，以字母或数字开头，不能带 `tpl-` 或 `snap-` 前缀。已有兼容模板时，可把 `CUBE_TEMPLATE` 设为其 ID 或别名，跳过下文构建和注册。该模板应具备相同的 envd、UID、DSH 启动路径、目录权限和 Web 登录行为，详见 [Dockerfile](Dockerfile) 与 [启动逻辑](../source/aresclaw-cloud/src/runtime/envd-control.ts)。
+[Dockerfile](Dockerfile) 在断网构建步骤将 `overlay/` 复制到 `/opt/`。构建不会安装企业插件依赖。UID 1000 需要能读取插件，镜像中不要写入用户数据、私钥、访问令牌或站点密钥。
 
-填写 `site.env` 并完成镜像导入后，使用有推送权限的账号登录内网仓库。Docker 与 skopeo 的登录状态可能相互独立。
+内网清单使用 `ARES_DSH_PLUGIN_MODE=1`，模型及授权由插件管理。OAuth 登录后，网关建立或重建 DSH 登录态时把 `Cookie: w3-sso=<access_token>` 交给认证插件。后续对话使用 DSH 会话。密码登录没有 OAuth 令牌。接入后验证身份映射和日志脱敏。
+
+## 构建镜像
+
+单节点开发使用 `site.env`。已有兼容模板时可直接填写 `CUBE_TEMPLATE` 的 ID 或别名，跳过构建和注册。核对 envd、用户 UID/GID、DSH 启动路径、目录权限及 Web 登录行为。
 
 ```bash
 source ./site.env
 docker login "${REGISTRY%%/*}"
-bash template/build.sh
+SITE_ENV=./site.env bash template/build.sh
 ```
 
-构建只向 Docker 提交 `template/Dockerfile` 、`template/overlay/` 和 `assets/dsh-linux-amd64.tgz`。基础镜像是内网的 `cubesandbox-base:latest`，包内版本带 envd 2026.16、tini 和 UID 1000 的 user。脚本离线展开 Node、DSH 0.3.0-rc.3 和 Web 配置，检查工作目录、DSH 目录与编译缓存权限，向项目推送 `ac-dsh-warm:$DSH_IMAGE_TAG`。若仓库设置了标签不可变，首次成功后可跳过重复构建。
+生产环境按[计算节点说明](../compute/README.md)准备 `prod.env`，在 `assets/intranet-ca.crt` 放一个 PEM 格式内网根 CA 公共证书。`DSH_TOOLS_IMAGE` 需保留 CubeSandbox 基础镜像的 envd、tini 和 UID/GID 1000 的 `user`。
 
-## 3. 让 CubeSandbox 创建模板
-
-先确认计算节点在线，MinIO 已有 `cube-volumes` 桶，CubeTemplateCenter 能解析、访问并信任内网镜像仓库。执行人需有读取 `cube-api-key` 和使用 `ac-cube-api` 端口转发的权限。
-
-若模板镜像需要认证，执行下面这条命令。输入只读仓库账号和密码，脚本通过 CubeAPI 的 `registryUsername`、`registryPassword` 传给模板构建流程。K8s Pod 的 `imagePullSecrets` 不会自动给模板中心使用。
-
-```bash
-bash template/register.sh --private
-```
-
-若允许内网匿名拉取此镜像，改用 `bash template/register.sh`。脚本从所选命名空间读取 CubeAPI 密钥，使用临时回环端口转发访问 `POST /templates`。只输出任务标识和状态，退出即关闭端口转发。首次创建后最多等待 30 分钟。若同名模板已存在，只检查状态和别名。更新插件时同时更换 `DSH_IMAGE_TAG` 和 `CUBE_TEMPLATE`，构建并注册新别名。切换网关或业务模板映射后，新建实例使用新模板，运行中和暂停中的实例保留原版本直至回收。
-
-## 4. 启动网关前核对
-
-看到 `模板已就绪 ac-dsh-warm tpl-…` 后再部署网关。本包从镜像生成内网自己的 XFS 模板快照，初始规格 2 vCPU、4096 MiB 内存、4 GiB 可写层。开发机的快照、访问令牌、会话与密钥都不参与构建。模板内部的 `49983/health` 是 envd 探针，`3081` 留给 DSH，两个端口均由 CubeProxy 转发。
-
-模板就绪后，网关通过 `CUBE_WARM_STANDBY=1` 预热空沙盒。它启动并停止一次 DSH，日志出现 `CUBE_STANDBY_READY` 表明首次预热已完成。正式分配时才恢复用户目录并建立 DSH 登录态。
-
-若任务失败，在 CubeOps 中按任务 ID 查看阶段。拉取阶段重点检查镜像地址、只读权限和 CA，制品上传阶段检查 MinIO，快照阶段检查计算节点注册、XFS、KVM 及双向网络。
-
-## 5. 构建生产镜像
-
-按 [计算节点说明](../compute/README.md) 准备 `prod.env`。构建机要有同版本网关源码和 `assets/dsh-linux-amd64.tgz`。放一个 PEM 格式内网根 CA 公共证书到 `assets/intranet-ca.crt`，不带私钥。`DSH_TOOLS_IMAGE` 指向内网已预装工具的 CubeSandbox 基础镜像，保留官方 envd、tini 和 UID/GID 1000 的 user。
-
-可复用现有工具镜像。需要从头构建时，从内网源准备 `assets/dsh-tools/` 目录。`debs/` 放与基础镜像 Ubuntu 版本匹配的 amd64 和 all 包及全部缺失依赖，包含 git、curl、openssl、ca-certificates、python3、python3-pip、python3-venv、build-essential、ripgrep、zstd、util-linux。`bin/` 放内网审核过的 Linux amd64 可执行文件 uv、micromamba、独立版 pnpm、支持 `--skip-if-unchanged` 的 restic。`SHA256SUMS` 使用制品发布端提供且已验证的摘要，按 `sha256sum debs/*.deb bin/*` 格式记录相对路径。工具镜像和业务镜像分别用固定的版本标签。
+若没有工具镜像，按 [Tools.Dockerfile](Tools.Dockerfile) 准备 `assets/dsh-tools/`。在 `debs/` 放入与基础镜像 Ubuntu 版本匹配的 git、curl、openssl、ca-certificates、python3、python3-pip、python3-venv、build-essential、ripgrep、zstd、util-linux 及缺失依赖。在 `bin/` 放入 uv、micromamba、独立版 pnpm 和支持 `--skip-if-unchanged` 的 restic。校验 `SHA256SUMS` 里每个制品的来源与摘要，路径相对工具目录。
 
 ```bash
 source ./prod.env
+docker login "${REGISTRY%%/*}"
 DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --network=none \
   --build-arg BASE="$REGISTRY/cubesandbox-base:latest" \
   -f template/Tools.Dockerfile -t "$DSH_TOOLS_IMAGE" assets/dsh-tools
 docker push "$DSH_TOOLS_IMAGE"
 ```
 
+已有工具镜像可从这里开始。脚本优先查找 `source/aresclaw-cloud/guest/ac-backupd`，直接在仓库的 `deploy/intranet/` 运行时可回退到仓库根目录。使用其他源码目录时将 `ARES_SOURCE` 指向同一版本仓库的绝对路径。
+
 ```bash
 export SITE_ENV=./prod.env
-ARES_SOURCE="$repo" bash template/build.sh --production
+bash template/build.sh --production
+# 提供受管版时再执行
+bash template/build.sh --standard
 ```
 
-构建使用临时 HOME，以 user 身份执行 DSH 帮助命令生成 `/opt/dsh-compile` 缓存，验证非空后删除临时 HOME。构建会移除基础镜像赋予 user 的免密 sudo。备份程序 `/usr/local/bin/ac-backupd` 只允许 root 执行。[排除文件](restic.exclude) 仅匹配项目中的构建产物，不会滤掉 DSH 插件依赖。令牌、restic 密码和用户数据不进镜像。每次备份的主要触发点在网关，`preStop` 调用 `ac-backupd flush` 仅作回收兜底。
+生产镜像移除 sudo 和普通文件的 setuid 位，安装仅 root 可执行的 `/usr/local/bin/ac-backupd` 和[排除规则](restic.exclude)。[标准版](Standard.Dockerfile) 预生成只读 `profiles/web/`，仅 `cordis.yml` 留给 DSH 启动时写入。需创建锁文件的设置更新会被拒绝。会话与附件目录仍允许用户写入。备份范围和恢复条件见[备份代理](../backup-proxy/README.md)。
 
-## 6. 两个模板分别注册
+## 注册与分发
 
-生产镜像构建时卸载 sudo、清除普通文件的 setuid 位并检查结果。旧模板及其运行中的实例不会因此自动更新。切换别名前需在候选模板上复核权限隔离。
+先确认计算节点在线、Cube 制品桶可写、CubeTemplateCenter 能访问并信任镜像仓库。注册使用临时回环端口转发，并轮询模板状态，最长等待 1800 秒。私仓创建任务时追加 `--private`，在交互终端输入只读仓库凭据。K8s 的 `imagePullSecrets` 不会自动传给模板中心。
 
-从 CubeOps 复制实际节点 ID，替换下面的示例。相同镜像在两个池分别创建 XFS 模板，每个池首次列齐所有节点。脚本通过 kubectl 临时转发 CubeAPI，逐一核对副本状态与另一池正式别名的节点。首次两池请串行执行。私仓认证时追加 `--private`。
+单节点开发执行下列命令，允许匿名拉取时省略 `--private`。
+
+```bash
+SITE_ENV=./site.env bash template/register.sh --private
+```
+
+生产环境将示例节点替换为 CubeOps 实际节点 ID。首次注册每个模板时列出该模板的全部目标节点，按顺序执行。按需注册标准模板，避免只注册交互镜像却在业务表里引用未创建的 `dsh-standard`。
 
 ```bash
 export SITE_ENV=./prod.env
 bash template/register.sh --pool interactive --node interactive-1 --node interactive-2
+bash template/register.sh --pool standard --node interactive-1 --node interactive-2
 bash template/register.sh --pool sdk-batch --node batch-1
-# 新节点上线后仅向该节点分发，复用既有模板 ID，已就绪副本不会重复构建。
-bash template/register.sh --pool interactive --redo --node interactive-3
 ```
 
-正式别名分别为 `dsh-interactive` 与 `dsh-sdk`。CubeMaster 通过 `template_locality` 选有副本的节点。创建使用 `nodes`，追加节点向 `POST /templates/{id}` 传 `distribution_scope`，避免未限定范围的分发。两池规格均为 1000 毫核、2048 MiB、4G 可写层。仅支持 x86_64 向上扩容，CPU 每次增加 1000 毫核，上限 8000，内存每次增加 128 MiB，上限 8192 MiB。可写层在新建沙盒时由 `rootfsSize` 按 512 MiB 步进扩容。
+[注册脚本](register.py) 使用 XFS、4G 可写层、envd 探针 `49983/health` 和 DSH 端口 `3081`。单节点模板为 2000 毫核、4096 MiB。按池注册的模板初始为 1000 毫核、2048 MiB，上限为 8000 毫核、8192 MiB，配置了 `preStop` 调用 `ac-backupd flush`。模板参数与网关的配额记录分开核对。
 
-## 7. 灰度、切换与回退
+同名别名已存在时脚本只校验，不会替换镜像。新增节点用 `--redo` 分发既有模板，不能同时传 `--private`。同一交互池的两种模板要分别分发。
 
-更新 `DSH_IMAGE_TAG` 并按第 5 节重建。新别名须使用所属池正式别名加连字符的前缀。按当前池的完整节点列表构建。使用返回的模板 ID 在灰度工作区确认原有配置、插件、对话和恢复兼容后再切换。新旧模板均保留副本以便回退，扩容时也要考虑回退模板所覆盖的节点。
+```bash
+export SITE_ENV=./prod.env
+bash template/register.sh --pool interactive --redo --node interactive-3
+bash template/register.sh --pool standard --redo --node interactive-3
+```
+
+确认别名、模板 ID 和副本均已就绪后再启用业务映射。若网关设置 `CUBE_WARM_STANDBY=1`，日志 `CUBE_STANDBY_READY` 表示已预热一个未分配实例。预热成功仍需验证用户首次启动和恢复。注册失败时在 CubeOps 按任务 ID 检查镜像拉取、CA、制品桶、KVM、XFS 和节点连通性。
+
+## 版本切换与回退
+
+使用新的镜像标签和别名。别名由 1 到 64 个小写字母、数字或连字符组成，以字母或数字开头，禁用 `tpl-`、`snap-` 前缀。生产候选别名以对应正式别名加连字符开头。在隔离沙盒中验证插件、配置、续聊和[恢复](../acceptance/README.md)，保留覆盖相同节点的旧版副本。
 
 ```bash
 export SITE_ENV=./prod.env
 bash template/register.sh --pool interactive --alias dsh-interactive-v2 \
   --node interactive-1 --node interactive-2 --node interactive-3
-old=tpl-replace-current-id
-new=tpl-replace-candidate-id
-bash template/register.sh --pool interactive --move-from "$old" --target "$new"
-# 仅需回退时执行
+# 核实两份模板 ID 后再设置 old 和 new
+bash template/register.sh --pool interactive --move-from "${old:?}" --target "${new:?}"
+# 回退时反向切换
 # bash template/register.sh --pool interactive --move-from "$new" --target "$old"
 ```
 
-脚本检查当前别名、全部副本及节点一致性，随后调用 `PUT /templates/{id}/alias`，再读回核实。CubeAPI 没有并发版本条件，请串行切换。一个模板只能绑定一个别名，正式别名迁移后灰度别名消失。运行中和暂停中的沙盒仍使用原模板，只有下一次通过正式别名新建时才生效。业务模板若直接绑定模板 ID，需单独更新其映射。
+脚本检查当前别名和新旧副本节点，调用 `PUT /templates/{id}/alias` 后再读回。接口没有并发版本条件，请串行切换。直接绑定模板 ID 的映射需单独更新。别名变更只影响后续按该别名创建的实例，运行中和暂停中的原实例不会自动换版。
