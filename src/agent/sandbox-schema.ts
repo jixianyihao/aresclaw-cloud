@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     last_active_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     paused_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (backup_enabled OR idle_policy <> 'kill' OR NOT session_persist)
 );
 CREATE INDEX IF NOT EXISTS idx_sandboxes_owner ON sandboxes (owner_sub,updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sandboxes_owner_profile ON sandboxes (owner_sub,profile_code,updated_at DESC);

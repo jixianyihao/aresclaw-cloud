@@ -42,13 +42,13 @@ export async function fence(origin, account, env) {
 
 export async function run(args, env) {
   if (!args.length) {
-    console.log('Enterprise Web Gateway acceptance checks — no requests made.\nActions: chat | reconnect | long | failed-restore | fence')
+    console.log('Enterprise Web Gateway acceptance checks — no requests made.\nActions: chat | reconnect | long | cycle | outage | failed-restore | fence')
     return
   }
   const [action, guard] = args
   const { AC_CHECK_ORIGIN: origin, AC_CHECK_ACCOUNT: account, AC_CHECK_COOKIE: cookie,
     AC_CHECK_PROVIDER: provider, AC_CHECK_MODEL: model } = env
-  requireCheck(['chat', 'reconnect', 'long', 'failed-restore', 'fence'].includes(action) &&
+  requireCheck(['chat', 'reconnect', 'long', 'cycle', 'outage', 'failed-restore', 'fence'].includes(action) &&
     guard === '--isolated' && args.length === 2, 'expected-action-and-isolated-flag')
   requireCheck(origin && account && new URL(origin).origin === origin &&
     (origin.startsWith('https://') || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)), 'expected-https-origin-and-account')

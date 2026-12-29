@@ -101,7 +101,8 @@ it('keeps /_ac/metrics readable during drain, exposes business metrics, and resp
   const obs = metrics.lifecycleObserver()
   obs.onStarted?.({ user: 'alice', sandboxId: 'alice', handle: {} as SandboxHandle, leaseEpoch: 1, bootMs: 2500, at: Date.now() })
   obs.onResumed?.({ user: 'alice', sandboxId: 'alice', handle: {} as SandboxHandle, bootMs: 400, countBoot: true, at: Date.now() })
-  obs.onSynced?.({ user: 'alice', sandboxId: 'alice', snapshotId: 'snap1', oversizedSkippedCount: 0, nextWakeAt: null, syncedAt: Date.now() })
+  obs.onSynced?.({ user: 'alice', sandboxId: 'alice', snapshotId: 'snap1', created: true, oversizedSkippedCount: 0, nextWakeAt: null, syncedAt: Date.now() })
+  obs.onSynced?.({ user: 'alice', sandboxId: 'alice', snapshotId: 'snap1', created: false, oversizedSkippedCount: 0, nextWakeAt: null, syncedAt: Date.now() })
   obs.onError?.({ user: 'alice', sandboxId: 'alice', error: 'shutdown-checkpoint-failed', at: Date.now() })
   metrics.recordQuotaRejection()
 

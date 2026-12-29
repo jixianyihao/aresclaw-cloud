@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { validUsername } from '../auth/accounts.js'
 import { isValidSandboxId } from '../server/sandbox-route.js'
-import { S3Storage } from '../storage/s3.js'
-import type { StorageBackend } from '../storage/types.js'
+import { isDirectTransferStorage, type StorageBackend } from '../storage/types.js'
 
 export const MAX_FILE = 16 * 1024 * 1024
 
@@ -37,7 +36,7 @@ export async function presignWebArtifact(
   body: Record<string, unknown>,
   sandboxId = owner,
 ) {
-  if (!(storage instanceof S3Storage) || !storage.supportsDirectTransfers) {
+  if (!isDirectTransferStorage(storage) || !storage.supportsDirectTransfers) {
     throw new ArtifactError(503, 'presign-unavailable')
   }
   const { id, name, bytes, sha256, sessionId } = body

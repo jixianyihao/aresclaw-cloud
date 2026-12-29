@@ -6,11 +6,17 @@ import type { SandboxHandle, SandboxRuntime } from './types.js'
 
 export type BackupControl = Pick<GuestBackup, 'start' | 'stop' | 'refresh' | 'snapshot' | 'restore' | 'init'>
 
+export interface SnapshotOutcome {
+  kind: 'created' | 'reused' | 'disabled'
+  snapshotId: string | null
+  skippedLargeFiles: number
+  syncedAt: number | null
+}
+
 // The DB fences quota and restore commits by (sandboxId, leaseEpoch).
 export class SandboxRun {
   private reservation?: Reservation
   private slot?: { release(): Promise<void> }
-  skippedLargeFiles = 0
 
   constructor(
     readonly store: Sandboxes,
@@ -19,6 +25,8 @@ export class SandboxRun {
     readonly profile?: SandboxProfile,
     private readonly requireGuestBackup = true,
   ) {}
+
+  get skippedLargeFiles() { return this.row.oversizedSkippedCount }
 
   get timing() {
     return lifecycleTiming(this.row, this.row.idlePolicy === 'pause' ? this.profile : undefined)
@@ -118,22 +126,51 @@ export class SandboxRun {
       await this.requireBackup().refresh(handle, this.row.leaseEpoch, this.row.sessionPersist, this.profilePersist)
   }
 
-  async snapshot(handle: SandboxHandle, periodic: boolean) {
-    if (!this.row.backupEnabled || (!this.backup && !this.requireGuestBackup)) return
+  async snapshot(handle: SandboxHandle, periodic: boolean, syncedAt = Date.now()): Promise<SnapshotOutcome> {
+    if (!this.row.backupEnabled || (!this.backup && !this.requireGuestBackup)) {
+      return {
+        kind: 'disabled',
+        snapshotId: this.row.lastSnapshotId,
+        skippedLargeFiles: this.row.oversizedSkippedCount,
+        syncedAt: this.row.lastSyncedAt,
+      }
+    }
     const { sandboxId, leaseEpoch, sessionPersist } = this.row
     if (periodic) {
       const current = await this.store.get(sandboxId)
       if (current?.leaseEpoch !== leaseEpoch) throw Error('environment-lease-lost')
       this.row = current
-      if (current.lastSnapshotId) return current.lastSnapshotId
+      if (current.lastSnapshotId) {
+        return {
+          kind: 'reused',
+          snapshotId: current.lastSnapshotId,
+          skippedLargeFiles: current.oversizedSkippedCount,
+          syncedAt: current.lastSyncedAt,
+        }
+      }
     }
     const result = await this.requireBackup().snapshot(handle, leaseEpoch, sessionPersist, this.profilePersist)
-    this.skippedLargeFiles = result.skippedLargeFiles
     const saved = await this.store.get(sandboxId)
     if (saved?.leaseEpoch !== leaseEpoch || saved.lastSnapshotId !== result.snapshotId)
       throw Error('sandbox-snapshot-unconfirmed')
-    this.row = saved
-    return saved.lastSnapshotId
+    this.row = await this.store.update(sandboxId, leaseEpoch, {
+      oversizedSkippedCount: result.skippedLargeFiles,
+      lastSyncedAt: syncedAt,
+    })
+    return {
+      kind: 'created',
+      snapshotId: this.row.lastSnapshotId,
+      skippedLargeFiles: result.skippedLargeFiles,
+      syncedAt,
+    }
+  }
+
+  async pausing() {
+    this.row = await this.store.update(this.row.sandboxId, this.row.leaseEpoch, { state: 'pausing' })
+  }
+
+  async revertPausing() {
+    this.row = await this.store.update(this.row.sandboxId, this.row.leaseEpoch, { state: 'running' })
   }
 
   async paused() {

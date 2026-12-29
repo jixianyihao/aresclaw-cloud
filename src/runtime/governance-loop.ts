@@ -52,6 +52,7 @@ export interface GovernanceLoopHost {
   sleep: (user: string, reason: SyncReason, expected?: SleepCommand, sandboxId?: string) => Promise<SyncSummary | null>
   sync: (user: string, reason: SyncReason, sandboxId?: string) => Promise<SyncSummary | null>
   use: <T>(user: string, action: (active: { handle: ActiveEntry['handle']; dshCookie: string }) => Promise<T>, keepWarm?: boolean, sandboxId?: string) => Promise<T>
+  renewWsPins?: () => Promise<void>
 }
 
 /**
@@ -103,7 +104,13 @@ export class PoolGovernanceLoop {
     const work = [...this.host.entries].map(async ([sandboxId, entry]) => {
       await this.tickEntry(sandboxId, entry, now, redisActivities.get(sandboxId) ?? 0, redisUnavailable)
     })
-    await Promise.all([...work, isLeader ? this.wakeDue() : Promise.resolve(), this.reconciling, maintenance])
+    await Promise.all([
+      ...work,
+      this.host.renewWsPins ? this.host.renewWsPins().catch(() => {}) : Promise.resolve(),
+      isLeader ? this.wakeDue() : Promise.resolve(),
+      this.reconciling,
+      maintenance,
+    ])
   }
 
   async shutdown(): Promise<void> {

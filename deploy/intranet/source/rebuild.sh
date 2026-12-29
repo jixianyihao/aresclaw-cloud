@@ -19,7 +19,7 @@ export npm_config_registry=https://registry.npmjs.org npm_config_audit=false npm
 unset NODE_ENV ARES_DATABASE_URL ARES_ACCOUNTS ARES_ACCOUNTS_FILE ARES_STATE_KEY ARES_MODE ARES_TEST_PG
 cp "$src"/{package.json,package-lock.json,tsconfig.json} "$work/build/"
 cp "$src"/template/{package.json,package-lock.json} "$work/build/template/"
-cp -R "$src"/{src,guest,public,scripts,test,sdk} "$work/build/"
+cp -R "$src"/{src,guest,public,scripts,test} "$work/build/"
 mkdir -p "$work/build/deploy/intranet/sql"
 cp -R "$src"/deploy/intranet/acceptance "$work/build/deploy/intranet/"
 cp -R "$src"/deploy/intranet/sql/migrations "$work/build/deploy/intranet/sql/"
@@ -35,7 +35,7 @@ if [[ "$target" != template ]]; then
   mkdir -p "$work/prod"
   cp package.json package-lock.json "$work/prod/"
   npm ci --offline --prefix "$work/prod" --omit=dev --ignore-scripts
-  tar -czf "$work/app.tgz" --owner=0 --group=0 dist public guest/archive.mjs package.json
+  tar -czf "$work/app.tgz" --owner=0 --group=0 dist public guest/web.patch.yml package.json
   tar -czf "$work/gateway-deps.tgz" --owner=0 --group=0 -C "$work/prod" node_modules
 fi
 if [[ "$target" != gateway ]]; then

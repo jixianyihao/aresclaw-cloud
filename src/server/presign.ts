@@ -28,9 +28,7 @@ export async function handlePresign(
       throw err
     })
     const granted = await presignWebArtifact(storage, user, body, options.sandboxId)
-    if (body.id === undefined && options.governance && typeof granted.bytes === 'number') {
-      await options.governance.recordArtifactDelta(user, options.sandboxId ?? user, { countDelta: 1, bytesDelta: granted.bytes }).catch(() => {})
-    }
+    // Never pre-charge quota on PUT URL issuance; storage usage only counts confirmed objects.
     sendJson(res, 200, granted)
   } catch (error) {
     if (error instanceof ArtifactError) sendJson(res, error.status, { error: error.message })

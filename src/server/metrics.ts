@@ -143,7 +143,8 @@ export class GatewayMetrics {
           this.sandboxBootDuration.observe({ kind: 'resume' }, bootMs / 1000)
         }
       },
-      onSynced: () => {
+      onSynced: ({ created }) => {
+        if (!created) return
         this.recordSandboxEvent('synced')
         this.backupEvents.inc({ result: 'ok' })
       },

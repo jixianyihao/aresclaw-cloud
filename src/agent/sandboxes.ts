@@ -27,6 +27,7 @@ export interface SandboxRecord extends SandboxPolicy {
   restoreDeadline: number | null
   lastSnapshotId: string | null
   lastSyncedAt: number | null
+  oversizedSkippedCount: number
   lastActiveAt: number
   pausedAt: number | null
   createdAt: number
@@ -48,6 +49,8 @@ const columns = {
   poolLabel: 'pool_label',
   restoreDeadline: 'restore_deadline',
   lastSnapshotId: 'last_snapshot_id',
+  lastSyncedAt: 'last_synced_at',
+  oversizedSkippedCount: 'oversized_skipped_count',
   pausedAt: 'paused_at',
 } as const
 type RuntimePatch = Partial<Pick<SandboxRecord, keyof typeof columns>> & { activatedAt?: number }
@@ -111,6 +114,7 @@ function sandbox(row: Record<string, unknown>): SandboxRecord {
     restoreDeadline: row.restore_deadline == null ? null : asTime(row.restore_deadline),
     lastSnapshotId: text(row.last_snapshot_id),
     lastSyncedAt: row.last_synced_at == null ? null : asTime(row.last_synced_at),
+    oversizedSkippedCount: Number(row.oversized_skipped_count ?? 0),
     lastActiveAt: asTime(row.last_active_at),
     pausedAt: row.paused_at == null ? null : asTime(row.paused_at),
     createdAt: asTime(row.created_at),
@@ -290,7 +294,7 @@ export class Sandboxes {
       const value = patch[key]
       if (value === undefined) continue
       if (key.endsWith('Enc') && value !== null && !String(value).startsWith('v1:')) throw Error('unsealed-sandbox-secret')
-      const isDate = key === 'vmCreatedAt' || key === 'restoreDeadline' || key === 'pausedAt'
+      const isDate = key === 'vmCreatedAt' || key === 'restoreDeadline' || key === 'pausedAt' || key === 'lastSyncedAt'
       sets.push(columns[key] + (typeof value === 'boolean' ? '=?<>0' : '=?'))
       args.push(typeof value === 'boolean' ? Number(value) : typeof value === 'number' && isDate ? this.date(value) : value)
     }

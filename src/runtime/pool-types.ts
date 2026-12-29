@@ -32,11 +32,13 @@ export type PoolState = 'sleeping' | 'waking' | 'running' | 'syncing' | 'paused'
 
 export interface SyncSummary {
   sandboxId: string
+  backupEnabled: boolean
+  reused: boolean
   snapshotId: string | null
   skippedLargeFiles: number
   nextWakeAt: number | null
   reason: SyncReason
-  syncedAt: number
+  syncedAt: number | null
 }
 
 export interface SandboxStatusView {
@@ -140,9 +142,10 @@ export interface PoolLifecycleObserver {
     user: string
     sandboxId: string
     snapshotId: string | null
+    created: boolean
     oversizedSkippedCount: number
     nextWakeAt: number | null
-    syncedAt: number
+    syncedAt: number | null
   }): Promise<void> | void
   onPaused?(info: {
     user: string

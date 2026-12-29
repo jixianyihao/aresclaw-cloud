@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SessionStore, UserSession } from '../auth/sessions.js'
 import type { AccountSandboxPool, SandboxSummaryView } from '../runtime/pool.js'
+import type { StorageBackend } from '../storage/types.js'
 import { readJsonBody, sendJson } from './http-util.js'
 import { isValidSandboxId, sandboxEntryUrl } from './sandbox-route.js'
 
@@ -9,6 +10,7 @@ export { readJsonBody, sendJson } from './http-util.js'
 export interface PortalApiDeps {
   pool: AccountSandboxPool
   sessions: SessionStore
+  storage?: StorageBackend
   session?: UserSession
   sandboxId?: string
 }
@@ -43,7 +45,6 @@ export async function handlePortalApi(
       workspaceBackup: p.workspaceBackup,
       sessionPersist: p.sessionPersist,
       artifactsEnabled: p.artifactsEnabled,
-      restoreMode: p.restoreMode,
       defaultIdlePolicy: p.defaultIdlePolicy,
       defaultCpuMcpu: p.defaultCpuMcpu,
       defaultMemMb: p.defaultMemMb,
@@ -54,7 +55,7 @@ export async function handlePortalApi(
 
   if (pathname === '/_ac/api/account/summary' && method === 'GET') {
     const summary = typeof deps.pool.getUserGovernanceSummary === 'function'
-      ? await deps.pool.getUserGovernanceSummary(user)
+      ? await deps.pool.getUserGovernanceSummary(user, deps.storage)
       : null
     if (!summary) {
       sendJson(res, 404, { error: 'governance-disabled' })
@@ -152,6 +153,8 @@ export async function handlePortalApi(
     const summary = await deps.pool.sync(user, 'manual', sandboxId, grant)
     const skippedLargeFiles = summary?.skippedLargeFiles ?? deps.pool.getStatus?.(sandboxId)?.skippedLargeFiles ?? 0
     sendJson(res, 200, {
+      backupEnabled: summary?.backupEnabled ?? false,
+      reused: summary?.reused ?? false,
       snapshotId: summary?.snapshotId ?? null,
       updatedAt: summary?.syncedAt ?? null,
       skippedLargeFiles,

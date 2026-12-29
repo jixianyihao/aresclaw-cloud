@@ -3,8 +3,6 @@ import type { SandboxPolicy } from '../runtime/lifecycle-policy.js'
 
 type IdlePolicy = SandboxPolicy['idlePolicy']
 
-export type RestoreMode = 'on_demand' | 'inputs_only'
-
 export interface SandboxProfile {
   code: string
   name: string
@@ -15,11 +13,9 @@ export interface SandboxProfile {
   workspaceBackup: boolean
   sessionPersist: boolean
   artifactsEnabled: boolean
-  restoreMode: RestoreMode
   defaultIdlePolicy: IdlePolicy
   idlePauseSec: number | null
   pauseRetentionSec: number | null
-  userPolicyMutable: boolean
   defaultCpuMcpu: number
   defaultMemMb: number
   visible: boolean
@@ -35,11 +31,9 @@ export const BUILTIN_PROFILES: Record<string, Omit<SandboxProfile, 'cubeTemplate
     workspaceBackup: true,
     sessionPersist: true,
     artifactsEnabled: true,
-    restoreMode: 'on_demand',
     defaultIdlePolicy: 'pause',
     idlePauseSec: 1800,
     pauseRetentionSec: 86400,
-    userPolicyMutable: false,
     defaultCpuMcpu: 1000,
     defaultMemMb: 2048,
     visible: true,
@@ -53,11 +47,9 @@ export const BUILTIN_PROFILES: Record<string, Omit<SandboxProfile, 'cubeTemplate
     workspaceBackup: true,
     sessionPersist: true,
     artifactsEnabled: true,
-    restoreMode: 'on_demand',
     defaultIdlePolicy: 'pause',
     idlePauseSec: 900,
     pauseRetentionSec: 86400,
-    userPolicyMutable: false,
     defaultCpuMcpu: 2000,
     defaultMemMb: 4096,
     visible: true,
@@ -88,10 +80,6 @@ function asIdlePolicy(value: unknown, fallback: IdlePolicy): IdlePolicy {
   return value === 'none' || value === 'pause' || value === 'kill' ? value : fallback
 }
 
-function asRestoreMode(value: unknown, fallback: RestoreMode): RestoreMode {
-  return value === 'on_demand' || value === 'inputs_only' ? value : fallback
-}
-
 export class InvalidBusinessTemplate extends Error {
   constructor() { super('Business template is missing, invalid or disabled') }
 }
@@ -103,21 +91,28 @@ function mapProfileRow(row: Record<string, unknown>, fallbackTemplate: string): 
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(cubeTemplateId)) {
     throw new InvalidBusinessTemplate()
   }
+  const allowSkillInstall = asBool(row.allow_skill_install, base.allowSkillInstall)
+  const profilePersist = asBool(row.profile_persist, base.profilePersist)
+  const workspaceBackup = asBool(row.workspace_backup, base.workspaceBackup)
+  const sessionPersist = asBool(row.session_persist, base.sessionPersist)
+  const defaultIdlePolicy = asIdlePolicy(row.default_idle_policy, base.defaultIdlePolicy)
+  // Single Restic backup is controlled by workspaceBackup; reject kill templates promising unbacked persistence.
+  if (!workspaceBackup && defaultIdlePolicy === 'kill' && (sessionPersist || profilePersist || allowSkillInstall)) {
+    throw new InvalidBusinessTemplate()
+  }
   return {
     code,
     name: row.name ? String(row.name) : base.name,
     cubeTemplateId,
     poolLabel: row.pool_label ? String(row.pool_label) : base.poolLabel,
-    allowSkillInstall: asBool(row.allow_skill_install, base.allowSkillInstall),
-    profilePersist: asBool(row.profile_persist, base.profilePersist),
-    workspaceBackup: asBool(row.workspace_backup, base.workspaceBackup),
-    sessionPersist: asBool(row.session_persist, base.sessionPersist),
+    allowSkillInstall,
+    profilePersist,
+    workspaceBackup,
+    sessionPersist,
     artifactsEnabled: asBool(row.artifacts_enabled, base.artifactsEnabled),
-    restoreMode: asRestoreMode(row.restore_mode, base.restoreMode),
-    defaultIdlePolicy: asIdlePolicy(row.default_idle_policy, base.defaultIdlePolicy),
+    defaultIdlePolicy,
     idlePauseSec: asIntOrNull(row.idle_pause_sec, base.idlePauseSec),
     pauseRetentionSec: asIntOrNull(row.pause_retention_sec, base.pauseRetentionSec),
-    userPolicyMutable: asBool(row.user_policy_mutable, base.userPolicyMutable),
     defaultCpuMcpu: asIntOrNull(row.default_cpu_mcpu, base.defaultCpuMcpu) ?? base.defaultCpuMcpu,
     defaultMemMb: asIntOrNull(row.default_mem_mb, base.defaultMemMb) ?? base.defaultMemMb,
     visible: asBool(row.visible, base.visible),

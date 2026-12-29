@@ -134,6 +134,30 @@ export class S3Storage extends StorageBackend {
     )
   }
 
+  async measurePrefix(prefix: string): Promise<{ count: number; bytes: number }> {
+    const fullPrefix = `${this.prefix}${prefix.replace(/^\/+/, '')}`
+    let count = 0
+    let bytes = 0
+    let token: string | undefined
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: fullPrefix,
+          ContinuationToken: token,
+        }),
+      )
+      for (const obj of page.Contents ?? []) {
+        if (obj.Key && obj.Key.startsWith(this.prefix)) {
+          count++
+          bytes += Number(obj.Size ?? 0)
+        }
+      }
+      token = page.NextContinuationToken
+    } while (token)
+    return { count, bytes }
+  }
+
   async list(prefix: string): Promise<string[]> {
     const fullPrefix = `${this.prefix}${prefix.replace(/^\/+/, '')}`
     const keys: string[] = []

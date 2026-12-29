@@ -214,10 +214,11 @@ export class Environments {
     )
   }
 
-  async pin(sandboxId: string, ttlMs: number): Promise<string> {
-    const pinId = randomUUID()
+  async pin(sandboxId: string, ttlMs: number, customPinId?: string): Promise<string> {
+    const pinId = customPinId ?? ('work:' + randomUUID())
     await this.db.rows(
-      `INSERT INTO ac_sandbox_pins(pin_id,sandbox_id,expires_ms) VALUES(?,?,db_now_ms()+?)`,
+      `INSERT INTO ac_sandbox_pins(pin_id,sandbox_id,expires_ms) VALUES(?,?,db_now_ms()+?)
+       ON CONFLICT(pin_id) DO UPDATE SET sandbox_id=excluded.sandbox_id, expires_ms=excluded.expires_ms`,
       pinId, sandboxId, Math.max(1_000, Math.floor(ttlMs)),
     )
     return pinId
@@ -234,9 +235,10 @@ export class Environments {
     await this.db.rows('DELETE FROM ac_sandbox_pins WHERE pin_id=?', pinId)
   }
 
-  async hasActivePin(sandboxId: string): Promise<boolean> {
+  async hasActivePin(sandboxId: string, includeWs = false): Promise<boolean> {
+    const filter = includeWs ? '' : " AND pin_id NOT LIKE 'ws:%'"
     const rows = await this.db.rows(
-      'SELECT 1 AS ok FROM ac_sandbox_pins WHERE sandbox_id=? AND expires_ms>db_now_ms() LIMIT 1',
+      `SELECT 1 AS ok FROM ac_sandbox_pins WHERE sandbox_id=?${filter} AND expires_ms>db_now_ms() LIMIT 1`,
       sandboxId,
     )
     return rows.length > 0

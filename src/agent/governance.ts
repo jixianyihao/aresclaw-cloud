@@ -1,5 +1,6 @@
 import type { Database } from './db.js'
 import type { BusinessTemplates, SandboxProfile } from './templates.js'
+import { isDirectTransferStorage, type StorageBackend } from '../storage/types.js'
 import {
   ensureGovernanceSchema,
   type ClusterOverview,
@@ -75,14 +76,18 @@ export class UserGovernanceStore {
   }
   clusterOverview(): Promise<ClusterOverview> { return this.catalog.clusterOverview() }
 
-  async getUserSandboxSummary(ownerSub: string, templates?: BusinessTemplates) {
-    const [records, { effective: policy }, usage] = await Promise.all([
+  async getUserSandboxSummary(ownerSub: string, templates?: BusinessTemplates, storage?: StorageBackend) {
+    const [records, { effective: policy }, usage, confirmedArtifacts] = await Promise.all([
       this.catalog.listForOwner(ownerSub),
       this.profilePolicy(ownerSub, templates, { mode: 'inspect' }),
       this.catalog.storageUsage(ownerSub),
+      isDirectTransferStorage(storage) && storage.measurePrefix
+        ? storage.measurePrefix(`users/${ownerSub}/sandboxes/`).catch(() => null)
+        : Promise.resolve(null),
     ])
     const sandboxes = records.map(({ cube_sandbox_id: _private, ...sandbox }) => sandbox)
-    const { filesBytes, sessionsBytes, artifactsBytes } = usage
+    const { filesBytes, sessionsBytes } = usage
+    const artifactsBytes = confirmedArtifacts ? confirmedArtifacts.bytes : usage.artifactsBytes
     const totalBytes = filesBytes + sessionsBytes + artifactsBytes
     const quotaPct = policy.s3QuotaBytes > 0 ? +((totalBytes / policy.s3QuotaBytes) * 100).toFixed(1) : 0
     return {
@@ -91,6 +96,7 @@ export class UserGovernanceStore {
       policy,
       storage: {
         filesBytes, sessionsBytes, artifactsBytes, totalBytes,
+        workspaceUsageAvailable: false,
         quotaBytes: policy.s3QuotaBytes,
         quotaPct,
         warning: quotaPct >= 80,

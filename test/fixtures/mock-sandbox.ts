@@ -37,7 +37,10 @@ export async function mockDshServer() {
       return
     }
     const value = req.url === '/api/workspace/create'
-      ? { workspace: { workspaceId: 'ws-1', title: '我的云空间' } } : { items: [] }
+      ? { workspace: { workspaceId: 'ws-1', title: '我的云空间' } }
+      : req.url === '/api/schedule/list'
+        ? { items: [], total: 0 }
+        : { items: [] }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ type: 'server-response', result: { ok: true, value } }))
   })

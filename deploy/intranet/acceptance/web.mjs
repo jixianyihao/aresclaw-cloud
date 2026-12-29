@@ -24,10 +24,25 @@ export class Gateway {
       signal: AbortSignal.timeout(300_000), redirect: 'error',
     })
     if (!res.ok) {
-      await res.body?.cancel()
-      throw new CheckFailed(path + ' HTTP ' + res.status)
+      let code = ''
+      try {
+        const parsed = await res.json()
+        if (parsed && typeof parsed.error === 'string') code = parsed.error
+      } catch {}
+      const err = new CheckFailed(path + ' HTTP ' + res.status + (code ? ' ' + code : ''))
+      err.status = res.status
+      err.code = code
+      throw err
     }
     return res.json()
+  }
+
+  async ready() {
+    const res = await fetch(this.origin + '/_ac/ready', {
+      signal: AbortSignal.timeout(10_000), redirect: 'error',
+    })
+    await res.body?.cancel()
+    requireCheck(res.status === 200, 'gateway-not-ready')
   }
 
   async state() {

@@ -128,6 +128,58 @@ test('a stale write must return exactly 409 and cleanup is limited to the new ra
   assert.equal(exists, false)
 })
 
+test('failed-restore rejects draining 503 and unentered restores, and passes only after confirmed cleanup', async t => {
+  const { Gateway } = await import('../deploy/intranet/acceptance/web.mjs')
+  const { failedRestore } = await import('../deploy/intranet/acceptance/recovery.mjs')
+  t.mock.method(console, 'log', () => {})
+  let readyStatus = 503
+  let wakeStatus = 503
+  let wakeError = 'gateway-draining'
+  let epoch = '1'
+  let runs: Array<{ run_id: string; cube_sandbox_id: string | null; ended_at: string | null; end_reason: string | null }> = []
+  let onWake = () => {}
+
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const u = new URL(url)
+    if (u.pathname === '/_ac/ready') return Response.json({ ok: readyStatus === 200 }, { status: readyStatus })
+    if (u.pathname === '/_ac/api/wake') {
+      onWake()
+      return Response.json({ error: wakeError }, { status: wakeStatus })
+    }
+    if (u.pathname === '/v2/sandboxes') return Response.json([])
+    throw Error('unexpected fetch ' + url)
+  })
+  const db = {
+    async query(sql: string) {
+      if (sql.includes('FROM sandboxes')) {
+        return { rows: [{ sandbox_id: 'lab', cube_sandbox_id: null, backup_enabled: true, last_snapshot_id: 'a'.repeat(64), lease_epoch: epoch, sandbox_state: 'terminated' }] }
+      }
+      return { rows: runs }
+    },
+  }
+  const web = new Gateway('https://lab.invalid', 'cookie=PRIVATE', 'lab')
+  const cube = { apiUrl: 'https://cube.invalid', apiKey: 'k' }
+
+  // 1) Draining /_ac/ready 503 must fail immediately.
+  await assert.rejects(() => failedRestore(web, db, cube), /gateway-not-ready/)
+
+  // 2) Ready 200, but wake returns 503 gateway-draining -> must fail.
+  readyStatus = 200
+  await assert.rejects(() => failedRestore(web, db, cube), /wake-blocked-before-restore:gateway-draining/)
+
+  // 3) Wake returns 500 restore-failed, but lease_epoch did not advance -> must fail.
+  wakeStatus = 500
+  wakeError = 'restore-failed'
+  await assert.rejects(() => failedRestore(web, db, cube), /restore-attempt-not-entered/)
+
+  // 4) Wake enters restore (bumps epoch, records ended run, cleans VM) -> passes!
+  onWake = () => {
+    epoch = '2'
+    runs = [{ run_id: 'r1', cube_sandbox_id: 'cube-dead', ended_at: '2026-12-29T00:00:00Z', end_reason: 'startup-failed' }]
+  }
+  await failedRestore(web, db, cube)
+})
+
 test('long task never polls during quiet window and rejects a short turn despite elapsed client timer', async t => {
   t.mock.method(console, 'log', () => {})
   let marker = '', checks = 0, waited = 0, span = 915000

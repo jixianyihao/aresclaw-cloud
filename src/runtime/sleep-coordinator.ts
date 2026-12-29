@@ -36,7 +36,8 @@ type NotifyFn = <K extends keyof PoolLifecycleObserver>(
 export interface SleepCoordinatorDeps {
   entries: Map<string, ActiveEntry>
   pins: Map<string, number>
-  isPinned: (sandboxId: string) => Promise<boolean>
+  isPinned: (sandboxId: string, includeWs?: boolean) => Promise<boolean>
+  hasLocalWs: (sandboxId: string) => boolean
   sandboxes: Sandboxes
   governance?: UserGovernanceStore
   cache?: GatewayCache
@@ -102,29 +103,51 @@ export class SandboxSleepCoordinator {
       entry.liveHandoff = false
     }
 
-    const snapshotId = (await entry.run.snapshot(entry.handle, reason === 'periodic')) ?? entry.run.row.lastSnapshotId ?? null
-    const skippedLargeFiles = entry.run.skippedLargeFiles
+    const now = this.deps.clock()
+    const snap = await entry.run.snapshot(entry.handle, reason === 'periodic', now)
+    const snapshotId = snap.snapshotId
+    const skippedLargeFiles = snap.skippedLargeFiles
     if (mode !== 'live' && entry.run.row.backupEnabled && skippedLargeFiles > 0) {
       throw Error('sandbox-backup-incomplete-large-files')
     }
 
     await owner.setAlarm(nextWakeAt)
-    const syncedAt = this.deps.clock()
-    entry.lastSyncedAt = syncedAt
-    entry.lastSyncReason = reason
-    entry.syncError = null
-    entry.syncFailures = 0
-    entry.retryAfter = 0
-    this.deps.emit(sandboxId, 'sync-ok', snapshotId ? `snap=${snapshotId}` : 'local')
+    const isLocalSave = snap.kind === 'disabled' && this.deps.runtime.provider === 'local'
+    const created = snap.kind === 'created' || isLocalSave
+    const reused = snap.kind === 'reused'
+    const syncedAt = isLocalSave ? now : snap.syncedAt
 
-    if (this.deps.hasObservers()) {
+    if (created) {
+      entry.lastSyncedAt = syncedAt
+      entry.lastSyncReason = reason
+      entry.syncError = null
+      entry.syncFailures = 0
+      entry.retryAfter = 0
+      this.deps.emit(sandboxId, 'sync-ok', snapshotId ? `snap=${snapshotId}` : 'local')
+    } else if (reused) {
+      entry.lastSyncedAt = syncedAt ?? entry.lastSyncedAt
+      this.deps.emit(sandboxId, 'sync-skipped', snapshotId ? `reused=${snapshotId}` : 'reused')
+    } else {
+      this.deps.emit(sandboxId, 'sync-skipped', 'backup-disabled')
+    }
+
+    if (this.deps.hasObservers() && created) {
       await this.deps.notify('onSynced', {
-        user, sandboxId, snapshotId,
+        user, sandboxId, snapshotId, created: true,
         oversizedSkippedCount: skippedLargeFiles,
         nextWakeAt, syncedAt,
       })
     }
-    return { sandboxId, snapshotId, skippedLargeFiles, nextWakeAt, reason, syncedAt }
+    return {
+      sandboxId,
+      backupEnabled: entry.run.row.backupEnabled,
+      reused,
+      snapshotId,
+      skippedLargeFiles,
+      nextWakeAt,
+      reason,
+      syncedAt,
+    }
   }
 
   async sync(user: string, reason: SyncReason = 'manual', sandboxId = user, grant?: WebGrant): Promise<SyncSummary | null> {
@@ -155,8 +178,11 @@ export class SandboxSleepCoordinator {
 
     return this.deps.withUserLock(sandboxId, async () => {
       const existingBeforeLock = this.deps.entries.get(sandboxId)
+      const remoteHandoffCapable = Boolean(this.deps.runtime.rejoin && this.deps.runtime.detach)
       if (reason === 'shutdown' && existingBeforeLock &&
-          (existingBeforeLock.paused?.durable || (!existingBeforeLock.paused && existingBeforeLock.liveHandoff))) {
+          (existingBeforeLock.paused?.durable ||
+            (!existingBeforeLock.paused && existingBeforeLock.liveHandoff) ||
+            (remoteHandoffCapable && (Boolean(existingBeforeLock.paused) || !existingBeforeLock.run.row.backupEnabled)))) {
         return this.handleShutdownHandoff(user, sandboxId, existingBeforeLock, reason)
       }
 
@@ -269,6 +295,14 @@ export class SandboxSleepCoordinator {
     entry.syncFailures++
     entry.retryAfter = this.deps.clock() + Math.min(30_000, 2_000 * 2 ** Math.min(entry.syncFailures, 4))
     this.deps.emit(sandboxId, 'sync-error', prefix ? `${prefix}${msg.slice(0, 160)}` : msg.slice(0, 200))
+    if (this.deps.hasObservers()) {
+      void this.deps.notify('onError', {
+        user: entry.handle.user,
+        sandboxId,
+        error: `backup-sync-failed: ${msg.slice(0, 140)}`,
+        at: this.deps.clock(),
+      }).catch(() => {})
+    }
   }
 
   private async checkIdleReady(user: string, row: SandboxRecord): Promise<EffectiveTiming> {
@@ -337,7 +371,7 @@ export class SandboxSleepCoordinator {
     sandboxId: string,
     owner: Ownership,
   ): Promise<SyncSummary | null> {
-    if (await this.deps.isPinned(sandboxId)) throw new TaskBusy()
+    if (await this.deps.isPinned(sandboxId, command?.action === 'pause' || command?.action === 'destroy')) throw new TaskBusy()
 
     const wasLocal = this.deps.entries.has(sandboxId)
     if (!wasLocal && target?.action === 'idle') {
@@ -362,7 +396,8 @@ export class SandboxSleepCoordinator {
     if (!entry) return null
 
     const explicit = command?.action === 'pause' || command?.action === 'destroy'
-    if (await this.deps.isPinned(sandboxId) || (explicit && entry.wsConnections > 0) ||
+    if (await this.deps.isPinned(sandboxId, explicit) ||
+        (explicit && (entry.wsConnections > 0 || this.deps.hasLocalWs(sandboxId))) ||
         (command?.action === 'pause' && entry.pendingDestroy) ||
         (!command && reason !== 'shutdown' && entry.protectUntil > this.deps.clock())) abortAttached()
 
@@ -373,16 +408,27 @@ export class SandboxSleepCoordinator {
       return null
     }
     if (entry.paused) {
-      if (reason === 'shutdown' || command?.action === 'destroy') {
+      if (command?.action === 'destroy') {
         await this.finishDestroy(entry, owner)
+      } else if (reason === 'shutdown') {
+        const keepOnShutdown = entry.paused.durable ||
+          Boolean(this.deps.runtime.rejoin && this.deps.runtime.detach) ||
+          !entry.run.row.backupEnabled
+        if (keepOnShutdown) this.deps.detachLocalEntry(sandboxId, entry)
+        else await this.finishDestroy(entry, owner)
       }
       return null
     }
 
     const pause = await this.resolvePauseFn(user, entry, reason, command, abortAttached)
-    const summary = await this.syncBeforeSleep(user, entry, reason, pause, owner)
+    if (reason === 'shutdown' && !command && !pause &&
+        this.deps.runtime.rejoin && this.deps.runtime.detach && !entry.run.row.backupEnabled) {
+      this.deps.detachLocalEntry(sandboxId, entry)
+      return null
+    }
+    const summary = await this.syncBeforeSleep(user, entry, reason, pause, owner, explicit)
+    if (pause) return this.executePause(user, entry, summary, pause, owner, explicit)
     await this.deps.router.invalidateRoute(sandboxId)
-    if (pause) return this.executePause(user, entry, summary, pause, owner)
 
     const beforeDestroy = this.deps.clock()
     const runtimeSec = entry.paused ? 0 : Math.max(0, Math.round((beforeDestroy - entry.runningSince) / 1000))
@@ -435,12 +481,15 @@ export class SandboxSleepCoordinator {
     reason: SyncReason,
     pause: ((handle: SandboxHandle) => Promise<boolean>) | undefined,
     owner: Ownership,
+    explicit: boolean,
   ): Promise<SyncSummary> {
     const sandboxId = entry.sandboxId
     try {
       if (pause) entry.state = 'syncing'
       const summary = await this.syncEntry(entry, reason, pause ? 'pause' : 'stop', owner)
-      if (pause && (await this.deps.isPinned(sandboxId) || (this.deps.native && await hasNativeWork(entry)))) {
+      if (pause && (await this.deps.isPinned(sandboxId, explicit) ||
+          (explicit && this.deps.hasLocalWs(sandboxId)) ||
+          (this.deps.native && await hasNativeWork(entry)))) {
         throw new TaskBusy()
       }
       return summary
@@ -472,20 +521,34 @@ export class SandboxSleepCoordinator {
     summary: SyncSummary,
     pause: (handle: SandboxHandle) => Promise<boolean>,
     owner: Ownership,
+    explicit: boolean,
   ): Promise<SyncSummary> {
     const sandboxId = entry.sandboxId
     const started = this.deps.clock()
     let pauseConfirmed = false
+    let markedPausing = false
     try {
+      // Dekker fence: publish 'pausing' and clear route cache before final busy/pin check so
+      // peer replicas cannot accept new mutating Web work once pause proceeds.
+      await entry.run.pausing()
+      markedPausing = true
+      await this.deps.router.invalidateRoute(sandboxId)
+      if (await this.deps.isPinned(sandboxId, explicit) ||
+          (explicit && (entry.wsConnections > 0 || this.deps.hasLocalWs(sandboxId))) ||
+          (this.deps.native && await hasNativeWork(entry))) {
+        throw new TaskBusy()
+      }
       if (!await pause(entry.handle)) throw new TaskBusy()
       pauseConfirmed = true
       await owner.check()
     } catch (err) {
       if (err instanceof TaskBusy) {
+        if (markedPausing) await entry.run.revertPausing().catch(() => {})
         entry.state = 'running'
         await this.deps.router.publishRouteCache(sandboxId, entry)
       } else {
-        entry.paused = { checkedAt: this.deps.clock(), nextWakeAt: summary.nextWakeAt }
+        const durable = Boolean(this.deps.runtime.rejoin && this.deps.runtime.detach)
+        entry.paused = { checkedAt: this.deps.clock(), nextWakeAt: summary.nextWakeAt, durable }
         entry.state = 'error'
         entry.lastError = 'pause-unconfirmed'
         if (pauseConfirmed) {

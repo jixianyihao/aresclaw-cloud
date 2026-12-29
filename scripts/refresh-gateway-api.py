@@ -43,6 +43,25 @@ def resolve(doc, ref):
     return item
 
 
+def verify_refs(doc, label):
+    missing = []
+    def walk(node):
+        if isinstance(node, dict):
+            ref = node.get('$ref')
+            if isinstance(ref, str) and ref.startswith('#/'):
+                try:
+                    resolve(doc, {'$ref': ref})
+                except (KeyError, TypeError):
+                    missing.append(ref)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(doc)
+    assert not missing, f'Broken $ref in {label}: {sorted(set(missing))}'
+
+
 def parameters(core, op):
     parts = []
     labels = {'header': '请求头', 'path': '路径', 'query': '查询'}
@@ -230,7 +249,9 @@ def generate(source):
     data, suffix = payload.split('</script>', 1)
     viewer = json.loads(data)
     refresh_gateway(core, dsh, viewer, post)
+    verify_refs(core, CORE)
     combined, sheet, tables = serialize(core, dsh, postman, viewer, post)
+    verify_refs(combined, ALL)
 
     def count(doc):
         return sum(len(methods) for methods in doc['paths'].values())

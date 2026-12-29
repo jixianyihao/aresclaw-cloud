@@ -19,6 +19,6 @@ pod=$(cluster create -f deploy/cubesandbox/verify-pod.yaml -o name)
 trap 'cluster delete "$pod" --wait=false --ignore-not-found' EXIT
 cluster wait --for=condition=Ready "$pod" --timeout=120s
 cluster exec -i "$pod" -- tar xzf - -C /tmp < "$lab/deps.tgz"
-tar czf - dist package.json guest/archive.mjs deploy/cubesandbox/{verify,test-model}.mjs |
+tar czf - dist package.json guest/web.patch.yml deploy/cubesandbox/{verify,test-model}.mjs |
   cluster exec -i "$pod" -- tar xzf - -C /tmp
 cluster exec "$pod" -- node deploy/cubesandbox/verify.mjs

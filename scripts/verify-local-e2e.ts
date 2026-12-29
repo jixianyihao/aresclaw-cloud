@@ -162,8 +162,8 @@ async function startMockLlmServer(): Promise<{
     if (hasToolResult) {
       const lastMsg = body.messages?.at(-1)
       const resultText = JSON.stringify(lastMsg?.content ?? '')
-      if (resultText.includes('"is_error":true')) {
-        console.error('MOCK_LLM_TOOL_ERROR', resultText.slice(0, 500))
+      if (resultText.includes('"is_error":true') || (resultText.includes('"type":"tool_result"') && !resultText.includes(MARKER))) {
+        console.error('MOCK_LLM_TOOL_ERROR', resultText.slice(0, 800))
         sendAnthropicText(res, `TOOL_FAILED: ${resultText.slice(0, 200)}`)
         return
       }
@@ -187,8 +187,7 @@ async function main(): Promise<void> {
   const tmpData = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-e2e-'))
   const mockLlm = await startMockLlmServer()
   const modelProxy = new ModelProxy({
-    providers: { default: { baseUrl: mockLlm.url, apiKey: REAL_UPSTREAM_KEY } },
-    defaultProvider: 'default',
+    providers: { default: { upstreamBaseUrl: mockLlm.url, upstreamApiKey: REAL_UPSTREAM_KEY } },
   })
   const modelProxyUrl = await modelProxy.start()
 
@@ -253,7 +252,6 @@ async function main(): Promise<void> {
     governance,
     native: { environments, enabled: (user) => accounts.has(user), earlyMs: 4500, batchSize: 5 },
     runtime,
-    storage,
     getUserSessionState: (u) => sessions.getUserState(u),
     idleTimeoutMs: config.idleTimeoutMs,
     syncIntervalMs: config.syncIntervalMs,
@@ -436,6 +434,7 @@ async function main(): Promise<void> {
     console.log('STEP_6_RESTART_PERSISTENCE_OK', { sandbox_id: wake2.sandbox_id })
 
     // 8. Native DSH offline scheduled wake + auto-recycle.
+    await governance.upsertUserPolicy('demo1', { scheduleEnabled: true, idlePauseSec: 2 })
     const task = await rpc<{ id: string; status: string }>('schedule/create', {
       title: 'Native offline wake',
       prompt: 'Read the project summary.',
@@ -444,11 +443,10 @@ async function main(): Promise<void> {
     })
     assert.equal(task.status, 'active')
     const before = mockLlm.stats.calls
+    const sleep2Res = await req('/_ac/api/sleep', { method: 'POST', headers: { origin } })
+    assert.equal(sleep2Res.status, 200)
     const logoutRes = await req('/_ac/logout', { method: 'POST', headers: { origin } })
     assert.equal(logoutRes.status, 303)
-    for (let i = 0; i < 40 && pool.getStatus('demo1').state !== 'sleeping'; i++) {
-      await new Promise((r) => setTimeout(r, 250))
-    }
     assert.equal(pool.getStatus('demo1').state, 'sleeping')
     assert.equal(sessions.getUserState('demo1').activeCount, 0)
 

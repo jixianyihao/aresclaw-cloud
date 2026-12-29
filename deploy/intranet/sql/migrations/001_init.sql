@@ -17,13 +17,16 @@ CREATE TABLE IF NOT EXISTS public.business_templates (
   workspace_backup BOOLEAN NOT NULL DEFAULT TRUE,
   session_persist BOOLEAN NOT NULL DEFAULT TRUE,
   artifacts_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-  restore_mode TEXT NOT NULL DEFAULT 'on_demand' CHECK (restore_mode IN ('on_demand', 'inputs_only')),
   default_idle_policy TEXT NOT NULL DEFAULT 'pause' CHECK (default_idle_policy IN ('none', 'pause', 'kill')),
   idle_pause_sec INTEGER DEFAULT 1800,
   pause_retention_sec INTEGER DEFAULT 86400,
-  user_policy_mutable BOOLEAN NOT NULL DEFAULT FALSE,
   default_cpu_mcpu INTEGER NOT NULL DEFAULT 1000,
-  default_mem_mb INTEGER NOT NULL DEFAULT 2048
+  default_mem_mb INTEGER NOT NULL DEFAULT 2048,
+  CONSTRAINT chk_business_templates_persistence CHECK (
+    workspace_backup
+    OR default_idle_policy <> 'kill'
+    OR (NOT session_persist AND NOT profile_persist AND NOT allow_skill_install)
+  )
 );
 
 -- 2. Tiered cooldown / quota policies, per-user overrides, and immutable audit log
@@ -132,7 +135,8 @@ CREATE TABLE IF NOT EXISTS public.sandboxes (
   last_active_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   paused_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT chk_sandboxes_persistence CHECK (backup_enabled OR idle_policy <> 'kill' OR NOT session_persist)
 );
 CREATE INDEX IF NOT EXISTS idx_sandboxes_owner ON public.sandboxes (owner_sub, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sandboxes_owner_profile ON public.sandboxes (owner_sub, profile_code, updated_at DESC);

@@ -2,10 +2,12 @@ import { timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { IdlePolicy, SandboxState, UserGovernanceStore } from '../../agent/governance.js'
 import { InvalidBusinessTemplate, type BusinessTemplates } from '../../agent/templates.js'
+import type { StorageBackend } from '../../storage/types.js'
 
 export interface AdminPluginOpts {
   governance?: UserGovernanceStore
   templates?: BusinessTemplates
+  storage?: StorageBackend
   adminToken?: string
 }
 
@@ -149,7 +151,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
   })
 
   app.get<{ Params: { user: string } }>('/users/:user/summary', async (req) => {
-    return opts.governance!.getUserSandboxSummary(req.params.user, opts.templates)
+    return opts.governance!.getUserSandboxSummary(req.params.user, opts.templates, opts.storage)
   })
 
   async function accountPolicy(ownerSub: string) {

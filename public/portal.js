@@ -364,7 +364,9 @@ el('syncBtn').addEventListener('click', () => {
     const skipped = Number(res.skippedLargeFiles) > 0 ? `，${res.skippedLargeFiles} 个超大文件未包含` : ''
     showAlert(res.snapshotId
       ? `已备份快照 ${res.snapshotId.slice(0, 12)}${skipped}。`
-      : res.updatedAt ? `备份已更新${skipped}。` : '当前沙盒未运行，无需备份。')
+      : res.backupEnabled === false && !res.updatedAt
+        ? '当前沙盒未开启云端备份，数据保留在实例内。'
+        : res.updatedAt ? `内容已保存${skipped}。` : '当前沙盒未运行，无需备份。')
   })
 })
 

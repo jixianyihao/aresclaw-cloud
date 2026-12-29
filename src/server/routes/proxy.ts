@@ -38,7 +38,19 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
       return reply.code(503).send({ error: 'sandbox-sleeping', portal: portalUrl })
     }
 
+    const isMutatingWork = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS'
+    let releaseWork: (() => void) | undefined
+    if (isMutatingWork && typeof pool.beginWebWork === 'function') {
+      const release = await pool.beginWebWork(session.user, sandboxId)
+      if (!release) {
+        const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined)
+        return reply.code(503).send({ error: 'sandbox-sleeping', portal: portalUrl })
+      }
+      releaseWork = release
+    }
+
     reply.hijack()
+    if (releaseWork) reply.raw.once('close', releaseWork)
     proxyHttpToSandbox(req.raw, reply.raw, active.handle, active.dshCookie, {
       targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
       sandboxBasePath: route.basePath || undefined,
@@ -89,10 +101,17 @@ export function createUpgradeHandler(ctx: ServerContext) {
       socket.destroy()
       return
     }
+    const releaseWs = typeof pool.beginWs === 'function' ? await pool.beginWs(sandboxId) : undefined
+    if (socket.destroyed || (lifecycle && !lifecycle.ready)) {
+      void releaseWs?.()
+      socket.destroy()
+      return
+    }
+    if (releaseWs) socket.once('close', () => { void releaseWs() })
     proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
       targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
       onWsCountChange: (key, delta) => {
-        pool.adjustWsCount(key, delta)
+        if (!releaseWs) pool.adjustWsCount(key, delta)
         if (delta > 0) {
           sessions.touch(session.user)
           pool.recordActivity?.(key)

@@ -1131,12 +1131,20 @@
                     "skippedLargeFiles": {
                       "type": "integer",
                       "format": "int64"
+                    },
+                    "backupEnabled": {
+                      "type": "boolean"
+                    },
+                    "reused": {
+                      "type": "boolean"
                     }
                   },
                   "required": [
                     "snapshotId",
                     "updatedAt",
-                    "skippedLargeFiles"
+                    "skippedLargeFiles",
+                    "backupEnabled",
+                    "reused"
                   ]
                 }
               }
@@ -57713,13 +57721,6 @@
           "artifactsEnabled": {
             "type": "boolean"
           },
-          "restoreMode": {
-            "type": "string",
-            "enum": [
-              "on_demand",
-              "inputs_only"
-            ]
-          },
           "defaultIdlePolicy": {
             "type": "string",
             "enum": [
@@ -57746,7 +57747,6 @@
           "workspaceBackup",
           "sessionPersist",
           "artifactsEnabled",
-          "restoreMode",
           "defaultIdlePolicy",
           "defaultCpuMcpu",
           "defaultMemMb"
@@ -57843,6 +57843,10 @@
               },
               "warning": {
                 "type": "boolean"
+              },
+              "workspaceUsageAvailable": {
+                "type": "boolean",
+                "description": "当前网关是否统计来宾 Restic 仓库体积（false 表示仅按已确认的直传对象计量）"
               }
             },
             "required": [
@@ -57852,7 +57856,8 @@
               "totalBytes",
               "quotaBytes",
               "quotaPct",
-              "warning"
+              "warning",
+              "workspaceUsageAvailable"
             ],
             "description": "按账号汇总。仅能归属到账号的历史产物计入汇总，不重复计入各个沙盒。"
           }
@@ -58613,6 +58618,33 @@
           "s3TotalBytes",
           "createdAt",
           "updatedAt"
+        ]
+      },
+      "Artifact": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "bytes",
+          "sha256"
         ]
       },
       "RpcError": {
