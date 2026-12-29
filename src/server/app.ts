@@ -20,7 +20,7 @@ export type { AppServerDeps } from './context.js'
  *  - `authRoutes`   (/_ac/login, /_ac/oauth/callback, /_ac/logout)
  *  - `adminRoutes`  (/_ac/admin/* with Bearer auth + compiled JSON Schema validation)
  *  - `portalRoutes` (/_ac/, /_ac/api/* with session + sandbox ownership guard)
- *  - `proxyRoutes`  (/v1/agent/*, /v1/artifacts/*, native DSH reverse proxy + WS upgrade)
+ *  - `proxyRoutes`  (native DSH HTTP reverse proxy + WS upgrade)
  */
 export function createAresClawServer(deps: AppServerDeps): http.Server | https.Server {
   const { config, lifecycle } = deps

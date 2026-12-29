@@ -1,24 +1,19 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { plan } from '../deploy/intranet/acceptance/probe.mjs'
-import { run, sample } from '../deploy/intranet/acceptance/run.mjs'
+import { run } from '../deploy/intranet/acceptance/run.mjs'
 import { continuity, longTask } from '../deploy/intranet/acceptance/web.mjs'
-import { restore } from '../deploy/intranet/acceptance/recovery.mjs'
 
 const credentials = {
   AC_CHECK_ORIGIN: 'https://lab.invalid', AC_CHECK_ACCOUNT: 'lab', AC_CHECK_COOKIE: 'cookie=PRIVATE',
-  AC_CHECK_TOKEN: 'PRIVATE', AC_CHECK_FIRST_SECONDS: '5',
 }
 
-test('no implicit requests, unsafe origins, unbounded load or hidden side effects', async t => {
+test('no implicit requests, unsafe origins, or hidden side effects', async t => {
   const http = t.mock.method(globalThis, 'fetch', () => { throw Error('unexpected') })
   await run([], credentials)
   await assert.rejects(run(['chat'], credentials), /isolated/)
   for (const origin of ['http://untrusted.invalid', 'https://a:b@lab.invalid', 'https://lab.invalid/path']) {
     await assert.rejects(run(['chat', '--isolated'], { ...credentials, AC_CHECK_ORIGIN: origin }), /origin/)
-  }
-  for (const value of ['0', '-1', '201', '2e2', '1.2', 'NaN']) {
-    await assert.rejects(run(['load', '--isolated', value], credentials), /count/)
   }
   assert.equal(http.mock.callCount(), 0)
 })
@@ -29,8 +24,8 @@ test('mismatched web account or non-disposable sandbox stops after state GET', a
     requests.push(init.method + ' ' + new URL(url).pathname)
     return Response.json({ user: 'lab', sandbox_id: 'lab', sandbox: { wsConnections: 0 } })
   })
-  await assert.rejects(run(['cycle', '--isolated'], { ...credentials, AC_CHECK_ACCOUNT: 'other' }), /wrong-account/)
-  await assert.rejects(run(['cycle', '--isolated'], credentials), /disposable/)
+  await assert.rejects(run(['failed-restore', '--isolated'], { ...credentials, AC_CHECK_ACCOUNT: 'other' }), /wrong-account/)
+  await assert.rejects(run(['failed-restore', '--isolated'], credentials), /disposable/)
   assert.deepEqual(requests, ['GET /_ac/api/state', 'GET /_ac/api/state'])
 })
 
@@ -133,18 +128,6 @@ test('a stale write must return exactly 409 and cleanup is limited to the new ra
   assert.equal(exists, false)
 })
 
-test('load reports live distinct SDK bindings only and checks for the interactive pool', async () => {
-  const db = { async query(sql: string, params: unknown[]) {
-    assert.match(sql, /COUNT\(DISTINCT s\.cube_sandbox_id\)/)
-    assert.match(sql, /WHERE cube_sandbox_id=\$2/)
-    assert.match(sql, /s.pool_label='sdk-batch'/)
-    assert.match(sql, /s.ended_at IS NULL/)
-    assert.deepEqual(params, [['one', 'two'], 'interactive'])
-    return { rows: [{ running: 1, finished: 0, errors: 0, interactive: false }] }
-  } }
-  await assert.rejects(sample(db, ['one', 'two'], 'interactive'), /interactive-lost/)
-})
-
 test('long task never polls during quiet window and rejects a short turn despite elapsed client timer', async t => {
   t.mock.method(console, 'log', () => {})
   let marker = '', checks = 0, waited = 0, span = 915000
@@ -169,50 +152,4 @@ test('long task never polls during quiet window and rejects a short turn despite
   checks = waited = 0
   span = 5000
   await assert.rejects(longTask(web, delay), /missing-long-turn/)
-})
-
-test('failed fixture verification cannot flush a replacement, policy rolls back using the latest version', async t => {
-  t.mock.method(console, 'log', () => {})
-  let id = 'first', mode = 'standalone', version = 3, snapshots = 0
-  const modes: string[] = []
-  const web = {
-    origin: credentials.AC_CHECK_ORIGIN, account: 'lab',
-    async wake() { if (!id) id = 'replacement'; return 'lab' },
-    async state() { return { sandbox_id: 'lab' } },
-    async api(path: string, body?: { mode: string; expectedVersion: number }) {
-      if (path.endsWith('/policy')) {
-        assert.equal(path, '/_ac/api/sandbox/policy')
-        if (body) {
-          assert.equal(body.expectedVersion, version++)
-          mode = body.mode
-          modes.push(mode)
-        }
-        return { mode, version, backupEnabled: true }
-      }
-      if (path.endsWith('/sync')) { snapshots++; return {} }
-      assert.equal(path, '/_ac/api/sleep')
-      if (mode === 'pause') return { state: 'paused' }
-      id = ''
-      return { state: 'sleeping' }
-    },
-  }
-  const db = {
-    async query(sql: string) {
-      assert.match(sql, /FROM sandboxes WHERE owner_sub=\$1 AND sandbox_id=\$1/)
-      return { rows: [{
-        sandbox_id: 'lab', cube_sandbox_id: id,
-        last_snapshot_id: snapshots ? 'a'.repeat(64) : null, lease_epoch: id === 'replacement' ? 2 : 1,
-      }] }
-    },
-  }
-  const cube = { async query() { return { rows: [{ host_id: id }] } } }
-  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
-    if (init.method === 'GET') return Response.json({ sandbox_id: 'lab', state: 'running' })
-    const { command } = JSON.parse(String(init.body))
-    assert.doesNotMatch(command, /unlink/)
-    return Response.json({ exitCode: id === 'replacement' ? 1 : 0 })
-  })
-  await assert.rejects(restore(web, db, cube, 'token', false, async () => 'ready'), /fixture-verify/)
-  assert.equal(snapshots, 1)
-  assert.deepEqual(modes, ['ephemeral', 'standalone', 'pause', 'kill', 'standalone'])
 })

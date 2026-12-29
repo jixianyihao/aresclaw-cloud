@@ -2,12 +2,9 @@ import http from 'node:http'
 import https from 'node:https'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
-import type { SandboxKeys } from '../agent/db.js'
-
-interface TokenBinding {
-  user: string
-  sandboxId: string
-  tokenBuf: Buffer
+export interface CubeKeyLookup {
+  ownerSub: string
+  envdToken: string
 }
 
 export interface UpstreamProviderConfig {
@@ -17,12 +14,9 @@ export interface UpstreamProviderConfig {
 
 export interface ModelProxyOptions {
   /** Only the independent CubeSandbox relay resolves credentials from shared state. */
-  cubeKeys?: Pick<SandboxKeys, 'getActive'>
-  /** Legacy single-provider mode (used when `providers` is omitted). */
-  upstreamBaseUrl?: string
-  upstreamApiKey?: string
-  /** Multi-provider mode keyed by route name (e.g. `deepseek`, `minimax-cn`). */
-  providers?: Record<string, UpstreamProviderConfig>
+  resolveCubeKey?: (cubeSandboxId: string) => Promise<CubeKeyLookup | null>
+  /** Providers keyed by route name (e.g. `deepseek`, `minimax-cn`). */
+  providers: Record<string, UpstreamProviderConfig>
 }
 
 function cubeToken(user: string, sandboxId: string, secret: string): string {
@@ -30,12 +24,18 @@ function cubeToken(user: string, sandboxId: string, secret: string): string {
   return 'ac_mp_v2_' + sandboxId + '_' + digest
 }
 
+interface TokenBinding {
+  user: string
+  sandboxId: string
+  tokenBuf: Buffer
+}
+
 /**
  * Lightweight streaming HTTP reverse proxy for model calls (Anthropic-messages compatible).
  * Used in Local / self-hosted mode so real API keys never enter sandbox environments.
  */
 export class ModelProxy {
-  private readonly cubeKeys?: ModelProxyOptions['cubeKeys']
+  private readonly resolveCubeKey?: ModelProxyOptions['resolveCubeKey']
   private readonly providers = new Map<string, { baseUrl: URL; apiKey: string }>()
   private readonly defaultProvider: { baseUrl: URL; apiKey: string } | null
   private readonly tokens = new Map<string, TokenBinding>()
@@ -43,26 +43,17 @@ export class ModelProxy {
   private port = 0
 
   constructor(options: ModelProxyOptions) {
-    this.cubeKeys = options.cubeKeys
-    if (options.providers) {
-      for (const [name, cfg] of Object.entries(options.providers)) {
-        if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
-          throw new Error(`Invalid ModelProxy provider name: ${name}`)
-        }
-        this.providers.set(name, {
-          baseUrl: new URL(cfg.upstreamBaseUrl.replace(/\/+$/, '')),
-          apiKey: cfg.upstreamApiKey,
-        })
+    this.resolveCubeKey = options.resolveCubeKey
+    for (const [name, cfg] of Object.entries(options.providers)) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+        throw new Error(`Invalid ModelProxy provider name: ${name}`)
       }
+      this.providers.set(name, {
+        baseUrl: new URL(cfg.upstreamBaseUrl.replace(/\/+$/, '')),
+        apiKey: cfg.upstreamApiKey,
+      })
     }
-    if (options.upstreamBaseUrl && options.upstreamApiKey) {
-      this.defaultProvider = {
-        baseUrl: new URL(options.upstreamBaseUrl.replace(/\/+$/, '')),
-        apiKey: options.upstreamApiKey,
-      }
-    } else {
-      this.defaultProvider = this.providers.values().next().value ?? null
-    }
+    this.defaultProvider = this.providers.values().next().value ?? null
   }
 
   listProviders(): string[] {
@@ -89,12 +80,12 @@ export class ModelProxy {
     const presented = xApiKey ?? bearer
     if (!presented) return false
     const presentedBuf = Buffer.from(presented, 'utf8')
-    if (this.cubeKeys) {
+    if (this.resolveCubeKey) {
       const id = /^ac_mp_v2_([\w-]+)_[a-f0-9]{48}$/.exec(presented)?.[1]
       if (!id) return false
-      const key = await this.cubeKeys.getActive(id)
-      if (!key?.envd_token || key.provider !== 'cubesandbox' || !key.cube_sandbox_id) return false
-      return timingSafeEqual(presentedBuf, Buffer.from(cubeToken(key.account, id, key.envd_token)))
+      const key = await this.resolveCubeKey(id)
+      if (!key?.envdToken) return false
+      return timingSafeEqual(presentedBuf, Buffer.from(cubeToken(key.ownerSub, id, key.envdToken)))
     }
     for (const binding of this.tokens.values()) {
       if (presentedBuf.byteLength === binding.tokenBuf.byteLength && timingSafeEqual(presentedBuf, binding.tokenBuf)) {
@@ -119,7 +110,7 @@ export class ModelProxy {
   async start(port = 0, host = '127.0.0.1'): Promise<string> {
     if (this.server) return this.baseUrl
     const server = http.createServer(async (req, res) => {
-      if (this.cubeKeys && (req.method !== 'POST' || !/^\/p\/minimax-cn\/v1\/messages(?:\?.*)?$/.test(req.url ?? ''))) {
+      if (this.resolveCubeKey && (req.method !== 'POST' || !/^\/p\/minimax-cn\/v1\/messages(?:\?.*)?$/.test(req.url ?? ''))) {
         res.writeHead(404).end()
         return
       }

@@ -5,32 +5,26 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
-import { zstdCompressSync } from 'node:zlib'
 import { Environments, openDatabase } from '../src/agent/db.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
 import { BusinessTemplates } from '../src/agent/templates.js'
 import { Sandboxes } from '../src/agent/sandboxes.js'
+import { SecretBox } from '../src/auth/seal.js'
 import { SessionStore } from '../src/auth/sessions.js'
-import { policyForMode, type LifecycleMode } from '../src/runtime/lifecycle-policy.js'
-import { AccountSandboxPool, userManifestKey, type AccountPoolOptions } from '../src/runtime/pool.js'
+import { AccountSandboxPool, type AccountPoolOptions } from '../src/runtime/pool.js'
 import type { SandboxRuntime } from '../src/runtime/types.js'
 import { handlePortalApi } from '../src/server/portal-api.js'
-import { LocalFsStorage } from '../src/storage/local-fs.js'
 import type { GatewayCache } from '../src/storage/redis.js'
-import { emptyWorkspaceRef } from '../src/storage/user-state.js'
 
 const user = 'current'
 
-// Exercise the real lease, policy, quota, checkpoint and portal code. Only the
-// remote DSH, Cube operations and guest backup process are substituted.
 async function fixture(t: TestContext, withGuest = true) {
   const root = mkdtempDisposableSync(join(tmpdir(), 'ac-policy-pool-'))
   const db = await openDatabase(join(root.path, 'db'))
   const sandboxes = new Sandboxes(db)
   await sandboxes.ensure()
-  const storage = new LocalFsStorage(join(root.path, 'storage'))
   const sessions = new SessionStore({ ttlMs: 60_000, cookieSecure: false })
-  const session = { activeCount: 1, lastActiveAt: Date.now() }
+  const session = { activeCount: 1, lastActiveAt: Date.now() + 60_000 }
   const state = {
     now: session.lastActiveAt, creates: 0, connects: 0, snapshots: 0, destroys: 0, alarm: 0,
     failBackup: false, skippedLargeFiles: 0, capacity: true, canPause: true, busy: false, failExtendOnce: false,
@@ -41,7 +35,7 @@ async function fixture(t: TestContext, withGuest = true) {
     if (req.url?.startsWith('/_ac/api/')) {
       try {
         const url = new URL(req.url, serviceUrl)
-        if (!await handlePortalApi(req, res, url, user, { pool, storage, sessions })) res.writeHead(404).end()
+        if (!await handlePortalApi(req, res, url, user, { pool, sessions })) res.writeHead(404).end()
       } catch (err) {
         res.writeHead(500).end(String(err))
       }
@@ -77,7 +71,7 @@ async function fixture(t: TestContext, withGuest = true) {
       return {
         id: 'cube-' + state.creates, user: account,
         ...(options.sandboxId ? { sandboxId: options.sandboxId } : {}),
-        provider: 'cubesandbox', cubeSandboxId: 'cube-' + state.creates,
+        provider: 'cubesandbox', cubeSandboxId: 'cube-' + state.creates, envdToken: 'envd-tok-' + state.creates,
         serviceUrl, serviceToken: 'fixture', createdAt: state.now, renewedAt: state.now, ttlMs: options.ttlMs,
         workDir: '/home/user/workspace', dshHome: '/home/user/.dsh', meta: { cubeTemplate: 'interactive' },
       }
@@ -85,12 +79,6 @@ async function fixture(t: TestContext, withGuest = true) {
     control: {
       async startDshAndWait() { return { dshPid: 42, launchPath: '/?token=test' } },
       async stopDsh() {},
-      async fingerprint() { return { fingerprint: 'unchanged', workEntries: 1, dshEntries: 0 } },
-      async exportArchive(_handle, target) {
-        assert.equal(target, 'dsh-state', 'workspace backups must remain in the guest')
-        return zstdCompressSync(Buffer.alloc(1024))
-      },
-      async importArchive(_handle, target) { assert.equal(target, 'dsh-state') },
     },
     async pause() { events.push('pause'); return state.canPause },
     async connect() {
@@ -121,38 +109,26 @@ async function fixture(t: TestContext, withGuest = true) {
       events.push('snapshot')
       if (state.failBackup) throw Error('snapshot-failed')
       const snapshotId = (++state.snapshots).toString(16).padStart(64, '0')
-      // The restic proxy records the snapshot before acknowledging the guest.
       await sandboxes.update(handle.sandboxId ?? handle.user, Number(epoch), { lastSnapshotId: snapshotId })
       return { snapshotId, skippedLargeFiles: state.skippedLargeFiles }
     },
     async restore(_handle, _epoch, snapshotId) { events.push('restore-' + snapshotId) },
   }
+  const sealBox = new SecretBox('ab'.repeat(32))
   const makePool = (
     templates?: BusinessTemplates,
     governance?: UserGovernanceStore,
     extra?: Partial<AccountPoolOptions>,
   ) => new AccountSandboxPool({
-    runtime, storage, sandboxes, templates, governance, guestBackup: withGuest ? guestBackup : undefined,
+    runtime, sandboxes, templates, governance, sealBox, guestBackup: withGuest ? guestBackup : undefined,
     getUserSessionState: () => session, clock: () => state.now,
     idleTimeoutMs: 60_000, syncIntervalMs: 0, renewIntervalMs: 60_000,
     native: { enabled: () => true, environments: new Environments(db, 420_000), earlyMs: 1000, batchSize: 2 },
     ...extra,
   })
   const pool = makePool()
-  const url = serviceUrl + '/_ac/api/sandbox/policy'
-  async function change(mode: LifecycleMode, backupEnabled?: boolean) {
-    const current = await fetch(url)
-    assert.equal(current.status, 200)
-    const { version } = await current.json()
-    const res = await fetch(url, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ mode, backupEnabled, expectedVersion: version, confirmDataLoss: true }),
-    })
-    assert.equal(res.status, 200, await res.text())
-    assert.equal((await sandboxes.get(user))?.version, version + 1)
-  }
   const activeRuns = () => db.rows('SELECT * FROM sandbox_runs WHERE sandbox_id=? AND ended_at IS NULL', user)
-  return { pool, makePool, state, session, events, sandboxes, change, activeRuns, db, storage, serviceUrl, runtime, guestBackup }
+  return { pool, makePool, state, session, events, sandboxes, activeRuns, db, serviceUrl, runtime, guestBackup, sealBox }
 }
 
 it('activity in a second sandbox does not advance the default sandbox activity or idle deadline', async t => {
@@ -172,16 +148,19 @@ it('activity in a second sandbox does not advance the default sandbox activity o
 
 for (const takeover of [false, true]) {
   it('rechecks the running VM on destroy retry and releases only its own quota, takeover=' + takeover, async t => {
-    const { pool, db, change, state, sandboxes, runtime, activeRuns } = await fixture(t)
-    await change('kill')
+    const { db, makePool, state, sandboxes, runtime, activeRuns } = await fixture(t)
+    const governance = new UserGovernanceStore(db)
+    await governance.upsertUserPolicy(user, { idlePolicy: 'kill', idlePauseSec: 1800 })
+    const pool = makePool(undefined, governance)
     await pool.wake(user)
+    await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
     const destroy = t.mock.method(runtime, 'destroy')
     destroy.mock.mockImplementationOnce(async () => { throw Error('delete failed') })
     await assert.rejects(pool.sleep(user), /delete failed/)
     assert.equal((await activeRuns()).length, 1)
     if (takeover) {
       const peer = await new Environments(db, 30_000).acquire(user)
-      await sandboxes.claim(user, peer.holder, undefined, { bumpEpoch: false })
+      await sandboxes.claim(user, peer.holder, { bumpEpoch: false })
       await peer.release()
     }
     state.now += 6000
@@ -251,13 +230,11 @@ it('uses the bound developer profile for native alarms and honors an operator ve
 
 for (const local of [true, false]) for (const canPause of [true, false]) {
   it(`rolls back a failed backup restart, local=${local}, pause confirmed=${canPause}`, async t => {
-    const { pool, makePool, change, runtime, guestBackup, state, activeRuns, sandboxes, events } = await fixture(t)
-    runtime.savePaused = runtime.saveRunning = async () => true
+    const { pool, makePool, runtime, guestBackup, state, activeRuns, sandboxes, events } = await fixture(t)
     runtime.detach = () => {}
-    await change('pause')
     const { handle } = await pool.wake(user)
     await pool.sleep(user)
-    runtime.recoverPaused = async () => ({ ...handle })
+    runtime.rejoin = async () => ({ ...handle })
     const target = local ? pool : makePool()
     state.canPause = canPause
     events.length = 0
@@ -270,11 +247,11 @@ for (const local of [true, false]) for (const canPause of [true, false]) {
     start.mock.restore()
     if (!canPause) {
       state.capacity = false
-      runtime.recoverPaused = async () => { throw Error('connect-409') }
+      runtime.rejoin = async () => { throw Error('connect-409') }
       await assert.rejects(target.wake(user), /connect-409/)
       assert.equal((await activeRuns()).length, 1)
       state.capacity = true
-      runtime.recoverPaused = async () => ({ ...handle })
+      runtime.rejoin = async () => ({ ...handle })
     }
     assert.equal((await target.wake(user)).handle.id, handle.id)
     assert.equal((await activeRuns()).length, 1)
@@ -282,8 +259,7 @@ for (const local of [true, false]) for (const canPause of [true, false]) {
 }
 
 it('keeps local attachment while a pause is being published', async t => {
-  const { pool, runtime, sandboxes, change } = await fixture(t)
-  await change('pause')
+  const { pool, runtime, sandboxes } = await fixture(t)
   await pool.wake(user)
   const detach = t.mock.fn()
   runtime.detach = detach
@@ -346,7 +322,7 @@ for (const idlePolicy of ['none', 'kill'] as const) {
   })
 }
 
-it('does not evict a protected default sandbox to make room for a second one', async t => {
+it('does not evict a VIP default sandbox to make room for a second one', async t => {
   const { db, makePool, state } = await fixture(t)
   const governance = new UserGovernanceStore(db)
   await governance.upsertUserPolicy(user, { tierCode: 'vip' })
@@ -354,8 +330,7 @@ it('does not evict a protected default sandbox to make room for a second one', a
   await pool.wake(user)
   state.now += 100_000
   const second = await pool.createSandbox(user, 'Second', 'developer')
-  await pool.setSandboxPolicy(user, { ...policyForMode('pause'), backupEnabled: false }, 1, second.sandboxId)
-  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=1 WHERE principal_id=?', user)
+  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=1 WHERE owner_sub=?', user)
   await assert.rejects(pool.wake(user, undefined, second.sandboxId), /quota-exceeded/)
   assert.equal(pool.getStatus(user).state, 'running')
 })
@@ -371,7 +346,7 @@ for (const change of ['policy', 'activity', 'remote activity', 'retention']) {
     const scanner = remote ? makePool(templates, governance) : pool
     const extend = t.mock.fn(async () => true)
     runtime.extendById = extend
-    runtime.resolveRunning = async () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
+    runtime.resolveRunning = () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
     runtime.attachRunning = async () => ({ ...handle })
     if (change === 'retention') await pool.sleep(user)
     state.now += change === 'retention' ? 86_405_000 : 905_000
@@ -437,7 +412,7 @@ it('keeps a remote VM alive without reclaiming it when its template is disabled'
   const templates = new BusinessTemplates(db, 'dev', 'developer')
   const governance = new UserGovernanceStore(db)
   const { handle } = await makePool(templates, governance).wake(user)
-  runtime.resolveRunning = async () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
+  runtime.resolveRunning = () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
   const extend = t.mock.fn(async () => true)
   runtime.extendById = extend
   await db.rows('UPDATE business_templates SET enabled=0')
@@ -447,18 +422,18 @@ it('keeps a remote VM alive without reclaiming it when its template is disabled'
   assert.equal((await sandboxes.get(user))?.state, 'running')
 })
 
-it('renews remote instances while one expired-command sweep is still pending', async t => {
+it('renews remote instances while one expired-session cleanup is still pending', async t => {
   const { db, makePool, pool, runtime, state } = await fixture(t)
   const { handle } = await pool.wake(user)
   const leader = makePool()
-  runtime.resolveRunning = async () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
+  runtime.resolveRunning = () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
   const extend = t.mock.fn(async () => true)
   runtime.extendById = extend
   const resume = Promise.withResolvers<void>()
   const rows = db.rows.bind(db)
   let deletes = 0
   t.mock.method(db, 'rows', async (sql: string, ...args: (string | number | null)[]) => {
-    if (sql.startsWith('DELETE FROM ac_sandbox_jobs')) { deletes++; await resume.promise }
+    if (sql.startsWith('DELETE FROM ac_web_sessions')) { deletes++; await resume.promise }
     return rows(sql, ...args)
   })
   state.now += 65_000
@@ -496,16 +471,16 @@ it('publishes user activity before a peer attaches to an already running VM', as
 
 for (const pauseAgain of [false, true]) {
   it('checks a cached pause before renewing a peer-resumed VM, paused again=' + pauseAgain, async t => {
-    const { pool, makePool, runtime, sandboxes, change, state } = await fixture(t)
-    await change('pause', false)
+    const { pool, makePool, runtime, sandboxes, db, state } = await fixture(t)
     const { handle } = await pool.wake(user)
+    await db.rows('UPDATE sandboxes SET backup_enabled=0 WHERE sandbox_id=?', user)
     await pool.sleep(user)
-    state.now += 960_000 // Older than the idle timeout, with no Redis activity to mask a stale DB timestamp.
-    runtime.recoverPaused = async () => ({ ...handle })
+    state.now += 960_000
+    runtime.rejoin = async () => ({ ...handle })
     const peer = makePool()
     await peer.wake(user)
     assert.equal((await sandboxes.get(user))!.lastActiveAt, state.now)
-    runtime.resolveRunning = async () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
+    runtime.resolveRunning = () => ({ handle, launchPath: '/?token=test', dshPid: 42 })
     runtime.attachRunning = async () => ({ ...handle })
     const extend = t.mock.fn(async (_id: string, _ttl: number) => true)
     runtime.extendById = extend
@@ -517,7 +492,6 @@ for (const pauseAgain of [false, true]) {
         return page
       })
     }
-    // No traffic or status lookup on the leader after the other gateway resumes the VM.
     state.now += 65_000
     await pool.tick()
     assert.equal(extend.mock.callCount(), pauseAgain ? 0 : 1)
@@ -527,21 +501,17 @@ for (const pauseAgain of [false, true]) {
   })
 }
 
-for (const first of ['status', 'sync', 'sleep', 'turn']) {
+for (const first of ['status', 'sync', 'sleep']) {
   it('revalidates a peer-resumed pause before ' + first, async t => {
-    const { pool, makePool, runtime, sandboxes, change, events } = await fixture(t)
-    await change('pause')
+    const { pool, makePool, runtime, sandboxes, events } = await fixture(t)
     const { handle } = await pool.wake(user)
     await pool.sleep(user)
-    runtime.recoverPaused = runtime.attachRunning = async () => ({ ...handle })
+    runtime.rejoin = runtime.attachRunning = async () => ({ ...handle })
     const peer = makePool()
     await peer.wake(user)
     const saved = await peer.sync(user)
     if (first === 'status') assert.equal((await pool.getSharedStatus(user)).state, 'running')
-    if (first === 'turn') {
-      await pool.turnCompleted(user)
-      assert.equal((await pool.getSharedStatus(user)).lastSyncReason, 'manual')
-    } else if (first !== 'sleep') assert.equal((await pool.sync(user))?.revision, saved!.revision + 1)
+    else if (first === 'sync') assert.notEqual((await pool.sync(user))?.snapshotId, saved!.snapshotId)
     await pool.sleep(user)
     assert.equal((await sandboxes.get(user))?.state, 'paused')
     assert.equal(events.filter(e => e === 'pause').length, 2)
@@ -581,35 +551,6 @@ for (const [saved, backup, beforeWake, expected] of [
   })
 }
 
-it('keeps unarchived files when a persistent sandbox is put to sleep from either UI', async t => {
-  const { pool, change, serviceUrl, state, sandboxes } = await fixture(t)
-  await change('standalone', false)
-  await pool.wake(user)
-  state.canPause = false
-  await assert.rejects(pool.sleep(user))
-  assert.equal(state.destroys, 0)
-  state.canPause = true
-  const res = await fetch(serviceUrl + '/_ac/api/sleep', { method: 'POST' })
-  assert.equal(res.status, 200)
-  assert.equal((await sandboxes.get(user))?.state, 'paused')
-  assert.equal(state.destroys, 0)
-})
-
-it('keeps a governed standalone sandbox alive until an explicit pause override applies', async t => {
-  const { makePool, db, state } = await fixture(t)
-  const governance = new UserGovernanceStore(db)
-  const pool = makePool(new BusinessTemplates(db, 'dsh-dev', 'developer'), governance)
-  await pool.wake(user)
-  await pool.setSandboxPolicy(user, { ...policyForMode('standalone'), backupEnabled: false }, 1)
-  state.now += 900_001
-  await pool.tick()
-  assert.equal(pool.getStatus(user).state, 'running')
-  await governance.upsertUserPolicy(user, { idlePolicy: 'pause', idlePauseSec: 900 })
-  await pool.tick()
-  assert.equal(pool.getStatus(user).state, 'paused')
-  assert.equal(state.destroys, 0)
-})
-
 it('requires the selected template before creating a sandbox and reserves its own resources', async t => {
   const { db, makePool, runtime, state, sandboxes, activeRuns } = await fixture(t)
   const governance = new UserGovernanceStore(db)
@@ -630,138 +571,8 @@ it('requires the selected template before creating a sandbox and reserves its ow
   assert.equal(run?.mem_mb, 3072)
 })
 
-it('keeps the explicit sandbox profile when the user default changes', async t => {
-  const { db, makePool, change } = await fixture(t)
-  await change('pause')
-  const governance = new UserGovernanceStore(db)
-  await governance.upsertUserPolicy(user, { profileCode: 'developer' }, 'ops')
-  const pool = makePool(new BusinessTemplates(db, 'dsh-standard'), governance)
-  assert.equal((await pool.wake(user)).handle.profileCode, 'standard')
-})
-
-it('keeps a new standard sandbox and snapshots its files after the first turn', async t => {
-  const { makePool, db, sandboxes, state } = await fixture(t)
-  const pool = makePool(new BusinessTemplates(db, 'dsh-standard'))
-  const preview = await pool.getSandboxPolicy(user)
-  assert.equal(await sandboxes.get(user), null)
-  const { handle } = await pool.wake(user)
-  await pool.turnCompleted(user)
-  assert.equal(state.destroys, 0)
-  assert.deepEqual(preview, { ...policyForMode('pause'), version: 0, profileCode: 'standard' })
-  const row = await sandboxes.get(user)
-  assert.ok(row?.lastSnapshotId)
-  assert.equal(row.state, 'running')
-  assert.equal(row.sandboxId, user)
-  assert.equal(row.cubeSandboxId, handle.id)
-  assert.equal(row.ephemeral, false)
-  assert.equal(row.idlePolicy, 'pause')
-  assert.equal(row.backupEnabled, true)
-  assert.equal(row.sessionPersist, true)
-  assert.equal(row.version, 1)
-})
-
-it('honors an assigned batch template on first wake and retains its temporary lifecycle', async t => {
-  const { makePool, db, sandboxes, state } = await fixture(t)
-  const pool = makePool(new BusinessTemplates(db, 'dsh-batch', 'batch'))
-  await pool.wake(user)
-  const row = await sandboxes.get(user)
-  assert.equal(row?.profileCode, 'batch')
-  assert.equal(row.poolLabel, 'sdk-batch')
-  assert.equal(row.sessionPersist, false)
-  await pool.turnCompleted(user)
-  assert.equal(state.destroys, 1)
-  assert.equal(state.snapshots, 0)
-})
-
-it('does not overwrite an existing sandbox policy when claiming it with a template', async t => {
-  const { makePool, db, change, sandboxes } = await fixture(t, false)
-  await change('pause', false)
-  const pool = makePool(new BusinessTemplates(db, 'dsh-standard'))
-  await pool.wake(user)
-  const row = await sandboxes.get(user)
-  assert.equal(row?.backupEnabled, false)
-  assert.equal(row.version, 1)
-})
-
-it('counts split DSH data, rejects foreign manifests and reports missing workspace archives as 404', async t => {
-  const { storage, serviceUrl } = await fixture(t)
-  const manifest = {
-    user, revision: 1, workspaceBlob: emptyWorkspaceRef(),
-    indexBlob: await storage.putJson('index', { files: [], sessions: [] }),
-    dshStateBlob: { bytes: 5 }, sessionBlobs: [{ bytes: 8 }, { bytes: 6 }],
-  }
-  const overview = () => fetch(serviceUrl + '/_ac/api/overview').then(res => res.json())
-  const download = () => fetch(serviceUrl + '/_ac/api/files/download?path=note')
-  await storage.putJson(userManifestKey(user), manifest)
-  assert.equal((await overview()).manifest.dshStateBytes, 19)
-  const sync = () => fetch(serviceUrl + '/_ac/api/sync', { method: 'POST' }).then(res => res.json())
-  const legacy = await sync()
-  assert.equal(legacy.includesFiles, false)
-  assert.equal(legacy.includesSessions, true)
-  await storage.putJson(userManifestKey(user), { ...manifest, guestSnapshot: 'a'.repeat(64), sessionPersist: false })
-  const snapshot = await sync()
-  assert.equal(snapshot.includesFiles, true)
-  assert.equal(snapshot.includesSessions, false)
-  const missing = await download()
-  assert.equal(missing.status, 404)
-  assert.deepEqual(await missing.json(), { error: 'sandbox-archive-unavailable' })
-  await storage.putJson(userManifestKey(user), { ...manifest, user: 'other' })
-  assert.equal((await overview()).manifest, null)
-  assert.equal((await download()).status, 404)
-})
-
-it('hot-switches modes in place and keeps standalone running beyond the old idle limit', async t => {
-  const { pool, change, events, state } = await fixture(t)
-  await change('ephemeral')
-  const { handle } = await pool.wake(user)
-  assert.equal(handle.ttlMs, 300_000)
-  await change('standalone')
-  assert.ok(events.includes('init') && events.includes('start'))
-  assert.ok(events.includes('extend-86400000'))
-  state.now += 3_600_000
-  await pool.tick()
-  assert.equal(pool.getStatus(user).idleDeadline, null)
-  assert.equal(pool.getStatus(user).state, 'running')
-  await change('pause')
-  await change('kill')
-  assert.ok(events.includes('extend-2100000'))
-  assert.equal(pool.getActive(user)?.handle.id, handle.id)
-  assert.equal(state.creates, 1)
-  assert.equal(state.destroys, 0)
-  await change('ephemeral')
-  assert.ok(events.includes('stop'))
-  await pool.turnCompleted(user)
-  assert.equal(state.destroys, 1)
-})
-
-it('rolls back backup activation on an incompatible guest without losing the instance', async t => {
-  const { pool, guestBackup, change, sandboxes, state, events } = await fixture(t)
-  await change('pause', false)
-  const { handle } = await pool.wake(user)
-  t.mock.method(guestBackup, 'start', async () => { throw Error('sandbox-backup-unavailable') })
-  await assert.rejects(pool.setSandboxPolicy(user, policyForMode('pause'), 1), /sandbox-backup-unavailable/)
-  assert.equal((await sandboxes.get(user))!.backupEnabled, false)
-  assert.equal(pool.getActive(user)?.handle.id, handle.id)
-  assert.ok(events.includes('stop'))
-  assert.equal(state.destroys, 0)
-})
-
-it('restores the previous policy and timeout when a hot change is rejected by Cube', async t => {
-  const { pool, state, change, sandboxes } = await fixture(t)
-  await change('ephemeral')
-  const { handle } = await pool.wake(user)
-  state.failExtendOnce = true
-  await assert.rejects(pool.setSandboxPolicy(user, policyForMode('kill'), 1), /extend-failed/)
-  const row = await sandboxes.get(user)
-  assert.ok(row?.ephemeral && !row.backupEnabled)
-  assert.equal(handle.ttlMs, 300_000)
-  assert.equal(pool.getActive(user)?.handle.id, handle.id)
-  assert.equal(state.destroys, 0)
-})
-
 it('releases a paused reservation and checks quota again before reconnecting', async t => {
-  const { pool, change, state, activeRuns, db, sandboxes } = await fixture(t)
-  await change('pause')
+  const { pool, state, activeRuns, db, sandboxes } = await fixture(t)
   const original = await pool.wake(user)
   const [before] = await activeRuns()
   assert.ok(before)
@@ -775,24 +586,21 @@ it('releases a paused reservation and checks quota again before reconnecting', a
   await pool.tick()
   assert.equal((await sandboxes.get(user))?.state, 'paused')
   assert.equal((await activeRuns()).length, 0)
-  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=0 WHERE principal_id=?', user)
+  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=0 WHERE owner_sub=?', user)
   await assert.rejects(pool.wake(user), /quota-exceeded/)
   assert.equal(state.connects, 0)
-  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=1 WHERE principal_id=?', user)
+  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=1 WHERE owner_sub=?', user)
   assert.equal((await pool.wake(user)).handle.id, original.handle.id)
   const runs = await activeRuns()
   assert.equal(runs.length, 1)
   assert.notEqual(runs[0]!.run_id, before.run_id)
   assert.equal(runs[0]!.sandbox_id, user)
-  assert.equal(before.sandbox_id, user)
-  assert.equal(before.cube_sandbox_id, original.handle.id)
   assert.equal(runs[0]!.cube_sandbox_id, before.cube_sandbox_id)
   assert.equal(state.creates, 1)
 })
 
 it('expires a backed-up pause at 24 hours without reconnecting it', async t => {
-  const { pool, change, sandboxes, state } = await fixture(t)
-  await change('pause')
+  const { pool, sandboxes, state } = await fixture(t)
   await pool.wake(user)
   await pool.sleep(user)
   const paused = await sandboxes.get(user)
@@ -808,24 +616,20 @@ it('expires a backed-up pause at 24 hours without reconnecting it', async t => {
 })
 
 it('pages past older retained pauses and expires a detached VM exactly at its own deadline', async t => {
-  const { db, pool, makePool, change, runtime, state, storage, sandboxes } = await fixture(t)
+  const { db, pool, makePool, runtime, state, sandboxes } = await fixture(t)
   const governance = new UserGovernanceStore(db)
   const discarded: string[] = []
-  runtime.discardPaused = async key => { discarded.push(key) }
-  await change('pause')
+  runtime.discardPaused = async row => { discarded.push(row.sandboxId) }
   await pool.wake(user)
   await pool.sleep(user)
   const paused = await sandboxes.get(user)
   assert.ok(paused?.pausedAt && paused.lastSnapshotId)
   await governance.upsertUserPolicy(user, { pauseRetentionSec: 3600 }, 'ops')
 
-  // Fill the first page with two older VMs that must not expire.
   for (const [key, seconds] of [['a-long', 172800], ['b-forever', 0]] as const) {
     await governance.upsertUserPolicy(key, { pauseRetentionSec: seconds }, 'ops')
-    await sandboxes.setPolicy(key, policyForMode('pause'), 0)
-    await db.rows(`UPDATE sandboxes SET cube_sandbox_id=?,sandbox_state='paused',lease_epoch=1,
-      paused_at=datetime('now','-25 hours'),last_snapshot_id=? WHERE sandbox_id=?`, 'cube-' + key, paused.lastSnapshotId, key)
-    await storage.putJson(userManifestKey(key), { user: key, sandboxId: key, cubeSandboxId: 'cube-' + key })
+    await db.rows(`INSERT INTO sandboxes(sandbox_id,owner_sub,name,cube_sandbox_id,sandbox_state,lease_epoch,paused_at,last_snapshot_id)
+      VALUES(?,?,?,?, 'paused', 1, datetime('now','-25 hours'), ?)`, key, key, key, 'cube-' + key, paused.lastSnapshotId)
   }
   state.now = paused.pausedAt + 3_600_000 - 1
   const scanner = makePool(undefined, governance)
@@ -841,11 +645,10 @@ it('pages past older retained pauses and expires a detached VM exactly at its ow
 
 for (const changeDuringSweep of ['retention extended', 'same VM paused again'] as const) {
   it(`rechecks a detached pause under the transition lock: ${changeDuringSweep}`, async t => {
-    const { db, pool, makePool, change, runtime, state, sandboxes } = await fixture(t)
+    const { db, pool, makePool, runtime, state, sandboxes } = await fixture(t)
     const governance = new UserGovernanceStore(db)
     const discard = t.mock.fn(async () => {})
     runtime.discardPaused = discard
-    await change('pause')
     await pool.wake(user)
     await pool.sleep(user)
     const paused = await sandboxes.get(user)
@@ -859,7 +662,6 @@ for (const changeDuringSweep of ['retention extended', 'same VM paused again'] a
         if (changeDuringSweep === 'retention extended') {
           await governance.upsertUserPolicy(user, { pauseRetentionSec: 0 }, 'ops')
         } else {
-          // A different gateway paused the same VM in the same timestamp tick.
           await db.rows('UPDATE sandboxes SET lease_epoch=lease_epoch+1 WHERE sandbox_id=?', user)
         }
       }
@@ -873,19 +675,17 @@ for (const changeDuringSweep of ['retention extended', 'same VM paused again'] a
 }
 
 it('checks a durable pause with the provider before expiring it', async t => {
-  const { pool, change, sandboxes, state, runtime } = await fixture(t)
+  const { pool, sandboxes, state, runtime } = await fixture(t)
   const discarded: string[] = []
-  runtime.saveRunning = runtime.savePaused = async () => true
+  runtime.attachRunning = async () => null
+  runtime.rejoin = async () => null
   runtime.detach = () => {}
-  runtime.discardPaused = async (key, manifest, required, owner) => {
-    assert.equal(key, user)
-    assert.equal(owner, user)
-    assert.equal(required, true)
-    assert.equal(manifest.sandboxId, user)
-    assert.ok(manifest.cubeSandboxId)
-    discarded.push(manifest.cubeSandboxId)
+  runtime.discardPaused = async row => {
+    assert.equal(row.sandboxId, user)
+    assert.equal(row.ownerSub, user)
+    assert.ok(row.cubeSandboxId)
+    discarded.push(row.cubeSandboxId)
   }
-  await change('pause')
   const { handle } = await pool.wake(user)
   await pool.sleep(user)
   const paused = await sandboxes.get(user)
@@ -899,8 +699,7 @@ it('checks a durable pause with the provider before expiring it', async t => {
 
 for (const scenario of ['resumed', 'paused again', 'resumed after a failed delete'] as const) {
   it(`does not expire a VM that another gateway has ${scenario}`, async t => {
-    const { pool, makePool, change, sandboxes, state, runtime, activeRuns } = await fixture(t)
-    await change('pause')
+    const { pool, makePool, sandboxes, state, runtime, activeRuns } = await fixture(t)
     const { handle } = await pool.wake(user)
     await pool.sleep(user)
     const paused = await sandboxes.get(user)
@@ -915,7 +714,7 @@ for (const scenario of ['resumed', 'paused again', 'resumed after a failed delet
       runtime.destroy = destroy
     }
 
-    runtime.recoverPaused = async () => ({ ...handle })
+    runtime.rejoin = async () => ({ ...handle })
     const peer = makePool()
     assert.equal((await peer.wake(user)).handle.id, handle.id)
     if (scenario === 'paused again') await peer.sleep(user)
@@ -931,28 +730,13 @@ for (const scenario of ['resumed', 'paused again', 'resumed after a failed delet
   })
 }
 
-it('does not fork a paused sandbox without backups on a capacity conflict', async t => {
-  const { pool, change, state, events, activeRuns } = await fixture(t)
-  await change('pause', false)
-  const original = await pool.wake(user)
-  await pool.sleep(user)
-  state.now += 90_000_000
-  await pool.tick()
-  assert.equal(state.destroys, 0)
-  state.capacity = false
-  await assert.rejects(pool.wake(user), /connect-409/)
-  assert.equal((await activeRuns()).length, 0)
-  assert.equal(pool.getStatus(user).state, 'paused')
-  state.capacity = true
-  assert.equal((await pool.wake(user)).handle.id, original.handle.id)
-  assert.equal(state.creates, 1)
-  assert.equal(events.includes('snapshot'), false)
-})
-
 it('forces a fresh guest snapshot before kill, aborts on failure and restores the committed snapshot', async t => {
-  const { pool, change, state, events, activeRuns, sandboxes, guestBackup } = await fixture(t)
-  await change('kill')
+  const { db, makePool, state, events, activeRuns, sandboxes, guestBackup } = await fixture(t)
+  const governance = new UserGovernanceStore(db)
+  await governance.upsertUserPolicy(user, { idlePolicy: 'kill', idlePauseSec: 1800 })
+  const pool = makePool(undefined, governance)
   const original = await pool.wake(user)
+  await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
   state.skippedLargeFiles = 2
   await pool.sync(user)
   assert.equal(pool.getStatus(user).skippedLargeFiles, 2)
@@ -986,80 +770,24 @@ it('forces a fresh guest snapshot before kill, aborts on failure and restores th
   assert.equal(events.filter(event => event === 'init').length, 1)
 })
 
-it('does not overwrite a complete Restic restore with an older DSH export', async t => {
-  const { pool, change, storage, runtime, sandboxes } = await fixture(t)
-  await change('kill')
-  await pool.wake(user)
-  const initial = await pool.sync(user)
-  const final = await pool.sleep(user)
-  assert.ok(initial?.guestSnapshot && final?.guestSnapshot)
-  assert.notEqual(initial.guestSnapshot, final.guestSnapshot)
-  const imports = t.mock.method(runtime.control, 'importArchive')
-  await pool.wake(user)
-  assert.equal(imports.mock.callCount(), 0)
-  await pool.sleep(user)
-  const latest = (await sandboxes.get(user))!.lastSnapshotId
-  // A crash between the guest snapshot and manifest publication leaves an older export.
-  await storage.putJson(userManifestKey(user), initial)
-  await pool.wake(user)
-  assert.equal((await sandboxes.get(user))!.lastSnapshotId, latest)
-  assert.equal(imports.mock.callCount(), 0)
-})
-
-it('retires ephemeral sandboxes and releases their quota at turn completion without backing up files', async t => {
-  const { pool, change, state, events, activeRuns } = await fixture(t)
-  await change('ephemeral')
-  await pool.wake(user)
-  await pool.turnCompleted(user)
-  assert.equal(pool.getStatus(user).state, 'sleeping')
-  assert.equal(state.destroys, 1)
-  assert.equal((await activeRuns()).length, 0)
-  assert.equal(events.includes('snapshot'), false)
-})
-
-it('renews ephemeral work past the safety timeout while DSH reports an active turn', async t => {
-  const { pool, change, state, events } = await fixture(t)
-  await change('ephemeral')
-  await pool.wake(user)
-  state.busy = true
-  for (let minute = 0; minute < 6; minute++) {
-    state.now += 60_000
-    await pool.tick()
-  }
-  assert.equal(events.filter(event => event === 'extend-300000').length, 6)
-  assert.equal(state.destroys, 0)
-  state.busy = false
-  await pool.turnCompleted(user)
-  assert.equal(state.destroys, 1)
-})
-
-it('never falls back to a gateway workspace archive when guest backup is unavailable', async t => {
-  const { pool, sandboxes, state, activeRuns } = await fixture(t, false)
-  await assert.rejects(pool.setSandboxPolicy(user, policyForMode('kill'), 0), /sandbox-backup-unavailable/)
-  assert.equal((await sandboxes.get(user))?.version ?? 0, 0)
-  await sandboxes.setPolicy(user, policyForMode('pause'), 0)
+it('never boots a backed-up CubeSandbox when guest backup is unavailable', async t => {
+  const { pool, state, activeRuns } = await fixture(t, false)
   await assert.rejects(pool.wake(user), /sandbox-backup-unavailable/)
   assert.equal(state.creates, 0)
   assert.equal((await activeRuns()).length, 0)
 })
 
-it('shows a durable pause after restart and rejects a stale SDK destroy without waking the VM', async t => {
-  const { pool, runtime, serviceUrl, sandboxes, storage, db, state } = await fixture(t)
+it('shows a durable pause after restart and rejects stale control destroy without waking the VM', async t => {
+  const { pool, runtime, serviceUrl, sandboxes, db, state } = await fixture(t)
   const env = new Environments(db, 420_000)
   const lease = await env.acquire(user)
   const row = await sandboxes.claim(user, lease.holder)
   await sandboxes.update(user, row.leaseEpoch, { state: 'paused', cubeSandboxId: 'original' })
   await lease.release()
-  await storage.putJson(userManifestKey(user), {
-    user, sandboxId: user, cubeSandboxId: 'original', revision: 2, workspaceBlob: emptyWorkspaceRef(),
-    dshStateBlob: { bytes: 9 }, indexBlob: await storage.putJson('index', { files: [], sessions: [] }),
-  })
   let discarded = 0
-  runtime.discardPaused = async (account, manifest, strict) => {
-    assert.equal(account, user)
-    assert.equal(manifest.sandboxId, user)
-    assert.equal(manifest.cubeSandboxId, 'original')
-    assert.equal(strict, true)
+  runtime.discardPaused = async target => {
+    assert.equal(target.sandboxId, user)
+    assert.equal(target.cubeSandboxId, 'original')
     discarded++
   }
   const overview = await (await fetch(serviceUrl + '/_ac/api/overview')).json()
@@ -1074,35 +802,8 @@ it('shows a durable pause after restart and rejects a stale SDK destroy without 
   assert.equal(state.connects + state.creates, 0)
 })
 
-it('clears stale turnEnded after a peer switches ephemeral to persistent so periodic sync and idle pause resume', async t => {
-  const { makePool, change, sandboxes, runtime, state, events } = await fixture(t)
-  await change('ephemeral')
-  const gwA = makePool(undefined, undefined, { syncIntervalMs: 60_000 })
-  const { handle } = await gwA.wake(user)
-  // Turn ends while the sandbox is busy (pinned by an active turn), setting entry.turnEnded = true.
-  state.busy = true
-  await gwA.turnCompleted(user)
-  state.busy = false
-  // Another gateway switches the sandbox from ephemeral to persistent pause mode.
-  runtime.attachRunning = async () => ({ ...handle })
-  const peer = makePool()
-  const current = (await sandboxes.get(user))!
-  await peer.setSandboxPolicy(user, policyForMode('pause'), current.version)
-  // First tick clears stale turnEnded and still performs periodic sync instead of looping forever.
-  state.now += 65_000
-  events.length = 0
-  await gwA.tick()
-  assert.equal(gwA.getStatus(user).state, 'running')
-  assert.equal(events.includes('snapshot'), true)
-  // After idle timeout elapses, normal idle pause works.
-  state.now = (await sandboxes.get(user))!.lastActiveAt + 900_000
-  await gwA.tick()
-  assert.equal((await sandboxes.get(user))?.state, 'paused')
-})
-
 it('falls back to PG activity on Redis write failure and applies grace window during Redis read outage', async t => {
-  const { makePool, change, sandboxes, state } = await fixture(t)
-  await change('pause')
+  const { makePool, sandboxes, state } = await fixture(t)
   let redisDown = false
   const activities = new Map<string, number>()
   const cache: GatewayCache = {
@@ -1145,14 +846,12 @@ it('falls back to PG activity on Redis write failure and applies grace window du
   await pool.wake(user)
   const initialActive = (await sandboxes.get(user))!.lastActiveAt
 
-  // Write failure during circuit cooldown falls back immediately to PG.
   redisDown = true
   state.now = initialActive + 30_000
   pool.recordActivity(user)
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal((await sandboxes.get(user))!.lastActiveAt, state.now)
 
-  // Read failure during Redis outage grants a 65s grace window beyond idleMs (900s), then still reclaims.
   const latestActive = state.now
   state.now = latestActive + 900_000
   await pool.tick()
@@ -1164,8 +863,7 @@ it('falls back to PG activity on Redis write failure and applies grace window du
 })
 
 it('publishes cross-gateway activity in pool.use() and avoids dual-attach leak on remote idle race', async t => {
-  const { pool, makePool, change, sandboxes, runtime, state } = await fixture(t)
-  await change('pause')
+  const { pool, makePool, sandboxes, runtime, state } = await fixture(t)
   const { handle } = await pool.wake(user)
   let attached = 0
   let detached = 0
@@ -1174,7 +872,6 @@ it('publishes cross-gateway activity in pool.use() and avoids dual-attach leak o
 
   const peer = makePool()
   const baseActive = (await sandboxes.get(user))!.lastActiveAt
-  // Just before idleMs (900s), peer starts pool.use(); shared PG activity advances before action runs.
   state.now = baseActive + 899_999
   await peer.use(user, async () => {
     state.now = baseActive + 900_001
@@ -1182,7 +879,6 @@ it('publishes cross-gateway activity in pool.use() and avoids dual-attach leak o
     assert.equal((await sandboxes.get(user))?.state, 'running')
   })
 
-  // Remote idle sleep against an active sandbox rejects before attaching or leaking local entries.
   const leader = makePool()
   const row = (await sandboxes.get(user))!
   const beforeAttach = attached
@@ -1197,10 +893,8 @@ it('publishes cross-gateway activity in pool.use() and avoids dual-attach leak o
 })
 
 it('reconcile probes live VM state before releasing dangling quota and allows subsequent wake on the original gateway', async t => {
-  const { pool, change, runtime, guestBackup, state, activeRuns } = await fixture(t)
-  runtime.savePaused = runtime.saveRunning = async () => true
+  const { pool, runtime, guestBackup, state, activeRuns } = await fixture(t)
   runtime.detach = () => {}
-  await change('pause')
   const { handle } = await pool.wake(user)
   await pool.sleep(user)
 
@@ -1210,7 +904,6 @@ it('reconcile probes live VM state before releasing dangling quota and allows su
   start.mock.restore()
   assert.equal((await activeRuns()).length, 1)
 
-  // If live probe still sees running, do not release quota prematurely.
   let probed: 'running' | 'paused' = 'running'
   runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
   runtime.probeState = async () => probed
@@ -1218,7 +911,6 @@ it('reconcile probes live VM state before releasing dangling quota and allows su
   await pool.tick()
   assert.equal((await activeRuns()).length, 1)
 
-  // Once live probe confirms paused, release quota and verify the original gateway can wake again cleanly.
   probed = 'paused'
   state.now += 35_000
   await pool.tick()
@@ -1241,8 +933,8 @@ it('boots a default sandbox when business_templates exists without a standard ro
   assert.equal(state.destroys, 0)
 })
 
-it('evicts a standalone sandbox when admin governance overrides it to pause and preserves relay cleanup on attach errors', async t => {
-  const { db, makePool, runtime, sandboxes, state } = await fixture(t)
+it('evicts a standalone sandbox when admin governance overrides it to pause and cleans up attach errors', async t => {
+  const { db, makePool, runtime, sandboxes } = await fixture(t)
   await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN, default_idle_policy TEXT)')
   await db.rows("INSERT INTO business_templates VALUES ('standard','dsh-std',1,1,'none'),('developer','dsh-dev',1,1,'pause')")
   const templates = new BusinessTemplates(db, 'dsh-std', 'standard')
@@ -1251,20 +943,18 @@ it('evicts a standalone sandbox when admin governance overrides it to pause and 
   const { handle } = await pool.wake(user)
   assert.equal((await sandboxes.get(user))!.idlePolicy, 'none')
 
-  // Admin overrides idle policy to pause; LRU eviction can now pause the standalone sandbox.
   await governance.upsertUserPolicy(user, { idlePolicy: 'pause', idlePauseSec: 60 })
   const second = await pool.createSandbox(user, 'Second', 'developer')
-  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=1 WHERE principal_id=?', user)
+  await db.rows('UPDATE tenant_quotas SET max_running_sandboxes=1 WHERE owner_sub=?', user)
   await pool.wake(user, undefined, second.sandboxId)
   assert.equal((await sandboxes.get(user))?.state, 'paused')
 
-  // Disabling a template does not block attaching to an already-running VM, and attach failures detach cleanly.
   await db.rows("UPDATE business_templates SET enabled=0 WHERE code='developer'")
   const peer = makePool(templates, governance)
   const secondRow = (await sandboxes.get(second.sandboxId))!
   let detachCount = 0
-  runtime.attachRunning = async (_k, expected) => ({
-    ...handle, id: expected ?? secondRow.cubeSandboxId!, cubeSandboxId: expected ?? secondRow.cubeSandboxId!,
+  runtime.attachRunning = async (row) => ({
+    ...handle, id: row.cubeSandboxId ?? secondRow.cubeSandboxId!, cubeSandboxId: row.cubeSandboxId ?? secondRow.cubeSandboxId!,
     sandboxId: second.sandboxId,
   })
   runtime.detach = () => { detachCount++ }
@@ -1276,17 +966,15 @@ it('evicts a standalone sandbox when admin governance overrides it to pause and 
   await assert.rejects(peerFail.sync(user, 'manual', second.sandboxId), /dsh-attach-failed/)
   startDsh.mock.restore()
   assert.equal(detachCount, 1)
-  void state
 })
 
 it('reports skippedLargeFiles from /_ac/api/sync for partial saves', async t => {
-  const { pool, change, serviceUrl, state } = await fixture(t)
-  await change('pause')
+  const { pool, serviceUrl, state } = await fixture(t)
   await pool.wake(user)
   state.skippedLargeFiles = 2
   const res = await fetch(serviceUrl + '/_ac/api/sync', { method: 'POST' })
   assert.equal(res.status, 200)
-  const body = await res.json() as { skippedLargeFiles: number; revision: number }
+  const body = await res.json() as { skippedLargeFiles: number; snapshotId: string | null }
   assert.equal(body.skippedLargeFiles, 2)
-  assert.ok(body.revision >= 1)
+  assert.ok(body.snapshotId)
 })

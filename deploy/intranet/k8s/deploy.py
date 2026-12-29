@@ -48,7 +48,6 @@ def read_site(file):
     require(re.fullmatch(r"tpl-[a-zA-Z0-9-]+", template) or (
         re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", template) and not template.startswith(("snap-", "tpl-"))
     ), "CUBE_TEMPLATE 应为已有 tpl- 模板 ID 或合法别名，详见 template/README.md")
-    require(0 < int(site.get("ARES_MAX_ARCHIVE_BYTES","104857600")) <= 2147483647, "归档上限必须是有效的正整数字节数")
     require(re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?",site["NS"]), "命名空间无效")
     net = ipaddress.IPv4Network(site["SANDBOX_CIDR"])
     require(16 <= net.prefixlen <= 24, "SANDBOX_CIDR 需为 /16 到 /24")
@@ -194,13 +193,10 @@ def gateway():
     app["readinessProbe"]["httpGet"]["path"]="/_ac/ready"
     app["volumeMounts"]=[{"name":"store","mountPath":"/srv/data"}]
     env={e["name"]:e for e in app["env"] if e["name"] not in ("MINIMAX_CN_API_KEY","MINIMAX_CN_BASE_URL","DEEPSEEK_API_KEY","DEEPSEEK_BASE_URL")}
-    # The lab asset manifest may not match a site-provided DSH plugin bundle.
-    env["ARES_WEB_ASSETS"]={"name":"ARES_WEB_ASSETS","value":""}
     for key,value in {"S3_BUCKET":"aresclaw-archives","S3_PREFIX":"aresclaw/v1/","S3_ACCESS_KEY":"ac-archives",
                       "CUBE_TEMPLATE":S.get("CUBE_TEMPLATE","ac-dsh-warm"),
                       "ARES_DSH_PLUGIN_MODE":"1","CUBE_ALLOW_OUT":S.get("DSH_ALLOW_OUT",""),
                       "ARES_BUSINESS_TEMPLATE_CODE":S.get("BUSINESS_TEMPLATE_CODE",""),
-                      "ARES_MAX_ARCHIVE_BYTES":S.get("ARES_MAX_ARCHIVE_BYTES","104857600"),
                       "ARES_PUBLIC_ORIGIN":S["PUBLIC_ORIGIN"]}.items():
         env[key]={"name":key,"value":value}
     env["S3_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["name"]="ac-archives"
@@ -280,7 +276,7 @@ def control():
 def login():
     # Never invent an account or replace operator-managed credentials.
     if not existing("secret","ac-gateway-state"):
-        query="SELECT EXISTS(SELECT FROM ac_paused_sandboxes) OR EXISTS(SELECT FROM ac_sandbox_keys WHERE envd_token LIKE 'v1:%')"
+        query="SELECT EXISTS(SELECT FROM sandboxes WHERE envd_token_enc LIKE 'v1:%') OR EXISTS(SELECT FROM ac_web_sessions WHERE oauth_enc LIKE 'v1:%')"
         used=kubectl("exec","ac-pg-0","-c","postgres","--","psql","-XAt","-U","aresclaw","-d","aresclaw","-c",query,capture=True)
         require(used.strip()=="f","请从内网备份还原原有 ac-gateway-state，已有加密状态不能直接更换密钥。")
         kubectl("create","-f","-",data=json.dumps(secret("ac-gateway-state",{"key":secrets.token_hex(32)})))

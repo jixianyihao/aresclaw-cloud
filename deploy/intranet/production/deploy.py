@@ -44,8 +44,6 @@ def read_site(path, online):
         s.setdefault("oauthUserClaim", "")
         s.setdefault("adminToken", False)
         s.setdefault("logLevel", "info")
-        s.setdefault("workspaceDomain", "")
-        s.setdefault("cookieDomain", "")
     need(isinstance(s, dict) and s.keys() == example.keys(), "请按 site.example.yaml 核对配置项")
     for k, v in s.items():
         need(type(v) is type(example[k]) and (isinstance(v, bool) or k == "pullSecret"
@@ -57,22 +55,11 @@ def read_site(path, online):
     if s["oauthUserClaim"]:
         need(s["oauth"], "oauthUserClaim 仅在 oauth: true 时生效")
         need(re.fullmatch(r"[a-zA-Z0-9_.:-]{1,64}", s["oauthUserClaim"]), "oauthUserClaim 格式错误")
-    for k in ("namespace", "ingressNamespace", "ingressClass", "interactiveTemplate", "batchTemplate"):
+    for k in ("namespace", "ingressNamespace", "ingressClass", "interactiveTemplate"):
         need(re.fullmatch(DNS, s[k]), "名称格式错误 " + k)
     for k in ("clusterDomain", "sandboxDomain", "publicHost", "resticHost", "postgresHost"):
         need(re.fullmatch(HOST, s[k]), "主机名格式错误 " + k)
-    workspace, portal = s["workspaceDomain"], s["publicHost"]
-    if workspace:
-        need(re.fullmatch(HOST, workspace) and portal != workspace and not portal.endswith("." + workspace),
-             "门户不得使用沙盒域名或其子域")
-        need(re.fullmatch(rf"\.?{HOST}", s["cookieDomain"]), "启用沙盒子域时请设置 cookieDomain")
-        cookie = s["cookieDomain"].lstrip(".")
-        need(all(host == cookie or host.endswith("." + cookie) for host in (portal, workspace)),
-             "Cookie 域必须同时覆盖门户和沙盒")
-    else:
-        need(not s["cookieDomain"], "Cookie 域需配合 workspaceDomain 使用")
     need(s["publicHost"] != s["resticHost"], "请将网站和备份代理分开")
-    need(s["interactiveTemplate"] != s["batchTemplate"], "双池模板不能相同")
     need(re.fullmatch(rf"{HOST}(?::[0-9]+)?(?:/[a-z0-9._-]+)+", s["registry"])
          and "." in s["registry"].split("/")[0], "内网仓库请填 FQDN[:端口]/项目")
     need(re.fullmatch(r"[\w.-]{1,128}", s["gatewayTag"]) and s["gatewayTag"] != "latest", "需要固定镜像版本")
@@ -88,7 +75,6 @@ def read_site(path, online):
             need(not any(net.overlaps(other) for other in networks), "来源网段重叠")
             networks.append(net)
     need(0 < s["postgresPort"] < 65536, "PG 端口无效")
-    need(s["runConcurrency"] > 0, "每副本任务并发须为正整数")
     sentinels = s["sentinels"]
     need(len(sentinels) >= 3 and len(set(sentinels)) == len(sentinels)
          and all(re.fullmatch(rf"{HOST}:\d+", a) and 0 < int(a.split(":")[1]) < 65536 for a in sentinels),

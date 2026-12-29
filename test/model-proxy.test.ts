@@ -1,13 +1,10 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash, createHmac } from 'node:crypto'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { once } from 'node:events'
-import { openDatabase, SandboxKeys } from '../src/agent/db.js'
-import { SecretBox } from '../src/auth/seal.js'
 import { loadHostDshCredentials } from '../src/auth/host-credentials.js'
 import { ModelProxy } from '../src/proxy/model-proxy.js'
 
@@ -49,11 +46,8 @@ describe('loadHostDshCredentials', () => {
 
 describe('ModelProxy multi-provider routing', () => {
   it('keeps M4 available after the issuing gateway exits and rejects revoked VM credentials', async t => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-m4-'))
-    const db = await openDatabase(dir)
-    const cubeKeys = new SandboxKeys(db, new SecretBox('ac'.repeat(32)))
     const cubeSandboxId = 'cube-vm-1'
-    await cubeKeys.record({ sandboxId: 'sb-demo', provider: 'cubesandbox', cubeSandboxId, account: 'alice', envdToken: 'fixture' })
+    let activeKey: { ownerSub: string; envdToken: string } | null = { ownerSub: 'alice', envdToken: 'fixture' }
     const calls: string[] = []
     const upstream = http.createServer((req, res) => {
       calls.push(req.headers.authorization ?? '')
@@ -68,12 +62,13 @@ describe('ModelProxy multi-provider routing', () => {
     const token = gateway.issueToken('alice', cubeSandboxId, 'fixture')
     const wrong = gateway.issueToken('bob', cubeSandboxId, 'fixture')
     gateway.revokeSandbox(cubeSandboxId)
-    const relay = new ModelProxy({ providers, cubeKeys })
+    const relay = new ModelProxy({
+      providers,
+      resolveCubeKey: async (id) => (id === cubeSandboxId ? activeKey : null),
+    })
     t.after(async () => {
       await relay.stop()
       upstream.close()
-      await db.close()
-      await fs.rm(dir, { recursive: true, force: true })
     })
     await relay.start()
     const send = async (credential: string) => {
@@ -85,7 +80,7 @@ describe('ModelProxy multi-provider routing', () => {
     }
     assert.equal(await send(wrong), 401)
     assert.equal(await send(token), 200)
-    await cubeKeys.revoke(cubeSandboxId)
+    activeKey = null
     assert.equal(await send(token), 401)
     assert.deepEqual(calls, ['Bearer model-key'])
   })

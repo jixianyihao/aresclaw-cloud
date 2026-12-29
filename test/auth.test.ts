@@ -1,13 +1,12 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { AccountStore, hashPasswordScrypt, validUsername } from '../src/auth/accounts.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { isSandboxOriginAllowed } from '../src/server/sandbox-route.js'
 
 describe('AccountStore', () => {
-  it('validates usernames and verifies scrypt & legacy sha256 verifiers', () => {
+  it('validates usernames and verifies scrypt verifiers only', () => {
     assert.equal(validUsername('demo1'), true)
     assert.equal(validUsername('alice.smith-01'), true)
     assert.equal(validUsername('../root'), false)
@@ -15,14 +14,11 @@ describe('AccountStore', () => {
 
     const store = new AccountStore()
     store.add('alice', hashPasswordScrypt('s3cr3t-pass'))
-    const legacyDigest = createHash('sha256').update('legacy-pass').digest('hex')
-    store.add('bob', legacyDigest)
 
     assert.equal(store.verify('alice', 's3cr3t-pass'), true)
     assert.equal(store.verify('alice', 'wrong'), false)
-    assert.equal(store.verify('bob', 'legacy-pass'), true)
-    assert.equal(store.verify('bob', 'wrong'), false)
     assert.equal(store.verify('missing', 'anything'), false)
+    assert.throws(() => store.add('bob', 'legacy-sha256-digest'), /Unsupported/)
   })
 })
 
@@ -37,25 +33,24 @@ describe('SessionStore', () => {
     assert.equal(store.isRateLimited('10.0.0.5'), false)
   })
 
-  it('aggregates multi-device epoch until all sessions expire or revoke', () => {
+  it('tracks multi-device sessions until all sessions expire or revoke', async () => {
     let now = 10_000
     const store = new SessionStore({ ttlMs: 60_000, cookieSecure: true, clock: () => now })
     assert.equal(store.cookieName, '__Host-acaccess')
 
-    const s1 = store.create('demo1')
-    const s2 = store.create('demo1')
-    assert.equal(s1.epoch, s2.epoch)
+    const s1 = await store.create('demo1')
+    const s2 = await store.create('demo1')
+    assert.notEqual(s1.token, s2.token)
     assert.equal(store.getUserState('demo1').activeCount, 2)
 
-    store.revoke(s1.token)
+    await store.revoke(s1.token)
     assert.equal(store.getUserState('demo1').activeCount, 1)
-    assert.equal(store.getUserState('demo1').epoch, s2.epoch)
 
     now += 20_000
     store.touch('demo1')
     assert.equal(store.getUserState('demo1').lastActiveAt, now)
 
-    store.revoke(s2.token)
+    await store.revoke(s2.token)
     assert.equal(store.getUserState('demo1').activeCount, 0)
   })
 

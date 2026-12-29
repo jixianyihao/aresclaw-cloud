@@ -30,7 +30,6 @@ spec:
             - {name: ARES_MODE, value: cubesandbox}
             - {name: CUBE_TEMPLATE, value: ac-dsh-warm}
             - {name: CUBE_WARM_STANDBY, value: '1'}
-            - {name: ARES_WEB_ASSETS, value: /srv/app/current/web-assets}
             - {name: ARES_HOST, value: 0.0.0.0}
             - {name: ARES_PUBLIC_ORIGIN, value: 'http://127.0.0.1:14318'}
             # Omit ac-web-oauth to keep password login. Configure all four required keys together.

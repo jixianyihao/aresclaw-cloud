@@ -18,7 +18,7 @@ import { createResticProxy } from '../src/backup-proxy/proxy.js'
 import { issueResticRepository, resticSigningKey, type ResticScope } from '../src/backup-proxy/ticket.js'
 
 const env = { ARES_RESTIC_PROXY_URL: 'https://proxy.test:8443', ARES_RESTIC_SIGNING_KEY: '12'.repeat(32) }
-const root = 'restic/v1/users/alice/workspaces/alice/'
+const root = 'restic/v1/users/alice/sandboxes/alice/'
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const config = 'encrypted configuration'
 const key = 'encrypted secret'
@@ -172,36 +172,31 @@ test('every request binds epoch, owner, sandbox, scope and enabled flag', async 
   assert.equal((await call('backup', 'GET', 'config')).status, 403)
 })
 
-test('existing Restic tickets and renewed grants target the same named sandbox only', async t => {
+test('named sandbox Restic tickets target only that sandbox and reject unknown claims', async t => {
   const { call, db, objects, initialized, row } = await fixture(t)
   initialized()
-  db.exec("INSERT INTO sandboxes VALUES ('ws-old','alice','7',TRUE,TRUE,NULL,NULL)")
-  const prefix = 'restic/v1/users/alice/workspaces/ws-old/'
+  db.exec("INSERT INTO sandboxes VALUES ('sb-extra','alice','7',TRUE,TRUE,NULL,NULL)")
+  const prefix = 'restic/v1/users/alice/sandboxes/sb-extra/'
   objects.set(prefix + 'config', Buffer.from('existing repository'))
-  const sign = async (claims: Record<string, string>) => {
-    const token = await new SignJWT({ epoch: '7', scope: 'backup', ...claims })
-      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-      .setIssuer('aresclaw-gateway').setAudience('aresclaw-restic-proxy').setSubject('alice')
-      .setIssuedAt().setExpirationTime('5m').sign(resticSigningKey(env))
-    return { authorization: 'Basic ' + Buffer.from('epoch-7:' + token).toString('base64') }
-  }
-  const old = await sign({ ws: 'ws-old' })
-  const repository = await issueResticRepository('alice', 7, 'backup', env, 'ws-old')
+  const repository = await issueResticRepository('alice', 7, 'backup', env, 'sb-extra')
   const url = new URL(repository.slice(5))
-  assert.equal(url.pathname, '/ws-old/')
-  assert.equal(decodeJwt(url.password).sandbox_id, 'ws-old')
-  const renewed = { authorization: 'Basic ' + Buffer.from(url.username + ':' + url.password).toString('base64') }
-  for (const headers of [old, renewed]) {
-    assert.equal((await call('backup', 'GET', '/ws-old/config', '', headers)).content, 'existing repository')
-    assert.equal((await call('backup', 'GET', '/alice/config', '', headers)).status, 403)
-  }
-  const ambiguous = await sign({ ws: 'ws-old', sandbox_id: 'alice' })
-  assert.equal((await call('backup', 'GET', '/alice/config', '', ambiguous)).status, 401)
-  assert.equal((await call('backup', 'POST', '/ws-old/' + snapshotPath, snapshot, renewed)).status, 200)
+  assert.equal(url.pathname, '/sb-extra/')
+  assert.equal(decodeJwt(url.password).sandbox_id, 'sb-extra')
+  const headers = { authorization: 'Basic ' + Buffer.from(url.username + ':' + url.password).toString('base64') }
+  assert.equal((await call('backup', 'GET', '/sb-extra/config', '', headers)).content, 'existing repository')
+  assert.equal((await call('backup', 'GET', '/alice/config', '', headers)).status, 403)
+  assert.equal((await call('backup', 'POST', '/sb-extra/' + snapshotPath, snapshot, headers)).status, 200)
   assert.equal(objects.get(prefix + snapshotPath)?.toString(), snapshot)
-  assert.equal((await call('backup', 'POST', '/ws-old/commit/' + hash(snapshot), '', renewed)).status, 200)
-  assert.equal(db.prepare("SELECT last_snapshot_id FROM sandboxes WHERE sandbox_id='ws-old'").get()?.last_snapshot_id, hash(snapshot))
+  assert.equal((await call('backup', 'POST', '/sb-extra/commit/' + hash(snapshot), '', headers)).status, 200)
+  assert.equal(db.prepare("SELECT last_snapshot_id FROM sandboxes WHERE sandbox_id='sb-extra'").get()?.last_snapshot_id, hash(snapshot))
   assert.equal(row().last_snapshot_id, null)
+  const forged = await new SignJWT({ epoch: '7', scope: 'backup', sandbox_id: '../alice' })
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+    .setIssuer('aresclaw-gateway').setAudience('aresclaw-restic-proxy').setSubject('alice')
+    .setIssuedAt().setExpirationTime('5m').sign(resticSigningKey(env))
+  assert.equal((await call('backup', 'GET', '/alice/config', '', {
+    authorization: 'Basic ' + Buffer.from('epoch-7:' + forged).toString('base64'),
+  })).status, 401)
 })
 
 for (const first of ['keys', 'config']) {

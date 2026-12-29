@@ -129,21 +129,16 @@ def app(site, name):
             RESTIC_PASSWORD=ref("ac-restic-repository", "password"),
             ARES_RESTORE_CONCURRENCY="12", ARES_RENEW_INTERVAL_MS="60000",
             ARES_SYNC_INTERVAL_MS="45000", ARES_SANDBOX_TTL_MS="360000",
-            ARES_RUN_CONCURRENCY=str(site["runConcurrency"]),
             ARES_BUSINESS_TEMPLATE_CODE=site["businessTemplateCode"],
             ARES_ACCOUNT_TEMPLATES=json.dumps(site["accountTemplates"], separators=(",", ":")),
             CUBE_API_URL="http://ac-cube-api:3000", CUBE_PROXY_URL="http://ac-cube-proxy",
             CUBE_SANDBOX_DOMAIN=site["sandboxDomain"],
             CUBE_API_KEY=ref("cube-api-key", "key"), CUBE_TEMPLATE=site["interactiveTemplate"],
-            CUBE_BATCH_TEMPLATE=site["batchTemplate"], CUBE_ALLOW_OUT=",".join(dict.fromkeys(allow)))
+            CUBE_ALLOW_OUT=",".join(dict.fromkeys(allow)))
         if s3_presign:
             env["ARES_S3_PRESIGN_ENDPOINT"] = site.get("s3PresignEndpoint") or site["s3Endpoint"]
         if site.get("s3Checksums"):
             env["ARES_S3_CHECKSUMS"] = site["s3Checksums"]
-        if site.get("workspaceDomain"):
-            env["ARES_WORKSPACE_DOMAIN"] = site["workspaceDomain"]
-        if site.get("cookieDomain"):
-            env["ARES_COOKIE_DOMAIN"] = site["cookieDomain"]
         if site["oauth"]:
             dynamic_claim = bool(site.get("oauthUserClaim"))
             if dynamic_claim:
@@ -153,12 +148,6 @@ def app(site, name):
                 if key == "scope" or (key == "users" and dynamic_claim):
                     src["secretKeyRef"]["optional"] = True
                 env["ARES_WEB_OAUTH_" + key.upper().replace("-", "_")] = src
-        if site["sdkClients"]:
-            env["ARES_AGENT_CLIENTS"] = ref("ac-sdk-clients", "clients")
-            for key in ("issuer", "audience", "jwks-url"):
-                src = ref("ac-sdk-clients", key)
-                src["secretKeyRef"]["optional"] = True
-                env["ARES_OAUTH_" + key.upper().replace("-", "_")] = src
     else:
         env.update(ARES_RESTIC_PROXY_PORT=str(port))
 
@@ -204,8 +193,7 @@ def app(site, name):
 
 def web(site):
     host = site["publicHost"]
-    ws_domain = site.get("workspaceDomain") or ""
-    hosts = [host, "*." + ws_domain] if ws_domain else [host]
+    hosts = [host]
     rules = [{"host": h, "http": {"paths": [{"path": "/", "pathType": "Prefix",
         "backend": {"service": {"name": GW, "port": {"number": 4318}}}}]}} for h in hosts]
     ingress = resource(site, "Ingress", GW, {

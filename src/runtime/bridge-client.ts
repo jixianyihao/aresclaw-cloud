@@ -1,4 +1,4 @@
-import type { SandboxHandle } from './types.js'
+import type { GuestControl, SandboxHandle } from './types.js'
 
 export interface BridgeReadyResponse {
   ready: boolean
@@ -12,20 +12,11 @@ export interface BridgeReadyResponse {
   stderrTail: string
 }
 
-export interface BridgeFingerprintResponse {
-  fingerprint: string
-  workEntries: number
-  dshEntries: number
-}
-
 function authHeaders(handle: SandboxHandle, extra: Record<string, string> = {}): Record<string, string> {
-  return {
-    'x-ares-token': handle.serviceToken,
-    ...extra,
-  }
+  return { 'x-ares-token': handle.serviceToken, ...extra }
 }
 
-export class BridgeClient {
+export class BridgeClient implements GuestControl {
   private url(handle: SandboxHandle, route: string): string {
     return handle.serviceUrl.replace(/\/+$/, '') + route
   }
@@ -51,10 +42,7 @@ export class BridgeClient {
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     })
-    if (!startRes.ok) {
-      throw new Error(`Bridge start-dsh failed (${startRes.status})`)
-    }
-    // Prebuilt guests answer with readiness directly. Older guests acknowledge the spawn only.
+    if (!startRes.ok) throw new Error(`Bridge start-dsh failed (${startRes.status})`)
     const started = await startRes.json() as BridgeReadyResponse | { started: boolean }
     if ('ready' in started && started.ready && started.launchPath) return started
     const deadline = Date.now() + timeoutMs
@@ -78,52 +66,6 @@ export class BridgeClient {
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (!res.ok) throw new Error(`Bridge stop-dsh failed (${res.status})`)
-    await res.arrayBuffer()
-  }
-
-  async fingerprint(handle: SandboxHandle, timeoutMs = 15_000): Promise<BridgeFingerprintResponse> {
-    const res = await fetch(this.url(handle, '/_bridge/fingerprint'), {
-      method: 'GET',
-      headers: authHeaders(handle),
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!res.ok) throw new Error(`Bridge fingerprint failed (${res.status})`)
-    return (await res.json()) as BridgeFingerprintResponse
-  }
-
-  async exportArchive(handle: SandboxHandle, target: 'workspace' | 'dsh-state', timeoutMs = 60_000): Promise<Buffer> {
-    const res = await fetch(this.url(handle, `/_bridge/export/${target}`), {
-      method: 'GET',
-      headers: authHeaders(handle),
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!res.ok) throw new Error(`Bridge export ${target} failed (${res.status})`)
-    return Buffer.from(await res.arrayBuffer())
-  }
-
-  async importArchive(
-    handle: SandboxHandle,
-    target: 'workspace' | 'dsh-state',
-    archive: Buffer,
-    clean = true,
-    timeoutMs = 60_000,
-  ): Promise<void> {
-    const suffix = clean ? '?clean=1' : ''
-    const res = await fetch(this.url(handle, `/_bridge/import/${target}${suffix}`), {
-      method: 'POST',
-      headers: authHeaders(handle, {
-        'content-type': 'application/zstd',
-      }),
-      body: new Uint8Array(archive),
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '')
-      throw new Error(`Bridge import ${target} failed (${res.status}): ${detail.slice(0, 200)}`)
-    }
     await res.arrayBuffer()
   }
 }

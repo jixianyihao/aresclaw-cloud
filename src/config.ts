@@ -46,8 +46,6 @@ export interface AppConfig {
   host: string
   port: number
   publicOrigin?: string
-  workspaceDomain?: string
-  cookieDomain?: string
   tlsCertPath?: string
   tlsKeyPath?: string
   storageMode: StorageMode
@@ -59,12 +57,10 @@ export interface AppConfig {
   syncIntervalMs: number
   sandboxTtlMs: number
   renewIntervalMs: number
-  maxWorkspaceArchiveBytes: number
   localDshBin: string
   localNodeBin: string
   guestDir: string
   publicDir: string
-  webAssets?: string
   accountsFile?: string
   accountsEnv?: string
   allowDevAccounts: boolean
@@ -202,8 +198,6 @@ export function loadConfig(): AppConfig {
     host,
     port,
     publicOrigin: process.env.ARES_PUBLIC_ORIGIN || undefined,
-    workspaceDomain: process.env.ARES_WORKSPACE_DOMAIN?.trim() || undefined,
-    cookieDomain: process.env.ARES_COOKIE_DOMAIN?.trim() || undefined,
     tlsCertPath,
     tlsKeyPath,
     storageMode,
@@ -215,10 +209,8 @@ export function loadConfig(): AppConfig {
     syncIntervalMs: readInt('ARES_SYNC_INTERVAL_MS', 60_000),
     sandboxTtlMs: readInt('ARES_SANDBOX_TTL_MS', 180_000),
     renewIntervalMs: readInt('ARES_RENEW_INTERVAL_MS', 45_000),
-    maxWorkspaceArchiveBytes: readInt('ARES_MAX_ARCHIVE_BYTES', 100 * 1024 * 1024),
     localDshBin: process.env.ARES_LOCAL_DSH_BIN || detectLocalRuntimeBinary('dsh'),
     localNodeBin: process.env.ARES_LOCAL_NODE_BIN || detectLocalRuntimeBinary('node'),
-    webAssets: process.env.ARES_WEB_ASSETS || undefined,
     guestDir: path.join(PACKAGE_ROOT, 'guest'),
     publicDir: path.join(PACKAGE_ROOT, 'public'),
     accountsFile: process.env.ARES_ACCOUNTS_FILE || undefined,

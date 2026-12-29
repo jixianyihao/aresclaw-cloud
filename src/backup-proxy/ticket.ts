@@ -64,9 +64,7 @@ export async function verifyResticTicket(header: string | undefined, key: Buffer
     })
     if (!validUsername(payload.sub) || !validScope(payload.scope) || payload.epoch !== match[1] ||
         payload.exp! - payload.iat! > maxLifetime) return null
-    // Guests may still hold a signed pre-migration ticket until their next refresh.
-    if (payload.sandbox_id !== undefined && payload.ws !== undefined) return null
-    const sandboxId = payload.sandbox_id === undefined ? payload.ws : payload.sandbox_id
+    const sandboxId = payload.sandbox_id
     if (sandboxId !== undefined && !validSandboxId(sandboxId)) return null
     return {
       account: payload.sub,

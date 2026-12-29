@@ -26,7 +26,7 @@ function loadPublicAsset(publicDir: string, file: string): Buffer {
 
 /** Public liveness/readiness probes, Prometheus metrics, and unauthenticated portal static assets. */
 export async function healthRoutes(app: FastifyInstance, ctx: ServerContext, metrics: GatewayMetrics): Promise<void> {
-  const { config, pool, lifecycle, cache, checkReady, getQueueMetrics, adminToken } = ctx.deps
+  const { config, pool, lifecycle, cache, checkReady, adminToken } = ctx.deps
 
   app.get('/_ac/health', async (_req, reply) => {
     return reply.code(200).send({ ok: true, mode: config.mode, storage: config.storageMode })
@@ -46,15 +46,12 @@ export async function healthRoutes(app: FastifyInstance, ctx: ServerContext, met
     }
     const active = typeof pool.listActiveSnapshots === 'function' ? pool.listActiveSnapshots() : []
     const wsConnectionsLocal = active.reduce((sum, item) => sum + item.wsConnections, 0)
-    const queue = getQueueMetrics ? await getQueueMetrics().catch(() => undefined) : undefined
     const body = await metrics.render({
       activeSandboxesLocal: active.length,
       wsConnectionsLocal,
       draining: lifecycle ? !lifecycle.ready : false,
       redisCircuitOpen: cache?.isCircuitOpen?.() ?? false,
       redisErrorsTotal: cache?.errorTotal?.() ?? 0,
-      queuedRuns: queue?.queuedRuns,
-      oldestQueuedRunAgeSec: queue?.oldestQueuedRunAgeSec,
     })
     return reply.code(200).header('content-type', metrics.contentType).send(body)
   })

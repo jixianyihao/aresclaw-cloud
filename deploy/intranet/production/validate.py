@@ -60,8 +60,7 @@ def validate(s, objects, dummy):
             need(spec.get("type", "ClusterIP") == "ClusterIP", "意外暴露 Service " + name)
     need(set(services) == set(REPLICATED), "缺少核心 Service 或存在多余网关无头服务")
     ingress = index(objects, "Ingress")
-    expected_hosts = [s["publicHost"], "*." + s["workspaceDomain"]] if s.get("workspaceDomain") else [s["publicHost"]]
-    need(set(ingress) == {GW} and ingress[GW]["spec"]["tls"][0]["hosts"] == expected_hosts,
+    need(set(ingress) == {GW} and ingress[GW]["spec"]["tls"][0]["hosts"] == [s["publicHost"]],
          "仅允许网关 HTTPS 入口")
 
     def env(name):

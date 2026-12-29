@@ -6,10 +6,9 @@ import { join } from 'node:path'
 import { it } from 'node:test'
 import { Pool } from 'pg'
 import { Environments, openDatabase, type Database } from '../src/agent/db.js'
-import { Sandboxes, boundProfileCode } from '../src/agent/sandboxes.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
 import { BUILTIN_PROFILES } from '../src/agent/templates.js'
-import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 
 async function fixture(work: (db: Database, a: Sandboxes, b: Sandboxes) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'ac-sandboxes-'))
@@ -30,10 +29,8 @@ async function fixture(work: (db: Database, a: Sandboxes, b: Sandboxes) => Promi
 
 async function owned(db: Database, w: Sandboxes, account: string = randomUUID()) {
   const lease = await new Environments(db, 60_000).acquire(account)
-  const sandbox = await w.claim(account, lease.holder, '10.0.0.1')
-  const request = {
-    sandboxId: account, leaseEpoch: sandbox.leaseEpoch, principalType: 'human' as const, principalId: account,
-  }
+  const sandbox = await w.claim(account, lease.holder)
+  const request = { ownerSub: account, sandboxId: account, leaseEpoch: sandbox.leaseEpoch }
   return { account, lease, sandbox, request }
 }
 
@@ -93,8 +90,8 @@ it('allows deletion only after a never-bound startup reservation expires', () =>
     const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
     const { sandboxId } = await a.createSandbox(account, 'abandoned', profile)
     const lease = await new Environments(db, 60_000).acquire(sandboxId)
-    const { leaseEpoch } = await a.claim(sandboxId, lease.holder, undefined, { ownerSub: account })
-    const run = await a.reserve({ principalType: 'human', principalId: account, sandboxId, leaseEpoch })
+    const { leaseEpoch } = await a.claim(sandboxId, lease.holder, { ownerSub: account })
+    const run = await a.reserve({ ownerSub: account, sandboxId, leaseEpoch })
     await lease.release()
     await assert.rejects(b.deleteSandbox(account, sandboxId), { statusCode: 409 })
     await db.rows('UPDATE sandbox_runs SET expires_ms=1 WHERE sandbox_id=?', sandboxId)
@@ -109,8 +106,8 @@ it('deletes completed runs on delete and refuses to remove live reservations', (
     const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
     const { sandboxId } = await a.createSandbox(account, 'history', profile)
     const lease = await new Environments(db, 60_000).acquire(sandboxId)
-    const { leaseEpoch } = await a.claim(sandboxId, lease.holder, undefined, { ownerSub: account })
-    const run = await a.reserve({ principalType: 'human', principalId: account, sandboxId, leaseEpoch })
+    const { leaseEpoch } = await a.claim(sandboxId, lease.holder, { ownerSub: account })
+    const run = await a.reserve({ ownerSub: account, sandboxId, leaseEpoch })
     const id = randomUUID()
     await run.bind(id)
     await a.update(sandboxId, leaseEpoch, { state: 'running', cubeSandboxId: id })
@@ -122,83 +119,61 @@ it('deletes completed runs on delete and refuses to remove live reservations', (
     await b.deleteSandbox(account, sandboxId)
     assert.equal(await a.get(sandboxId), null)
     const stale = await new Environments(db, 60_000).acquire(sandboxId)
-    await assert.rejects(a.claim(sandboxId, stale.holder, undefined, { ownerSub: account }), { statusCode: 409 })
+    await assert.rejects(a.claim(sandboxId, stale.holder, { ownerSub: account }), { statusCode: 409 })
     await stale.release()
   }))
 
-it('initializes an imported default sandbox from the account profile only on its first claim', () =>
-  fixture(async (db, a, b) => {
-    const account = randomUUID()
-    await db.rows(`INSERT INTO sandboxes(sandbox_id,owner_sub,name,session_count,last_snapshot_id)
-                   VALUES (?,?,'Imported',5,'snapshot')`, account, account)
-    assert.equal(boundProfileCode(await a.get(account)), undefined)
-    const lease = await new Environments(db, 60_000).acquire(account)
-    try {
-      const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
-      const first = await a.claim(account, lease.holder, undefined, { profile })
-      assert.equal(first.backupEnabled, true)
-      assert.equal(first.sessionPersist, true)
-      assert.equal(boundProfileCode(first), 'developer')
-      const second = await b.claim(account, lease.holder, undefined, {
-        profile: { ...BUILTIN_PROFILES.batch!, cubeTemplateId: 'batch' },
-      })
-      assert.equal(second.name, 'Imported')
-      assert.equal(second.templateId, 'dev')
-      assert.equal(second.version, 1)
-      assert.equal(second.lastSnapshotId, 'snapshot')
-      const [usage] = await db.rows('SELECT session_count FROM sandboxes WHERE sandbox_id=?', account)
-      assert.equal(Number(usage?.session_count), 5)
-    } finally {
-      await lease.release()
-    }
-  }))
-
-it('separates policy CAS from live lease epochs, fences stale owners and batches monotonic activity', () =>
+it('fences stale lease epochs, seals runtime credentials on sandboxes, and batches monotonic activity', () =>
   fixture(async (db, a, b) => {
     const account = randomUUID()
     assert.equal(await a.get(account), null)
-    await assert.rejects(a.setPolicy(account, policyForMode('pause'), 2), { statusCode: 409 })
     const { sandbox, lease } = await owned(db, a, account)
-    assert.equal(sandbox.version, 0)
-    assert.equal(sandbox.ephemeral, true)
     assert.equal(sandbox.leaseEpoch, 1)
-    assert.equal((await b.claim(account, lease.holder, '10.0.0.1')).leaseEpoch, 1)
+    assert.equal(sandbox.idlePolicy, 'pause')
+    assert.equal((await b.claim(account, lease.holder)).leaseEpoch, 1)
     await assert.rejects(b.claim(account, randomUUID()), { statusCode: 409 })
-    const updates = await Promise.allSettled([a, b].map(w => w.setPolicy(account, policyForMode('pause'), 0)))
-    assert.equal(updates.filter(r => r.status === 'fulfilled').length, 1)
-    const policy = await a.setPolicy(account, policyForMode('standalone'), 1)
-    assert.equal(policy.version, 2)
-    assert.equal(policy.leaseEpoch, 1)
-    assert.equal(policy.idlePolicy, 'none')
+
     const other = randomUUID()
-    await b.setPolicy(other, policyForMode('pause'), 0)
+    const otherLease = await new Environments(db, 60_000).acquire(other)
+    await b.claim(other, otherLease.holder)
+    await otherLease.release()
+
     const now = Date.now() + 60_000
     await a.touch(new Map([[account, now], [other, now + 1000]]))
     await b.touch(new Map([[account, now - 1]]))
     assert.equal((await a.get(account))?.lastActiveAt, now)
     assert.equal((await a.get(other))?.lastActiveAt, now + 1000)
+
     await assert.rejects(a.update(account, 1, { envdTokenEnc: 'clear' }), /unsealed/)
     const cubeSandboxId = randomUUID()
     await a.update(account, 1, {
-      state: 'running', cubeSandboxId, envdTokenEnc: 'v1:sealed', repoInitialized: true,
-      lastSnapshotId: 'snapshot', templateId: 'dsh-interactive',
+      state: 'running', cubeSandboxId, dshPid: 42, launchPath: '/?token=abc',
+      vmCreatedAt: now, envdTokenEnc: 'v1:sealed-envd', trafficTokenEnc: 'v1:sealed-traffic',
+      repoInitialized: true, lastSnapshotId: 'snapshot', templateId: 'dsh-interactive',
     })
+    assert.equal((await a.getByCubeId(cubeSandboxId))?.sandboxId, account)
+    assert.equal((await a.listActiveBindings()).some(r => r.cubeSandboxId === cubeSandboxId), true)
+
     await lease.release()
     await assert.rejects(a.update(account, 1, { state: 'terminated' }), { statusCode: 409 })
     const fresh = await new Environments(db, 60_000).acquire(account)
-    const next = await b.claim(account, fresh.holder, '10.0.0.2')
+    const next = await b.claim(account, fresh.holder)
     assert.equal(next.leaseEpoch, 2)
-    assert.equal(next.upstreamHost, '10.0.0.2')
     assert.equal(next.cubeSandboxId, cubeSandboxId)
+    assert.equal(next.dshPid, 42)
+    assert.equal(next.launchPath, '/?token=abc')
     assert.equal(next.lastSnapshotId, 'snapshot')
     assert.equal(next.repoInitialized, true)
     await assert.rejects(a.claim(account, lease.holder), { statusCode: 409 })
     await assert.rejects(a.update(account, 1, { state: 'terminated' }), { statusCode: 409 })
     const ended = await b.update(account, 2, { state: 'terminated' })
     assert.equal(ended.envdTokenEnc, null)
+    assert.equal(ended.trafficTokenEnc, null)
+    assert.equal(ended.dshPid, null)
+    assert.equal(ended.launchPath, null)
     assert.equal(ended.cubeSandboxId, null)
-    assert.equal(ended.sandboxId, account)
     assert.equal(ended.lastSnapshotId, 'snapshot')
+    await fresh.release()
   }))
 
 it('reserves once, transfers the same VM to a fresh owner and retains history across pause/connect', () =>
@@ -253,18 +228,24 @@ it('allows a new owner to replace a VM bound before its predecessor crashed duri
     await assert.rejects(b.acquireRestore(account, 2), /sandbox-busy/)
   }))
 
-it('limits each principal across connections and rejects CPU, memory and count overflow independently', () =>
+it('limits each owner across connections and rejects CPU, memory and count overflow independently', () =>
   fixture(async (db, a, b) => {
-    const principalId = randomUUID()
+    const ownerSub = randomUUID()
     const columns = ['max_running_sandboxes', 'max_cpu_mcpu', 'max_mem_mb']
-    const tasks = await Promise.all(Array.from({ length: 8 }, () => owned(db, a)))
-    const requests = tasks.map(task => ({ ...task.request, principalId }))
-    await db.rows(`INSERT INTO tenant_quotas(principal_type,principal_id,max_running_sandboxes,max_cpu_mcpu,max_mem_mb)
-      VALUES('human',?,2,8000,16384)`, principalId)
+    const profile = { ...BUILTIN_PROFILES.standard!, cubeTemplateId: 'std' }
+    const tasks = await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+      const created = await a.createSandbox(ownerSub, `sb-${i}`, profile)
+      const lease = await new Environments(db, 60_000).acquire(created.sandboxId)
+      const sandbox = await a.claim(created.sandboxId, lease.holder, { ownerSub })
+      return { lease, request: { ownerSub, sandboxId: created.sandboxId, leaseEpoch: sandbox.leaseEpoch } }
+    }))
+    const requests = tasks.map(t => t.request)
+    await db.rows(`INSERT INTO tenant_quotas(owner_sub,max_running_sandboxes,max_cpu_mcpu,max_mem_mb)
+      VALUES(?,2,8000,16384)`, ownerSub)
     for (const [index, column] of columns.entries()) {
       if (index) await db.rows(`UPDATE tenant_quotas SET max_running_sandboxes=8,max_cpu_mcpu=8000,
-        max_mem_mb=16384 WHERE principal_id=?`, principalId)
-      await db.rows(`UPDATE tenant_quotas SET ${column}=? WHERE principal_id=?`, [2, 2000, 4096][index]!, principalId)
+        max_mem_mb=16384 WHERE owner_sub=?`, ownerSub)
+      await db.rows(`UPDATE tenant_quotas SET ${column}=? WHERE owner_sub=?`, [2, 2000, 4096][index]!, ownerSub)
       const results = await Promise.allSettled(requests.map((req, i) => (i % 2 ? a : b).reserve(req)))
       assert.equal(results.filter(r => r.status === 'fulfilled').length, 2)
       for (const result of results) {
@@ -274,39 +255,12 @@ it('limits each principal across connections and rejects CPU, memory and count o
     }
     await assert.rejects(a.reserve({ ...requests[0]!, cpuMcpu: -1 }), /invalid-sandbox-reservation/)
     const first = await a.reserve(requests[0]!)
-    await db.rows('UPDATE sandbox_runs SET expires_ms=0 WHERE principal_id=? AND ended_at IS NULL', principalId)
+    await db.rows('UPDATE sandbox_runs SET expires_ms=0 WHERE owner_sub=? AND ended_at IS NULL', ownerSub)
     const replacement = await b.reserve(requests[0]!)
     await assert.rejects(first.bind(randomUUID()), /reservation-lost/)
     await first.release('stale')
     await replacement.bind(randomUUID())
-  }))
-
-it('isolates SDK applications from users, checks task ownership and reclaims expired worker reservations', () =>
-  fixture(async (db, a, b) => {
-    const { account, request } = await owned(db, a)
-    const human = await a.reserve(request)
-    await human.bind(randomUUID())
-    const workerId = randomUUID()
-    const requestId = randomUUID()
-    const batch = { principalType: 'sdk_client' as const, principalId: account, workerId, requestId }
-    await db.rows(`INSERT INTO ac_runs(id,owner,ticket,payload,state,worker,created_ms,updated_ms)
-      VALUES(?,?,?,'{}','starting',?,db_now_ms(),db_now_ms())`, requestId, account + ':web', randomUUID(), workerId)
-    await assert.rejects(a.reserve({ ...batch, principalId: 'another' }), /reservation-lost/)
-    const task = await b.reserve(batch)
-    const id = randomUUID()
-    await task.bind(id)
-    await task.renew()
-    const [run] = await db.rows('SELECT * FROM sandbox_runs WHERE cube_sandbox_id=?', id)
-    assert.equal(run!.sandbox_id, null)
-    assert.equal(run!.pool_label, 'sdk-batch')
-    const next = { ...batch, workerId: randomUUID() }
-    await db.rows('UPDATE ac_runs SET worker=? WHERE id=?', next.workerId, requestId)
-    await assert.rejects(task.renew(), /reservation-lost/)
-    await db.rows('UPDATE sandbox_runs SET expires_ms=0 WHERE request_id=?', requestId)
-    const fresh = await a.reserve(next)
-    await task.release('stale')
-    await fresh.renew()
-    await human.renew()
+    for (const task of tasks) await task.lease.release()
   }))
 
 it('admits at most twelve simultaneous restores and fences expired callbacks', () =>
@@ -334,7 +288,7 @@ it('reclaims only ownerless instances, leaving paused sandboxes without backups 
   fixture(async (db, a, b) => {
     for (const backupEnabled of [false, true]) {
       const { account, lease, request } = await owned(db, a)
-      await b.setPolicy(account, { ...policyForMode('pause'), backupEnabled }, 0)
+      await db.rows('UPDATE sandboxes SET backup_enabled=? WHERE sandbox_id=?', backupEnabled ? 1 : 0, account)
       const run = await a.reserve(request)
       const cubeSandboxId = randomUUID()
       await run.bind(cubeSandboxId)
@@ -350,16 +304,4 @@ it('reclaims only ownerless instances, leaving paused sandboxes without backups 
       assert.equal(final?.cubeSandboxId, backupEnabled ? null : cubeSandboxId)
       assert.equal((await db.rows('SELECT 1 FROM sandbox_runs WHERE cube_sandbox_id=? AND ended_at IS NULL', cubeSandboxId)).length, 0)
     }
-  }))
-
-it('rejects late hot switches and compensating updates after an owner change', () =>
-  fixture(async (db, a, b) => {
-    const { account, lease, sandbox } = await owned(db, a)
-    const next = await a.setPolicy(account, policyForMode('pause'), 0, sandbox.leaseEpoch)
-    await lease.release()
-    const peer = await owned(db, b, account)
-    await assert.rejects(a.setPolicy(account, sandbox, next.version, sandbox.leaseEpoch), { statusCode: 409 })
-    const updated = await b.setPolicy(account, policyForMode('kill'), next.version, peer.sandbox.leaseEpoch)
-    assert.equal(updated.idlePolicy, 'kill')
-    await peer.lease.release()
   }))

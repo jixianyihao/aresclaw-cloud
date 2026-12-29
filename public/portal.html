@@ -19,7 +19,7 @@
     <div class="top-actions">
       <span class="status-pill" id="sandboxPill">状态读取中</span>
       <button type="button" class="btn btn-primary" id="wakeBtn">进入沙盒</button>
-      <button type="button" class="btn btn-secondary" id="syncBtn">立即保存</button>
+      <button type="button" class="btn btn-secondary" id="syncBtn">立即备份</button>
       <button type="button" class="btn btn-secondary" id="sleepBtn">休眠</button>
       <form method="post" action="/_ac/logout" class="inline-form">
         <button type="submit" class="btn btn-ghost">退出</button>
@@ -63,78 +63,25 @@
         <span class="metric-note" id="metricIdle">—</span>
       </article>
       <article class="metric-card">
-        <span class="metric-label">保存版本</span>
-        <strong class="metric-value" id="metricRevision">—</strong>
+        <span class="metric-label">最近备份</span>
+        <strong class="metric-value" id="metricSnapshot">—</strong>
         <span class="metric-note" id="metricSynced">—</span>
       </article>
       <article class="metric-card">
-        <span class="metric-label">历史会话</span>
-        <strong class="metric-value" id="metricSessions">0</strong>
-        <span class="metric-note">查看历史无需启动沙盒</span>
-      </article>
-      <article class="metric-card">
-        <span class="metric-label">已保存文件</span>
-        <strong class="metric-value" id="metricFiles">0</strong>
-        <span class="metric-note">仅统计可下载的文件</span>
+        <span class="metric-label">沙盒类型</span>
+        <strong class="metric-value" id="metricProfile">—</strong>
+        <span class="metric-note" id="metricSkillNote">—</span>
       </article>
     </section>
 
     <div id="alertBar" class="alert hidden" role="status"></div>
-    <div id="policyWarning" class="alert hidden" role="status"></div>
     <div id="largeFileWarning" class="alert error-bar hidden" role="status"></div>
 
-    <nav class="tabs" role="tablist" aria-label="门户视图">
-      <button type="button" class="tab active" role="tab" data-tab="sessions">历史会话（只读）</button>
-      <button type="button" class="tab" role="tab" data-tab="files">已保存文件</button>
-      <button type="button" class="tab" role="tab" data-tab="events">操作记录</button>
-    </nav>
-
-    <section class="panel" id="tab-sessions">
-      <div class="split">
-        <aside class="session-list" id="sessionList">
-          <div class="empty">暂无已保存会话。点击右上角「进入沙盒」开始。</div>
-        </aside>
-        <article class="transcript" id="transcriptView">
-          <div class="empty">在左侧选择一条历史会话查看对话内容。</div>
-        </article>
-      </div>
-    </section>
-
-    <section class="panel hidden" id="tab-files">
-      <div class="panel-toolbar">
-        <label class="toggle">
-          <input type="checkbox" id="showDotfiles">
-          <span>显示隐藏文件</span>
-        </label>
-        <span class="muted" id="filesSummary"></span>
-      </div>
-      <div class="table-wrap">
-        <table class="file-table">
-          <thead>
-            <tr>
-              <th>路径</th>
-              <th>大小</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="fileRows">
-            <tr><td colspan="3" class="empty">暂无已保存文件。</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="panel hidden" id="tab-events">
+    <section class="panel" id="tab-events" aria-label="操作记录">
       <ul class="event-list" id="eventList">
         <li class="empty">暂无事件记录。</li>
       </ul>
     </section>
-
-    <!-- Keep the previous portal script functional during a rolling gateway upgrade. -->
-    <div hidden inert id="tab-policy">
-      <span id="policyTab"></span><span id="policyForm"></span><span id="policyMode"></span>
-      <span id="policyBackup"></span><span id="policySessions"></span><span id="policyHint"></span><span id="policySave"></span>
-    </div>
   </main>
 
   <aside id="launchTimer" class="launch-timer hidden" aria-label="沙盒启动耗时">

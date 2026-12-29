@@ -1,55 +1,24 @@
-import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SessionStore, UserSession } from '../auth/sessions.js'
-import { extractFileFromTarZst, normalizeArchivePath } from '../storage/archive.js'
-import type { StorageBackend, UserIndex, UserManifest } from '../storage/types.js'
-import { isEmptyWorkspace } from '../storage/user-state.js'
-import { userManifestKey, type AccountSandboxPool, type SandboxSummaryView } from '../runtime/pool.js'
+import type { AccountSandboxPool, SandboxSummaryView } from '../runtime/pool.js'
 import { readJsonBody, sendJson } from './http-util.js'
-import { handleSandboxPolicy } from './sandbox-policy.js'
 import { isValidSandboxId, sandboxEntryUrl } from './sandbox-route.js'
 
 export { readJsonBody, sendJson } from './http-util.js'
 
 export interface PortalApiDeps {
   pool: AccountSandboxPool
-  storage: StorageBackend
   sessions: SessionStore
   session?: UserSession
-  webAssets?: boolean
   sandboxId?: string
-  publicOrigin?: string
-  workspaceDomain?: string
 }
 
-async function loadUserIndex(
-  storage: StorageBackend,
-  user: string,
-  sandboxId = user,
-): Promise<{ manifest: UserManifest | null; index: UserIndex | null }> {
-  const manifest = await storage.getJson<UserManifest>(userManifestKey(user, sandboxId))
-  if (!manifest || manifest.user !== user) return { manifest: null, index: null }
-  const index = await storage.getJson<UserIndex>(manifest.indexBlob.key)
-  return { manifest, index }
-}
-
-function sessionSummaries(index: UserIndex | null) {
-  return (index?.sessions ?? []).map((s) => ({
-    sessionId: s.sessionId,
-    title: s.title,
-    createdAt: s.createdAt,
-    updatedAt: s.updatedAt,
-    messageCount: s.messageCount,
-    preview: s.preview,
-  }))
-}
-
-function portalSandbox(item: SandboxSummaryView, user: string, deps: PortalApiDeps) {
+function portalSandbox(item: SandboxSummaryView, user: string) {
   const { sandboxId, ...summary } = item
   return {
     sandbox_id: sandboxId,
     ...summary,
-    entryUrl: sandboxEntryUrl(sandboxId, user, deps.publicOrigin, deps.workspaceDomain),
+    entryUrl: sandboxEntryUrl(sandboxId, user),
   }
 }
 
@@ -76,7 +45,6 @@ export async function handlePortalApi(
       artifactsEnabled: p.artifactsEnabled,
       restoreMode: p.restoreMode,
       defaultIdlePolicy: p.defaultIdlePolicy,
-      userPolicyMutable: p.userPolicyMutable,
       defaultCpuMcpu: p.defaultCpuMcpu,
       defaultMemMb: p.defaultMemMb,
     }))
@@ -98,8 +66,7 @@ export async function handlePortalApi(
 
   if (pathname === '/_ac/api/sandboxes' && method === 'GET') {
     const sandboxes = await deps.pool.listSandboxes(user)
-    sendJson(res, 200, { supportsSandboxCreation: deps.pool.supportsSandboxCreation,
-      sandboxes: sandboxes.map(item => portalSandbox(item, user, deps)) })
+    sendJson(res, 200, { sandboxes: sandboxes.map(item => portalSandbox(item, user)) })
     return true
   }
 
@@ -115,7 +82,7 @@ export async function handlePortalApi(
         ? body.profileCode.trim()
         : 'standard'
       const created = await deps.pool.createSandbox(user, name, profileCode)
-      sendJson(res, 201, portalSandbox(created, user, deps))
+      sendJson(res, 201, portalSandbox(created, user))
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode
       if (code && err instanceof Error) return sendJson(res, code, { error: err.message }), true
@@ -145,13 +112,6 @@ export async function handlePortalApi(
     return true
   }
 
-  if (pathname === '/_ac/api/sandbox/policy') {
-    const { status, body } = await handleSandboxPolicy(req, user, deps.pool, sandboxId)
-    if (status === 405) res.setHeader('Allow', 'GET, POST')
-    sendJson(res, status, body)
-    return true
-  }
-
   if (pathname === '/_ac/api/activity' && method === 'POST') {
     deps.sessions.touch(user)
     deps.pool.recordActivity?.(sandboxId)
@@ -160,154 +120,51 @@ export async function handlePortalApi(
     return true
   }
 
-  const overview = pathname === '/_ac/api/overview'
-  if ((overview || pathname === '/_ac/api/state') && method === 'GET') {
-    const { manifest, index } = await loadUserIndex(deps.storage, user, sandboxId)
+  if ((pathname === '/_ac/api/overview' || pathname === '/_ac/api/state') && method === 'GET') {
     const sessionState = deps.sessions.getUserState(user)
-    const { id: _instance, ...sandbox } = await deps.pool.portalStatus(user, manifest, sandboxId)
+    const { id: _instance, ...sandbox } = await deps.pool.getSharedStatus(user, sandboxId)
     sendJson(res, 200, {
       user,
       sandbox_id: sandboxId,
       activeSessions: sessionState.activeCount,
       sandbox,
-      manifest: manifest
-        ? {
-            revision: manifest.revision,
-            updatedAt: manifest.updatedAt,
-            reason: manifest.reason,
-            fileCount: index?.files.length ?? 0,
-            sessionCount: index?.sessions.length ?? 0,
-            workspaceBytes: manifest.workspaceBlob.bytes,
-            dshStateBytes: (manifest.sessionBlobs ?? []).reduce((total, blob) => total + blob.bytes, manifest.dshStateBlob.bytes),
-          }
-        : null,
       events: deps.pool.getEvents(sandboxId),
-      ...(overview && deps.webAssets ? { webAssets: true } : {}),
-      ...(overview ? { sessions: sessionSummaries(index), files: index?.files ?? [] } : {}),
     })
-    return true
-  }
-
-  if (pathname === '/_ac/api/sessions' && method === 'GET') {
-    const { manifest, index } = await loadUserIndex(deps.storage, user, sandboxId)
-    const list = sessionSummaries(index)
-    sendJson(res, 200, {
-      revision: manifest?.revision ?? 0,
-      updatedAt: manifest?.updatedAt ?? null,
-      sessions: list,
-    })
-    return true
-  }
-
-  if (pathname.startsWith('/_ac/api/sessions/') && method === 'GET') {
-    const sessionId = decodeURIComponent(pathname.slice('/_ac/api/sessions/'.length))
-    if (!sessionId || sessionId.includes('/')) {
-      sendJson(res, 400, { error: 'invalid-session-id' })
-      return true
-    }
-    const { index } = await loadUserIndex(deps.storage, user, sandboxId)
-    const found = index?.sessions.find((s) => s.sessionId === sessionId)
-    if (!found) {
-      sendJson(res, 404, { error: 'session-not-found' })
-      return true
-    }
-    sendJson(res, 200, { session: found })
-    return true
-  }
-
-  if (pathname === '/_ac/api/files' && method === 'GET') {
-    const { manifest, index } = await loadUserIndex(deps.storage, user, sandboxId)
-    sendJson(res, 200, {
-      revision: manifest?.revision ?? 0,
-      updatedAt: manifest?.updatedAt ?? null,
-      files: index?.files ?? [],
-    })
-    return true
-  }
-
-  if (pathname === '/_ac/api/files/download' && method === 'GET') {
-    const rawPath = searchParams.get('path') ?? ''
-    let relPath: string
-    try {
-      relPath = normalizeArchivePath(rawPath)
-    } catch {
-      sendJson(res, 400, { error: 'invalid-path' })
-      return true
-    }
-    if (!relPath) {
-      sendJson(res, 400, { error: 'missing-path' })
-      return true
-    }
-    const manifest = await deps.storage.getJson<UserManifest>(userManifestKey(user, sandboxId))
-    if (!manifest || manifest.user !== user) {
-      sendJson(res, 404, { error: 'no-archive' })
-      return true
-    }
-    if (isEmptyWorkspace(manifest.workspaceBlob)) {
-      sendJson(res, 404, { error: 'sandbox-archive-unavailable' })
-      return true
-    }
-    const archive = await deps.pool.readWorkspace(manifest, user)
-    if (!archive) {
-      sendJson(res, 404, { error: 'archive-missing' })
-      return true
-    }
-    const fileBuf = extractFileFromTarZst(archive, relPath)
-    if (!fileBuf) {
-      sendJson(res, 404, { error: 'file-not-found' })
-      return true
-    }
-    const filename = path.posix.basename(relPath)
-    res.writeHead(200, {
-      'content-type': 'application/octet-stream',
-      'content-length': String(fileBuf.byteLength),
-      'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
-      'cache-control': 'no-store',
-    })
-    res.end(fileBuf)
     return true
   }
 
   if (pathname === '/_ac/api/wake' && method === 'POST') {
     deps.sessions.touch(user)
     deps.pool.recordActivity?.(sandboxId)
-    await deps.sessions.withOAuthRenewal(deps.session, req, res, grant => deps.pool.wake(user, grant, sandboxId))
+    const grant = deps.session ? deps.sessions.dshGrant(deps.session) : undefined
+    await deps.pool.wake(user, grant, sandboxId)
     sendJson(res, 200, {
       state: 'running',
       sandbox_id: sandboxId,
-      redirect: sandboxEntryUrl(sandboxId, user, deps.publicOrigin, deps.workspaceDomain),
+      redirect: sandboxEntryUrl(sandboxId, user),
     })
     return true
   }
 
   if (pathname === '/_ac/api/sync' && method === 'POST') {
     deps.sessions.touch(user)
-    const manifest = await deps.sessions.withOAuthRenewal(deps.session, req, res,
-      grant => deps.pool.sync(user, 'manual', sandboxId, grant))
-    if (manifest && manifest.user !== user) {
-      sendJson(res, 404, { error: 'no-archive' })
-      return true
-    }
-    const index = manifest ? await deps.storage.getJson<UserIndex>(manifest.indexBlob.key) : null
-    const skippedLargeFiles = deps.pool.getStatus?.(sandboxId)?.skippedLargeFiles ?? 0
+    const grant = deps.session ? deps.sessions.dshGrant(deps.session) : undefined
+    const summary = await deps.pool.sync(user, 'manual', sandboxId, grant)
+    const skippedLargeFiles = summary?.skippedLargeFiles ?? deps.pool.getStatus?.(sandboxId)?.skippedLargeFiles ?? 0
     sendJson(res, 200, {
-      revision: manifest?.revision ?? 0,
-      updatedAt: manifest?.updatedAt ?? null,
-      fileCount: index?.files.length ?? 0,
-      sessionCount: index?.sessions.length ?? 0,
-      includesFiles: !!manifest && (!!manifest.guestSnapshot || !isEmptyWorkspace(manifest.workspaceBlob)),
-      includesSessions: !!manifest && manifest.sessionPersist !== false,
+      snapshotId: summary?.snapshotId ?? null,
+      updatedAt: summary?.syncedAt ?? null,
       skippedLargeFiles,
     })
     return true
   }
 
   if (pathname === '/_ac/api/sleep' && method === 'POST') {
-    const manifest = await deps.pool.sleep(user, 'sleep', undefined, sandboxId)
+    const summary = await deps.pool.sleep(user, 'sleep', undefined, sandboxId)
     sendJson(res, 200, {
       state: deps.pool.getStatus(sandboxId).state,
-      revision: manifest?.revision ?? 0,
-      updatedAt: manifest?.updatedAt ?? null,
+      snapshotId: summary?.snapshotId ?? null,
+      updatedAt: summary?.syncedAt ?? null,
     })
     return true
   }

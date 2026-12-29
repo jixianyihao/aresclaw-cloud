@@ -1,23 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { lifecycleTiming, modeOf, policyForMode } from '../src/runtime/lifecycle-policy.js'
+import { governedIdlePolicy, lifecycleTiming, type SandboxPolicy } from '../src/runtime/lifecycle-policy.js'
 
-test('workspace presets round-trip and distinguish gateway idle time from Cube timeout', () => {
-  for (const [mode, idlePolicy, backupEnabled, timeoutSeconds, idleMs, pauseRetentionMs] of [
-    ['ephemeral', 'kill', false, 300, 300_000, null],
-    ['standalone', 'none', true, 86400, null, null],
-    ['pause', 'pause', true, 86400, 900_000, 86_400_000],
-    ['kill', 'kill', true, 2100, 1_800_000, null],
-  ] as const) {
-    const policy = policyForMode(mode)
-    assert.deepEqual(policy, { ephemeral: mode === 'ephemeral', idlePolicy, backupEnabled, sessionPersist: true })
-    assert.equal(modeOf(policy), mode)
-    assert.deepEqual(lifecycleTiming(policy), { timeoutSeconds, idleMs, pauseRetentionMs })
+test('lifecycleTiming maps idle policies to Cube timeout, idle window, and pause retention', () => {
+  const cases: Array<[SandboxPolicy, { timeoutSeconds: number; idleMs: number | null; pauseRetentionMs: number | null }]> = [
+    [{ idlePolicy: 'none', backupEnabled: true, sessionPersist: true }, { timeoutSeconds: 86400, idleMs: null, pauseRetentionMs: null }],
+    [{ idlePolicy: 'pause', backupEnabled: true, sessionPersist: true }, { timeoutSeconds: 86400, idleMs: 900_000, pauseRetentionMs: 86_400_000 }],
+    [{ idlePolicy: 'kill', backupEnabled: true, sessionPersist: true }, { timeoutSeconds: 2100, idleMs: 1_800_000, pauseRetentionMs: null }],
+  ]
+  for (const [policy, expected] of cases) {
+    assert.deepEqual(lifecycleTiming(policy), expected)
   }
 })
 
-test('do not reap the only copy of a paused workspace when backups are disabled', () => {
-  const policy = { ...policyForMode('pause'), backupEnabled: false }
-  assert.equal(lifecycleTiming(policy).pauseRetentionMs, null)
-  assert.equal(policyForMode('pause').backupEnabled, true)
+test('do not reap or kill a sandbox when backups are disabled', () => {
+  assert.equal(lifecycleTiming({ idlePolicy: 'pause', backupEnabled: false, sessionPersist: true }).pauseRetentionMs, null)
+  assert.equal(governedIdlePolicy({ idlePolicy: 'pause', backupEnabled: false, sessionPersist: true }, 'kill'), 'pause')
+  assert.equal(governedIdlePolicy({ idlePolicy: 'pause', backupEnabled: true, sessionPersist: true }, 'kill'), 'kill')
 })

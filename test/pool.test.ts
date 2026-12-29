@@ -3,12 +3,11 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { packDirToTarZst } from '../src/storage/archive.js'
-import { LocalFsStorage } from '../src/storage/local-fs.js'
 import type { SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
-import { policyForMode } from '../src/runtime/lifecycle-policy.js'
+import type { BackupControl } from '../src/runtime/sandbox-run.js'
 import { Environments, openDatabase } from '../src/agent/db.js'
+import { UserGovernanceStore } from '../src/agent/governance.js'
 import { Sandboxes } from '../src/agent/sandboxes.js'
 import http from 'node:http'
 import { once } from 'node:events'
@@ -51,20 +50,29 @@ describe('AccountSandboxPool', () => {
     const db = await openDatabase(path.join(root, 'db'))
     const sandboxes = new Sandboxes(db)
     await sandboxes.ensure()
-    await sandboxes.setPolicy('u', policyForMode('pause'), 0)
     const environments = new Environments(db, 420_000)
     t.after(async () => {
       await db.close()
       await fake.close()
       await fs.rm(root, { recursive: true, force: true })
     })
-    await fs.writeFile(path.join(root, 'note.txt'), 'checkpoint')
-    const archive = await packDirToTarZst(root, ['db'])
-    const storage = new LocalFsStorage(root)
     let now = Date.now() + 60_000
     const startNow = now
-    let launches = 0, stops = 0, imports = 0, pauses = 0, connects = 0, destroys = 0, extensions = 0
+    let launches = 0, stops = 0, restores = 0, pauses = 0, connects = 0, destroys = 0, extensions = 0, snapSeq = 0
     let outcome = 'busy'
+    const guestBackup: BackupControl = {
+      async init(h, epoch) { await sandboxes.update(h.sandboxId ?? h.user, Number(epoch), { repoInitialized: true }) },
+      async start() {},
+      async stop() {},
+      async refresh() {},
+      async snapshot(h, epoch) {
+        if (outcome === 'offline') throw Error('backup-offline')
+        const snapshotId = (++snapSeq).toString(16).padStart(64, '0')
+        await sandboxes.update(h.sandboxId ?? h.user, Number(epoch), { lastSnapshotId: snapshotId })
+        return { snapshotId, skippedLargeFiles: 0 }
+      },
+      async restore() { restores++ },
+    }
     const runtime: SandboxRuntime = {
       provider: 'local',
       async create(user) {
@@ -77,12 +85,6 @@ describe('AccountSandboxPool', () => {
       control: {
         async startDshAndWait() { launches++; return { dshPid: 10, launchPath: '/?token=test' } },
         async stopDsh() { stops++ },
-        async fingerprint() { return { fingerprint: 'fp', workEntries: 1, dshEntries: 0 } },
-        async exportArchive() {
-          if (outcome === 'offline') throw Error('archive-offline')
-          return archive
-        },
-        async importArchive() { imports++ },
       },
       async pause() { pauses++; return outcome !== 'busy' },
       async connect(handle) {
@@ -97,7 +99,8 @@ describe('AccountSandboxPool', () => {
     }
     const pool = new AccountSandboxPool({
       sandboxes,
-      runtime, storage, getUserSessionState: () => ({ activeCount: 1, lastActiveAt: startNow }),
+      guestBackup,
+      runtime, getUserSessionState: () => ({ activeCount: 1, lastActiveAt: startNow }),
       idleTimeoutMs: 60_000, syncIntervalMs: 30_000, renewIntervalMs: 15_000, clock: () => now,
       native: { enabled: () => true, earlyMs: 1000, batchSize: 2, environments },
     })
@@ -106,20 +109,20 @@ describe('AccountSandboxPool', () => {
     assert.equal(pauses, 0)
     state.busy = false
     outcome = 'offline'
-    await assert.rejects(pool.sleep('u'), /archive-offline/)
+    await assert.rejects(pool.sleep('u'), /backup-offline/)
     assert.equal(pauses, 0)
     outcome = 'busy'
     await assert.rejects(pool.sleep('u'), /background-task-active/)
     assert.equal(pool.getStatus('u').state, 'running')
     outcome = 'ok'
     const saved = await pool.sleep('u')
+    assert.ok(saved?.snapshotId)
     assert.equal(pool.getStatus('u').state, 'paused')
-    // Stateless transition lock is released once pause commits so any peer replica can resume without a 90s wait.
     const probeLock = await environments.acquire('u')
     await probeLock.release()
     assert.equal(pool.getActive('u'), null)
-    assert.equal(await pool.sleep('u'), saved)
-    assert.equal(await pool.sync('u'), saved)
+    assert.equal(await pool.sleep('u'), null)
+    assert.equal(await pool.sync('u'), null)
     assert.equal(pauses, 2)
     const before = extensions
     now += 45_000
@@ -129,11 +132,11 @@ describe('AccountSandboxPool', () => {
     await assert.rejects(pool.wake('u'), /capacity/)
     assert.equal(pool.getStatus('u').state, 'paused')
     outcome = 'ok'
-    const [a,b] = await Promise.all([pool.wake('u'), pool.wake('u')])
+    const [a, b] = await Promise.all([pool.wake('u'), pool.wake('u')])
     assert.equal(a.handle, first.handle)
     assert.equal(b.handle, first.handle)
     assert.equal(connects, 2)
-    assert.equal(stops + destroys + imports, 0)
+    assert.equal(stops + destroys + restores, 0)
     assert.equal(launches, 1)
     now += 15 * 60_000
     state.alarm = now + 20_000
@@ -142,7 +145,6 @@ describe('AccountSandboxPool', () => {
     now += 19_000
     await pool.tick()
     assert.equal(pool.getActive('u')?.handle, first.handle)
-    // The old alarm remains due until DSH's next checkpoint. Scans must not count as user activity.
     const deadline = pool.getStatus('u').idleDeadline!
     state.alarm = 0
     state.busy = true
@@ -161,7 +163,7 @@ describe('AccountSandboxPool', () => {
     assert.equal(pool.getStatus('u').state, 'paused', 'the completed alarm must not wake the sandbox again')
     outcome = 'lost'
     assert.notEqual((await pool.wake('u')).handle.id, first.handle.id)
-    assert.equal(imports, 2)
+    assert.equal(restores, 1)
     assert.equal(launches, 2)
     await pool.sleep('u')
     await pool.shutdownAll()
@@ -169,29 +171,47 @@ describe('AccountSandboxPool', () => {
     assert.equal(stops, 0)
   })
 
-  it('reuses active sandbox, refuses to destroy on sync failure, and reclaims on idle', async () => {
+  it('reuses active sandbox, refuses to destroy on backup failure, and reclaims on idle', async () => {
     const fakeDsh = await startFakeDshEndpoint()
     const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-pool-'))
-    const sampleDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-sample-'))
     const db = await openDatabase(path.join(storageDir, 'db'))
     try {
       const sandboxes = new Sandboxes(db)
       await sandboxes.ensure()
-      await sandboxes.setPolicy('demo1', policyForMode('kill'), 0)
-      await fs.writeFile(path.join(sampleDir, 'note.txt'), 'saved-data')
-      const sampleArchive = await packDirToTarZst(sampleDir)
-      const storage = new LocalFsStorage(storageDir)
+      const governance = new UserGovernanceStore(db)
+      await governance.ensure()
+      await governance.upsertUserPolicy('demo1', { idlePolicy: 'kill', idlePauseSec: 1800 })
 
       let created = 0
       let destroyed = 0
       let failDestroy = false
-      let failExport = false
+      let failSnapshot = false
+      let skippedLargeFiles = 0
+      let snapSeq = 0
       let now = Date.now() + 60_000
       let activeCount = 1
       let lastActiveAt = now
 
-      const runtime: Omit<SandboxRuntime, 'control'> = {
+      const guestBackup: BackupControl = {
+        async init(h, epoch) { await sandboxes.update(h.sandboxId ?? h.user, Number(epoch), { repoInitialized: true }) },
+        async start() {},
+        async stop() {},
+        async refresh() {},
+        async restore() {},
+        async snapshot(h, epoch) {
+          if (failSnapshot) throw new Error('backup-snapshot-boom')
+          const snapshotId = (++snapSeq).toString(16).padStart(64, '0')
+          await sandboxes.update(h.sandboxId ?? h.user, Number(epoch), { lastSnapshotId: snapshotId })
+          return { snapshotId, skippedLargeFiles }
+        },
+      }
+
+      const runtime: SandboxRuntime = {
         provider: 'local',
+        control: {
+          async startDshAndWait() { return { dshPid: 123, launchPath: '/?token=abc' } },
+          async stopDsh() {},
+        },
         async create(user, options) {
           assert.equal(options.deferStart, true)
           created++
@@ -217,21 +237,11 @@ describe('AccountSandboxPool', () => {
         },
       }
 
-      const control: SandboxRuntime['control'] = {
-        async startDshAndWait() { return { dshPid: 123, launchPath: '/?token=abc' } },
-        async stopDsh() {},
-        async fingerprint() { return { fingerprint: `fp-${now}`, workEntries: 1, dshEntries: 0 } },
-        async exportArchive() {
-          if (failExport) throw new Error('storage-export-boom')
-          return sampleArchive
-        },
-        async importArchive() {},
-      }
-
       const pool = new AccountSandboxPool({
         sandboxes,
-        runtime: { ...runtime, control },
-        storage,
+        governance,
+        guestBackup,
+        runtime,
         getUserSessionState: () => ({ activeCount, lastActiveAt }),
         idleTimeoutMs: 60_000,
         syncIntervalMs: 30_000,
@@ -244,24 +254,21 @@ describe('AccountSandboxPool', () => {
       assert.equal(first.handle.id, second.handle.id)
       assert.equal(created, 1)
 
-      const normal = control.fingerprint
-      control.fingerprint = async handle => ({
-        ...await normal(handle), oversizedFiles: [{ path: 'large', size: 100 * 1024 * 1024 + 1 }],
-      })
+      skippedLargeFiles = 1
       await assert.rejects(pool.sleep('demo1'), /sandbox-backup-incomplete-large-files/)
       assert.equal(destroyed, 0)
       assert.equal(pool.getStatus('demo1').state, 'running')
-      control.fingerprint = normal
+      skippedLargeFiles = 0
 
-      // Sync failure MUST abort destroy.
-      failExport = true
-      await assert.rejects(() => pool.sleep('demo1', 'sleep'), /storage-export-boom/)
+      // Snapshot failure MUST abort destroy.
+      failSnapshot = true
+      await assert.rejects(() => pool.sleep('demo1', 'sleep'), /backup-snapshot-boom/)
       assert.equal(destroyed, 0)
       assert.equal(pool.getStatus('demo1').state, 'running')
-      assert.match(pool.getStatus('demo1').syncError ?? '', /storage-export-boom/)
+      assert.match(pool.getStatus('demo1').syncError ?? '', /backup-snapshot-boom/)
 
       // Once healthy, idle tick saves & destroys after the kill idle window (30m).
-      failExport = false
+      failSnapshot = false
       now += 31 * 60_000
       await pool.tick()
       assert.equal(destroyed, 1)
@@ -290,7 +297,7 @@ describe('AccountSandboxPool', () => {
       await assert.rejects(pool.wake('demo1'), /delete timeout/)
       assert.equal(created, 2)
       failDestroy = false
-      failExport = true // Retrying cleanup must not depend on a stopped guest.
+      failSnapshot = true // Retrying cleanup must not depend on a stopped guest.
       now += 5_001
       await pool.tick()
       assert.equal(destroyed, 2)
@@ -299,7 +306,6 @@ describe('AccountSandboxPool', () => {
       await db.close()
       await fakeDsh.close()
       await fs.rm(storageDir, { recursive: true, force: true })
-      await fs.rm(sampleDir, { recursive: true, force: true })
     }
   })
 })

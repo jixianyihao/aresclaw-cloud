@@ -1,11 +1,10 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { hash, randomBytes } from 'node:crypto'
-import { StorageBackend, checkManifestRevision, type BlobRef, type UserManifest } from './types.js'
+import { StorageBackend, type BlobRef } from './types.js'
 
 export class LocalFsStorage extends StorageBackend {
   private readonly root: string
-  private readonly locks = new Map<string, Promise<void>>()
 
   constructor(rootDir: string) {
     super()
@@ -21,21 +20,6 @@ export class LocalFsStorage extends StorageBackend {
       throw new Error(`Storage key escapes root: ${key}`)
     }
     return full
-  }
-
-  private async withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(key) ?? Promise.resolve()
-    let release!: () => void
-    const next = new Promise<void>((resolve) => { release = resolve })
-    const tail = prev.then(() => next)
-    this.locks.set(key, tail)
-    await prev
-    try {
-      return await fn()
-    } finally {
-      release()
-      if (this.locks.get(key) === tail) this.locks.delete(key)
-    }
   }
 
   async get(key: string): Promise<Buffer | null> {
@@ -56,24 +40,14 @@ export class LocalFsStorage extends StorageBackend {
     await fs.rename(tmp, file)
     const expected = hash('sha256', data)
     const readBack = await fs.readFile(file)
-    const actual = hash('sha256', readBack)
-    if (actual !== expected) {
+    if (hash('sha256', readBack) !== expected) {
       throw new Error(`Storage read-back verification failed for ${key}`)
     }
     return { key, sha256: expected, bytes: data.byteLength }
   }
 
-  async putManifestIfRevision(manifestKey: string, manifest: UserManifest, expectedRevision: number): Promise<BlobRef> {
-    return this.withKeyLock(manifestKey, async () => {
-      const current = await this.getJson<UserManifest>(manifestKey)
-      checkManifestRevision(manifestKey, current?.revision ?? 0, expectedRevision, manifest.revision)
-      return this.putJson(manifestKey, manifest)
-    })
-  }
-
   async delete(key: string): Promise<void> {
-    const file = this.resolveKey(key)
-    await fs.rm(file, { force: true })
+    await fs.rm(this.resolveKey(key), { force: true })
   }
 
   async list(prefix: string): Promise<string[]> {
@@ -90,11 +64,8 @@ export class LocalFsStorage extends StorageBackend {
       }
       for (const entry of entries) {
         const full = path.join(dir, entry.name)
-        if (entry.isDirectory()) {
-          await walk(full)
-        } else if (entry.isFile()) {
-          results.push(full)
-        }
+        if (entry.isDirectory()) await walk(full)
+        else if (entry.isFile()) results.push(full)
       }
     }
     await walk(baseDir)

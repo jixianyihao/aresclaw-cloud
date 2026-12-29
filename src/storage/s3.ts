@@ -9,7 +9,7 @@ import {
 } from '@aws-sdk/client-s3'
 import type { S3Config } from '../config.js'
 import { allowedTransferEndpoint, signObject } from './presign-aws.js'
-import { RevisionConflictError, StorageBackend, checkManifestRevision, type BlobRef, type UserManifest } from './types.js'
+import { StorageBackend, type BlobRef } from './types.js'
 
 export class S3Storage extends StorageBackend {
   private readonly client: S3Client
@@ -93,32 +93,17 @@ export class S3Storage extends StorageBackend {
   }
 
   async get(key: string): Promise<Buffer | null> {
-    return (await this.readObject(key))?.data ?? null
-  }
-
-  private async readObject(key: string) {
     try {
       const resp = await this.client.send(
         new GetObjectCommand({ Bucket: this.bucket, Key: this.fullKey(key) }),
       )
       if (!resp.Body) return null
-      return { data: Buffer.from(await resp.Body.transformToByteArray()), etag: resp.ETag }
+      return Buffer.from(await resp.Body.transformToByteArray())
     } catch (err) {
       const name = (err as { name?: string; $metadata?: { httpStatusCode?: number } }).name
       const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
       if (name === 'NoSuchKey' || name === 'NotFound' || status === 404) return null
       throw err
-    }
-  }
-
-  override async matchesBlob(ref: BlobRef): Promise<boolean> {
-    if (!ref.etag) return false
-    try {
-      const obj = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: this.fullKey(ref.key) }))
-      return obj.ETag === ref.etag && obj.ContentLength === ref.bytes
-    } catch (error) {
-      if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404) return false
-      throw error
     }
   }
 
@@ -141,39 +126,6 @@ export class S3Storage extends StorageBackend {
       throw new Error(`S3 read-back SHA-256 verification failed for ${key}`)
     }
     return { key, sha256: expected, bytes: data.byteLength, etag: result.ETag }
-  }
-
-  async putManifestIfRevision(manifestKey: string, manifest: UserManifest, expectedRevision: number): Promise<BlobRef> {
-    const fullKey = this.fullKey(manifestKey)
-    const previous = await this.readObject(manifestKey)
-    const etag = previous?.etag
-    const current = previous ? JSON.parse(previous.data.toString('utf8')) as UserManifest : null
-    checkManifestRevision(manifestKey, current?.revision ?? 0, expectedRevision, manifest.revision)
-    const body = Buffer.from(JSON.stringify(manifest), 'utf8')
-    const expectedSha = hash('sha256', body)
-    try {
-      await this.client.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: fullKey,
-          Body: body,
-          ...(this.useConditionalPut ? (etag ? { IfMatch: etag } : { IfNoneMatch: '*' }) : {}),
-        }),
-      )
-    } catch (err) {
-      const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
-      const name = (err as { name?: string }).name
-      if (status === 412 || name === 'PreconditionFailed') {
-        throw new RevisionConflictError(`S3 CAS precondition failed for ${manifestKey}`)
-      }
-      // Unconditional replacement can publish an obsolete writer after a lease handoff.
-      throw err
-    }
-    const verify = await this.get(manifestKey)
-    if (!verify || hash('sha256', verify) !== expectedSha) {
-      throw new Error(`S3 manifest read-back verification failed for ${manifestKey}`)
-    }
-    return { key: manifestKey, sha256: expectedSha, bytes: body.byteLength }
   }
 
   async delete(key: string): Promise<void> {

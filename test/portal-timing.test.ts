@@ -52,36 +52,24 @@ it('labels the measured interval as overlay load and separates time before sendi
   const body = new Element()
   const window = new EventTarget()
   const posts: string[] = []
-  const confirmations: string[] = []
-  Object.assign(window, { confirm(text: string) { confirmations.push(text); return false } })
   let check!: () => Promise<void>
-  let supportsSandboxCreation = false
-  let policyUnavailable = false
   runInNewContext(script, {
-    window, location: { hash: '' }, document: { body, createElement: () => new Element(), getElementById() {} },
+    window, location: { hash: '', replace() {} }, document: { body, createElement: () => new Element(), getElementById() {} },
     sessionStorage: { getItem: () => JSON.stringify({ phase: '启动', start: 1000, elapsed: 1500 }), removeItem() {} },
     performance: { timeOrigin: 2600, now: () => 400 }, clearInterval() {}, AbortSignal,
     setTimeout(fn: typeof check) { check = fn },
     fetch: async (url: string, init: RequestInit = {}) => {
       if (init.method === 'POST') posts.push(url)
-      if (url.endsWith('/sync')) return Response.json({ revision: 7, includesFiles: true, includesSessions: false, skippedLargeFiles: 2 })
-      if (policyUnavailable && url.endsWith('/policy')) return new Response(null, { status: 503 })
-      return Response.json({ supportsSandboxCreation, ephemeral: true, backupEnabled: false })
+      if (url.endsWith('/sync')) return Response.json({ snapshotId: '1234567890abcdef', updatedAt: 100, skippedLargeFiles: 2 })
+      return Response.json({ reconnect: false, sandbox: { state: 'running' } })
     },
   })
-  await body.children[0]!.children.find(el => el.textContent === '休眠')!.click!()
-  assert.deepEqual(posts, [])
-  assert.match(confirmations[0]!, /文件/)
-  policyUnavailable = true
   await body.children[0]!.children.find(el => el.textContent === '保存')!.click!()
   assert.deepEqual(posts, ['/_ac/api/sync'])
-  assert.match(body.children[0]!.children[0]!.textContent, /未保存会话.*2 个超大文件未包含/)
-  const link = body.children[0]!.children.find(el => el.textContent.includes('新建沙盒'))! as Element & { hidden: boolean }
-  assert.equal(link.hidden, true)
-  for (supportsSandboxCreation of [false, true, false]) {
-    await check()
-    assert.equal(link.hidden, !supportsSandboxCreation)
-  }
+  assert.match(body.children[0]!.children[0]!.textContent, /已备份 12345678.*2 个超大文件未包含/)
+  const link = body.children[0]!.children.find(el => el.textContent.includes('新建沙盒'))!
+  assert.ok(link)
+  await check()
   window.dispatchEvent(new CustomEvent('ac:timing', { detail: { start: 5000, end: 6000, status: '未完成' } }))
   const panel = body.children[0]!.children.find(el => el.id === 'ac-timing')!
   const values = new Map(panel.children.map(row => [row.textContent, row.children[0]!.textContent]))

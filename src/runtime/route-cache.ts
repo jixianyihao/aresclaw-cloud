@@ -30,6 +30,10 @@ export class SandboxRouteCoordinator {
 
   constructor(private readonly deps: RouteCoordinatorDeps) {}
 
+  get hasSealBox(): boolean {
+    return Boolean(this.deps.sealBox)
+  }
+
   seal(value: string, context: string): string | null {
     return this.deps.sealBox ? this.deps.sealBox.seal(value, context) : null
   }
@@ -110,7 +114,7 @@ export class SandboxRouteCoordinator {
 
     const row = await this.deps.sandboxes.get(sandboxId)
     if (!row || row.ownerSub !== user || row.state !== 'running' || !row.cubeSandboxId) return null
-    const resolved = await this.deps.runtime.resolveRunning?.(sandboxId, user)
+    const resolved = this.deps.runtime.resolveRunning?.(row)
     if (!resolved || resolved.handle.user !== user || resolved.handle.id !== row.cubeSandboxId) return null
     const route = this.routeFields(sandboxId, resolved.handle, resolved.launchPath)
     return this.cacheRoute(sandboxId, {
@@ -219,7 +223,13 @@ export class SandboxRouteCoordinator {
     if (!launchPath) {
       const existing = grant ? entry.webCookies.get(grant) : entry.dshCookie
       if (existing) return { handle: entry.handle, dshCookie: existing }
-      launchPath = entry.launchPath ?? (await this.deps.control.startDshAndWait(entry.handle)).launchPath ?? undefined
+      if (entry.launchPath) {
+        launchPath = entry.launchPath
+      } else {
+        const ready = await this.deps.control.startDshAndWait(entry.handle)
+        if (ready.dshPid != null) entry.dshPid = ready.dshPid
+        launchPath = ready.launchPath ?? undefined
+      }
     }
     if (!launchPath) throw new Error('DSH started without launchPath')
     entry.launchPath = launchPath

@@ -1,29 +1,12 @@
-export type LifecycleMode = 'ephemeral' | 'standalone' | 'pause' | 'kill'
-
 export interface SandboxPolicy {
-  ephemeral: boolean
   idlePolicy: 'none' | 'pause' | 'kill'
   backupEnabled: boolean
   sessionPersist: boolean
 }
 
-export function policyForMode(mode: LifecycleMode): SandboxPolicy {
-  return {
-    ephemeral: mode === 'ephemeral',
-    idlePolicy: mode === 'standalone' ? 'none' : mode === 'pause' ? 'pause' : 'kill',
-    backupEnabled: mode !== 'ephemeral',
-    sessionPersist: true,
-  }
-}
-
-export function modeOf(policy: SandboxPolicy): LifecycleMode {
-  if (policy.ephemeral) return 'ephemeral'
-  return policy.idlePolicy === 'none' ? 'standalone' : policy.idlePolicy
-}
-
 // A governance override must not discard the only copy of a persistent workspace.
 export function governedIdlePolicy(policy: SandboxPolicy, requested: SandboxPolicy['idlePolicy']) {
-  return requested === 'kill' && !policy.ephemeral && !policy.backupEnabled ? policy.idlePolicy : requested
+  return requested === 'kill' && !policy.backupEnabled ? policy.idlePolicy : requested
 }
 
 export interface LifecycleTimingOverrides {
@@ -45,11 +28,8 @@ export function lifecycleTiming(policy: SandboxPolicy, overrides?: LifecycleTimi
       ? overrides.pauseRetentionSec * 1000
       : undefined
 
-  switch (modeOf(policy)) {
-    case 'ephemeral':
-      // Recycle at turn completion. Also cap an unused workspace with no completed turn.
-      return { timeoutSeconds: 300, idleMs: customIdleMs ?? 5 * minute, pauseRetentionMs: null }
-    case 'standalone':
+  switch (policy.idlePolicy) {
+    case 'none':
       return { timeoutSeconds: 86400, idleMs: null, pauseRetentionMs: null }
     case 'pause': {
       // Without a backup the suspended VM is the only copy. Retry connect on the same node.

@@ -16,7 +16,7 @@ import { createServer, request } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Environments, openDatabase, SandboxKeys } from '../src/agent/db.js'
+import { Environments, openDatabase } from '../src/agent/db.js'
 import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SecretBox } from '../src/auth/seal.js'
@@ -24,7 +24,6 @@ import { SessionStore } from '../src/auth/sessions.js'
 import { loadConfig } from '../src/config.js'
 import { CubeSandboxRuntime } from '../src/runtime/cubesandbox.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
-import { ResumeStore } from '../src/runtime/resume-store.js'
 import { createAresClawServer } from '../src/server/app.js'
 import { GatewayLifecycle } from '../src/server/lifecycle.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
@@ -113,8 +112,6 @@ async function main() {
   const sandboxes = new Sandboxes(db)
   await sandboxes.ensure()
   const box = new SecretBox(stateKey)
-  const keys = new SandboxKeys(db, box)
-  const resumeStore = new ResumeStore(db, box)
   const storage = new LocalFsStorage(dir)
   const redisSrv = await startLocalRespRedis()
 
@@ -144,18 +141,18 @@ async function main() {
   const accounts = new AccountStore()
   const users = Array.from({ length: USERS }, (_, i) => `user${i + 1}`)
   for (const user of users) {
-    accounts.add(user, '0'.repeat(64))
+    accounts.addPlaintextForDev(user, 'bench-pass')
     const cubeId = `cube-${user}`
-    await keys.record({ sandboxId: user, account: user, provider: 'cubesandbox', cubeSandboxId: cubeId, envdToken: 'envd-' + user })
-    await resumeStore.saveRunning(user, cubeId, {
-      cubeId, template: 'dsh-standard', traffic: 'traffic-' + user, createdAt: Date.now(), dshPid: 100, launchPath: '/?token=tok',
-    })
     const env = await new Environments(db, 30_000).acquire(user)
     const claimed = await sandboxes.claim(user, env.holder)
     await sandboxes.update(user, claimed.leaseEpoch, {
       state: 'running',
       cubeSandboxId: cubeId,
       templateId: 'dsh-standard',
+      dshPid: 100,
+      launchPath: '/?token=tok',
+      vmCreatedAt: Date.now(),
+      envdTokenEnc: box.seal('envd-' + user, `envd:${cubeId}`),
       trafficTokenEnc: box.seal('traffic-' + user, `traffic:${user}:${cubeId}`),
       dshCookieEnc: box.seal(`dsh=${user}`, `dsh:${user}:${cubeId}`),
     })
@@ -175,11 +172,9 @@ async function main() {
     const cache = new RedisCache(new RedisClient({
       mode: 'standalone', host: '127.0.0.1', port: redisSrv.port, db: 0, tls: false, prefix: 'bench:', commandTimeoutMs: 2000,
     }))
-    const sessions = new SessionStore({ ttlMs: 3600_000, cookieSecure: true })
-    await sessions.restorePasswords(db, accounts, stateKey)
-    sessions.enableSharedState({ db, cache })
+    const sessions = new SessionStore({ ttlMs: 3600_000, cookieSecure: true, db, cache })
     const lifecycle = new GatewayLifecycle()
-    const runtime = new CubeSandboxRuntime(config.cube, 180_000, config.guestDir, undefined, keys, resumeStore)
+    const runtime = new CubeSandboxRuntime(config.cube, 180_000, config.guestDir, undefined, sandboxes, box)
     const pool = new AccountSandboxPool({
       sandboxes, cache, sealBox: box, runtime, storage,
       getUserSessionState: (u) => sessions.getUserState(u),
@@ -198,7 +193,7 @@ async function main() {
 
   const cookies = new Map()
   for (const user of users) {
-    const session = await replicas[0].sessions.createPassword(user)
+    const session = await replicas[0].sessions.create(user)
     cookies.set(user, `${replicas[0].sessions.cookieName}=${session.token}`)
   }
 

@@ -1,31 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage } from 'node:http'
 import { parseCookie, stringifySetCookie } from 'cookie'
-import type { Database } from '../agent/db.js'
+import { Environments, OwnerBusy, type Database } from '../agent/db.js'
 import type { GatewayCache } from '../storage/redis.js'
-import type { WebGrant, WebOAuth } from './web-oauth.js'
+import type { OAuthCredentials, WebGrant, WebOAuth } from './web-oauth.js'
 
 function digestToken(token: string): string {
   return createHash('sha256').update(token).digest('hex')
 }
 
-function appendSetCookie(res: ServerResponse, cookie: string, cookieName: string): void {
-  const existing = typeof res.getHeader === 'function' ? res.getHeader('set-cookie') : undefined
-  const list = Array.isArray(existing)
-    ? existing.map(String)
-    : typeof existing === 'string'
-      ? [existing]
-      : []
-  const prefix = cookieName + '='
-  const next = list.filter((entry) => !entry.startsWith(prefix))
-  next.push(cookie)
-  res.setHeader('set-cookie', next.length === 1 ? next[0]! : next)
-}
-
 export function readUniqueCookie(req: IncomingMessage, name: string): string | undefined {
   const raw = req.headers.cookie
   if (!raw) return undefined
-  // Reject duplicate cookie names to defend against cookie tossing before parsing.
   const count = raw.split(';').filter((c) => c.trim().startsWith(name + '=')).length
   if (count !== 1) return undefined
   return parseCookie(raw, { decode: (v) => v })[name]
@@ -34,7 +20,6 @@ export function readUniqueCookie(req: IncomingMessage, name: string): string | u
 export interface UserSession {
   token: string
   user: string
-  epoch: string
   createdAt: number
   expiresAt: number
   lastActiveAt: number
@@ -45,45 +30,61 @@ export class OAuthStateUnavailable extends Error {
   constructor() { super('oauth-state-unavailable') }
 }
 
+type StoredRow = {
+  sid_hash: string
+  user_sub: string
+  oauth_enc: string | null
+  created_ms: number | string
+  expires_ms: number | string
+  last_active_ms: number | string
+} & Record<string, unknown>
+
+interface SessionRecord extends UserSession {
+  sidHash: string
+  credentials?: OAuthCredentials
+}
+
 interface FailureWindow {
   count: number
   resetAt: number
 }
 
+const SESSION_CACHE_TTL_SEC = 60
+
+/**
+ * Classic server-side session store: cookies hold only a 64-hex random `sid`.
+ * Multi-replica state lives in PG `ac_web_sessions` with optional Redis caching
+ * and per-session distributed locking for OAuth refresh.
+ */
 export class SessionStore {
-  private sessions = new Map<string, UserSession>()
-  private oauth?: WebOAuth
-  private readonly dshGrants = new WeakMap<WebGrant, WebGrant>()
-  private sharedDb?: Database
-  private cache?: GatewayCache
-  private readonly revoked = new Map<string, number>()
+  private readonly sessions = new Map<string, SessionRecord>()
+  private readonly refreshing = new Map<string, Promise<boolean>>()
   private readonly failures = new Map<string, FailureWindow>()
+  private oauth?: WebOAuth
+  private db?: Database
+  private cache?: GatewayCache
   private ttlMs: number
   private readonly clock: () => number
   readonly cookieName: string
   readonly cookieSecure: boolean
-  readonly cookieDomain?: string
 
   constructor(options: {
     ttlMs: number
     cookieSecure: boolean
-    cookieDomain?: string
     clock?: () => number
     db?: Database
     cache?: GatewayCache
   }) {
     this.ttlMs = options.ttlMs
     this.cookieSecure = options.cookieSecure
-    this.cookieDomain = options.cookieDomain?.trim() || undefined
-    // RFC 6265: __Host- cookies cannot carry a Domain attribute; use acaccess with Secure when sharing across project subdomains.
-    this.cookieName = this.cookieSecure && !this.cookieDomain ? '__Host-acaccess' : 'acaccess'
+    this.cookieName = this.cookieSecure ? '__Host-acaccess' : 'acaccess'
     this.clock = options.clock ?? Date.now
-    this.sharedDb = options.db
+    this.db = options.db
     this.cache = options.cache
   }
 
   enableSharedState(options: { db?: Database; cache?: GatewayCache }): void {
-    if (options.db) this.sharedDb = options.db
+    if (options.db) this.db = options.db
     if (options.cache) this.cache = options.cache
   }
 
@@ -94,6 +95,8 @@ export class SessionStore {
     this.oauth = oauth
     this.ttlMs = Math.min(this.ttlMs, 8 * 3600_000)
   }
+
+  // ---- Login Rate Limiting ----
 
   isRateLimited(ip: string): boolean {
     const entry = this.failures.get(ip)
@@ -120,397 +123,336 @@ export class SessionStore {
     } else {
       entry.count++
     }
-    if (this.cache) {
-      // Atomic INCR+EXPIRE across gateway replicas so distributed brute-force attempts accumulate.
-      void this.cache.checkRateLimit('loginfail:' + ip, 7, 60)
-    }
+    void this.cache?.checkRateLimit('loginfail:' + ip, 8, 60).catch(() => {})
   }
 
   clearFailures(ip: string): void {
     this.failures.delete(ip)
-    if (this.cache) void this.cache.delKey('ratelimit:loginfail:' + ip)
+    void this.cache?.delKey('ratelimit:loginfail:' + ip).catch(() => {})
   }
 
-  create(user: string, existingToken?: string): UserSession {
-    const session = this.issue(user)
-    if (existingToken) {
-      if (this.oauth) {
-        const old = this.oauth.openSession(existingToken, this.clock(), this.ttlMs)
-        if (old) this.forgetOAuth(old)
-      } else {
-        this.sessions.delete(digestToken(existingToken))
-      }
-    }
-    this.sessions.set(digestToken(session.token), session)
-    return session
-  }
+  // ---- Session CRUD ----
 
-  private issue(user: string): UserSession {
-    this.prune()
-    const now = this.clock()
-    // Keep one shared epoch across all concurrent devices/tabs for this user.
-    let epoch: string | undefined
-    for (const s of this.sessions.values()) {
-      if (s.user === user && s.expiresAt > now) {
-        epoch = s.epoch
-        break
-      }
-    }
+  private makeGrant(record: SessionRecord): WebGrant {
     return {
-      token: randomBytes(32).toString('base64url'),
+      user: record.user,
+      expired: () => !record.credentials || this.clock() >= (record.credentials.refreshAt ?? record.credentials.expires),
+      accessToken: async () => {
+        if (record.credentials && this.clock() < (record.credentials.refreshAt ?? record.credentials.expires)) {
+          return record.credentials.access
+        }
+        const ok = await this.refreshOAuth(record)
+        if (!ok || !record.credentials) throw new Error('OAuth login expired')
+        return record.credentials.access
+      },
+    }
+  }
+
+  async create(user: string, oldToken?: string, credentials?: OAuthCredentials): Promise<UserSession> {
+    if (oldToken) await this.revoke(oldToken)
+    const now = this.clock()
+    const token = randomBytes(32).toString('hex')
+    const sidHash = digestToken(token)
+    const oauthEnc = credentials && this.oauth ? this.oauth.sealCredentials(sidHash, credentials) : null
+    const record: SessionRecord = {
+      token,
+      sidHash,
       user,
-      epoch: epoch ?? randomBytes(12).toString('hex'),
       createdAt: now,
       expiresAt: now + this.ttlMs,
       lastActiveAt: now,
+      credentials,
     }
-  }
+    if (credentials) record.oauth = this.makeGrant(record)
 
-  getByToken(token: string | undefined): UserSession | undefined {
-    if (!token) return undefined
-    const hash = digestToken(token)
-    const session = this.sessions.get(hash)
-    if (!session) return undefined
-    if (session.expiresAt <= this.clock()) {
-      this.sessions.delete(hash)
-      return undefined
+    if (this.db) {
+      await this.db.rows(
+        `INSERT INTO ac_web_sessions(sid_hash,user_sub,oauth_enc,created_ms,expires_ms,last_active_ms)
+         VALUES(?,?,?,?,?,?)`,
+        sidHash, user, oauthEnc, record.createdAt, record.expiresAt, record.lastActiveAt,
+      )
     }
-    return session
-  }
-
-  private openOAuthFromRequest(req: IncomingMessage): { session: UserSession; hash: string } | undefined {
-    const value = this.readCookie(req)
-    if (!value || !this.oauth) return undefined
-    const session = this.oauth.openSession(value, this.clock(), this.ttlMs, req, token => this.getByToken(token))
-    if (!session) return undefined
-    const hash = digestToken(session.token)
-    if (this.revoked.has(hash)) return undefined
-    return { session, hash }
-  }
-
-  getFromRequest(req: IncomingMessage): UserSession | undefined {
-    const value = this.readCookie(req)
-    if (!value || !this.oauth) return this.getByToken(value)
-    const opened = this.openOAuthFromRequest(req)
-    if (!opened) return undefined
-    this.sessions.set(opened.hash, opened.session)
-    return opened.session
-  }
-
-  /** Stateless shared session lookup: validates OAuth revocations across replicas. */
-  async getSharedSession(req: IncomingMessage): Promise<UserSession | undefined> {
-    if (this.oauth) {
-      const opened = this.openOAuthFromRequest(req)
-      if (!opened) return undefined
-      if (await this.isOAuthRevoked(opened.hash)) {
-        this.forgetOAuth(opened.session)
-        return undefined
-      }
-      this.sessions.set(opened.hash, opened.session)
-      return opened.session
-    }
-    return this.getFromRequest(req)
-  }
-
-  private async isOAuthRevoked(hash: string): Promise<boolean> {
-    if (this.revoked.has(hash)) return true
     if (this.cache) {
-      const hit = await this.cache.getString('oauth:revoked:' + hash, this.sharedDb ? undefined : 'throw')
-        .catch(() => { throw new OAuthStateUnavailable() })
-      if (hit === '1') return true
+      const payload = JSON.stringify({
+        user, createdAt: record.createdAt, expiresAt: record.expiresAt, oauthEnc,
+      })
+      await this.cache.setString('sess:' + sidHash, payload, SESSION_CACHE_TTL_SEC).catch(() => {})
     }
-    if (this.sharedDb) {
-      const rows = await this.sharedDb.rows<{ expires_ms: number | string }>(
-        "SELECT expires_ms FROM ac_oauth_state WHERE token_hash=? AND kind='revoked' AND expires_ms>?",
-        'rev:' + hash,
-        this.clock(),
-      ).catch(() => { throw new OAuthStateUnavailable() })
-      if (rows.length > 0) return true
-    }
-    return false
-  }
-
-  private async readRotatedOAuth(rotKey: string): Promise<string | null> {
-    if (this.cache) {
-      const hit = await this.cache.getString('oauth:' + rotKey)
-      if (hit) return hit
-    }
-    if (this.sharedDb) {
-      const [row] = await this.sharedDb.rows<{ payload: string }>(
-        "SELECT payload FROM ac_oauth_state WHERE token_hash=? AND kind='rotated' AND expires_ms>?",
-        rotKey,
-        this.clock(),
-      ).catch(() => [])
-      if (row?.payload) return row.payload
-    }
-    return null
-  }
-
-  private async writeRotatedOAuth(rotKey: string, sealed: string): Promise<void> {
-    if (this.cache) await this.cache.setString('oauth:' + rotKey, sealed, 60)
-    if (this.sharedDb) {
-      await this.sharedDb.rows(
-        `INSERT INTO ac_oauth_state(token_hash,kind,payload,expires_ms) VALUES(?,'rotated',?,?)
-         ON CONFLICT(token_hash) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms`,
-        rotKey,
-        sealed,
-        this.clock() + 60_000,
-      ).catch(() => {})
-    }
-  }
-
-  private async acquireOAuthRefreshLock(hash: string): Promise<'busy' | 'unavailable' | (() => Promise<void>)> {
-    const holder = randomBytes(12).toString('hex')
-    const key = 'oauth-refresh:' + hash
-    const cache = this.cache
-    const redis = await cache?.tryAcquireLock(key, holder, 10_000, 'throw').catch(() => null)
-    if (redis === false) return 'busy'
-    const releaseRedis = async () => {
-      if (redis) await cache?.releaseLock(key, holder)
-    }
-    const db = this.sharedDb
-    if (!db) return redis ? releaseRedis : 'unavailable'
-
-    // Even a healthy replica must contend with peers that have lost Redis.
-    const rows = await db.rows(
-      `INSERT INTO ac_oauth_state(token_hash,kind,payload,expires_ms) VALUES(?,'lock',?,db_now_ms()+10000)
-       ON CONFLICT(token_hash) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms
-       WHERE ac_oauth_state.expires_ms<=db_now_ms() RETURNING token_hash`,
-      'lock:' + hash, holder,
-    ).catch(() => null)
-    if (!rows?.length) {
-      await releaseRedis()
-      return rows ? 'busy' : 'unavailable'
-    }
-    return async () => {
-      await db.rows(
-        "DELETE FROM ac_oauth_state WHERE token_hash=? AND kind='lock' AND payload=?",
-        'lock:' + hash, holder,
-      ).catch(() => {}) // The lease also expires if the database disconnects.
-      await releaseRedis()
-    }
+    this.sessions.set(token, record)
+    return record
   }
 
   readCookie(req: IncomingMessage): string | undefined {
     return readUniqueCookie(req, this.cookieName)
   }
 
-  private async refreshSharedOAuth(session: UserSession, grant: WebGrant, oauth: WebOAuth): Promise<boolean> {
-    const hash = digestToken(session.token)
-    const revision = oauth.grantRevision(grant)
-    const rotKey = `rot:${hash}:${revision}`
-    const reuse = async () => {
-      if (oauth.grantRevision(grant) > revision) return true
-      const sealed = await this.readRotatedOAuth(rotKey)
-      return !!sealed && oauth.applySealedSession(session, sealed, this.clock(), this.ttlMs)
+  getByToken(token: string | undefined): UserSession | undefined {
+    if (!token) return undefined
+    const s = this.sessions.get(token)
+    if (!s) return undefined
+    if (this.clock() > s.expiresAt) {
+      this.sessions.delete(token)
+      return undefined
     }
-    if (await reuse()) return true
-    const release = await this.acquireOAuthRefreshLock(hash)
-    if (release === 'unavailable') return false
-    if (release === 'busy') {
-      const deadline = Date.now() + 8_000
-      while (Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 25))
-        if (await reuse()) return true
+    return s
+  }
+
+  private hydrateRecord(
+    token: string,
+    sidHash: string,
+    data: { user: string; createdAt: number; expiresAt: number; oauthEnc: string | null },
+  ): SessionRecord | undefined {
+    const now = this.clock()
+    if (data.expiresAt <= now) return undefined
+    let credentials: OAuthCredentials | undefined
+    if (this.oauth) {
+      if (!data.oauthEnc) return undefined
+      const opened = this.oauth.openCredentials(sidHash, data.oauthEnc)
+      if (!opened || !this.oauth.isIdentityAllowed(opened.sub, data.user)) return undefined
+      credentials = opened
+    }
+    const existing = this.sessions.get(token)
+    if (existing && existing.user === data.user) {
+      existing.expiresAt = data.expiresAt
+      if (credentials) {
+        existing.credentials = credentials
+        existing.oauth ??= this.makeGrant(existing)
       }
-      return false
+      return existing
     }
+    const record: SessionRecord = {
+      token, sidHash, user: data.user,
+      createdAt: data.createdAt, expiresAt: data.expiresAt, lastActiveAt: now,
+      credentials,
+    }
+    if (credentials) record.oauth = this.makeGrant(record)
+    this.sessions.set(token, record)
+    return record
+  }
+
+  async getSharedSession(req: IncomingMessage): Promise<UserSession | undefined> {
+    const token = this.readCookie(req)
+    if (!token || !/^[a-f0-9]{64}$/.test(token)) return undefined
+    if (!this.db && !this.cache) return this.getByToken(token)
+
+    const sidHash = digestToken(token)
+    if (this.cache) {
+      const cached = await this.cache.getString('sess:' + sidHash).catch(() => null)
+      if (cached) {
+        try {
+          const parsed = JSON.parse(cached) as { user: string; createdAt: number; expiresAt: number; oauthEnc: string | null }
+          const rec = this.hydrateRecord(token, sidHash, parsed)
+          if (rec) return rec
+        } catch {}
+      }
+    }
+    if (!this.db) return this.getByToken(token)
+
+    const [row] = await this.db.rows<StoredRow>(
+      'SELECT sid_hash,user_sub,oauth_enc,created_ms,expires_ms,last_active_ms FROM ac_web_sessions WHERE sid_hash=?',
+      sidHash,
+    )
+    if (!row) {
+      this.sessions.delete(token)
+      return undefined
+    }
+    const data = {
+      user: String(row.user_sub),
+      createdAt: Number(row.created_ms),
+      expiresAt: Number(row.expires_ms),
+      oauthEnc: row.oauth_enc ? String(row.oauth_enc) : null,
+    }
+    const rec = this.hydrateRecord(token, sidHash, data)
+    if (!rec) {
+      this.sessions.delete(token)
+      return undefined
+    }
+    if (this.cache) {
+      await this.cache.setString('sess:' + sidHash, JSON.stringify(data), SESSION_CACHE_TTL_SEC).catch(() => {})
+    }
+    return rec
+  }
+
+  /** Refresh an expiring OAuth token under a short per-session lock (coalesced across replicas). */
+  async refreshOAuth(session: UserSession): Promise<boolean> {
+    const record = this.sessions.get(session.token)
+    if (!record?.oauth || !record.credentials || !this.oauth) return true
+    if (!record.oauth.expired()) return true
+
+    const existing = this.refreshing.get(record.sidHash)
+    if (existing) return existing
+
+    const work = this.runOAuthRefresh(record).finally(() => {
+      if (this.refreshing.get(record.sidHash) === work) this.refreshing.delete(record.sidHash)
+    })
+    this.refreshing.set(record.sidHash, work)
+    return work
+  }
+
+  private async runOAuthRefresh(record: SessionRecord): Promise<boolean> {
+    const oauth = this.oauth!
+    const lockKey = 'oauth:' + record.sidHash
+    const lockToken = randomBytes(12).toString('hex')
+    let redisLocked = false
+    let dbLease: Awaited<ReturnType<Environments['acquire']>> | undefined
+
     try {
-      if (!await reuse()) {
-        await grant.accessToken()
-        await this.writeRotatedOAuth(rotKey, oauth.sealSession(session))
+      if (this.cache) {
+        try {
+          redisLocked = await this.cache.tryAcquireLock(lockKey, lockToken, 15_000, 'throw')
+          if (!redisLocked) return await this.waitForPeerRefresh(record)
+        } catch {
+          if (!this.db) throw new OAuthStateUnavailable()
+        }
+      }
+      if (this.db) {
+        try {
+          dbLease = await new Environments(this.db, 15_000).acquire(':sess:' + record.sidHash)
+        } catch (err) {
+          if (err instanceof OwnerBusy) return await this.waitForPeerRefresh(record)
+          throw new OAuthStateUnavailable()
+        }
+      }
+
+      // Re-read DB under lock: another replica may have already rotated the token.
+      if (this.db) {
+        const [row] = await this.db.rows<StoredRow>(
+          'SELECT sid_hash,user_sub,oauth_enc,created_ms,expires_ms,last_active_ms FROM ac_web_sessions WHERE sid_hash=?',
+          record.sidHash,
+        )
+        if (!row) throw new Error('OAuth session revoked')
+        if (row.oauth_enc) {
+          const fresh = oauth.openCredentials(record.sidHash, String(row.oauth_enc))
+          if (fresh && this.clock() < (fresh.refreshAt ?? fresh.expires)) {
+            record.credentials = fresh
+            return true
+          }
+        }
+      }
+
+      const next = await oauth.refreshCredentials(record.credentials!)
+      record.credentials = next
+      const oauthEnc = oauth.sealCredentials(record.sidHash, next)
+      const now = this.clock()
+      if (this.db) {
+        const updated = await this.db.rows(
+          'UPDATE ac_web_sessions SET oauth_enc=?,last_active_ms=? WHERE sid_hash=? RETURNING sid_hash',
+          oauthEnc, now, record.sidHash,
+        )
+        if (!updated.length) throw new Error('OAuth session revoked')
+      }
+      if (this.cache) {
+        const payload = JSON.stringify({
+          user: record.user, createdAt: record.createdAt, expiresAt: record.expiresAt, oauthEnc,
+        })
+        await this.cache.setString('sess:' + record.sidHash, payload, SESSION_CACHE_TTL_SEC).catch(() => {})
       }
       return true
     } finally {
-      await release()
+      await dbLease?.release().catch(() => {})
+      if (redisLocked && this.cache) {
+        await this.cache.releaseLock(lockKey, lockToken).catch(() => {})
+      }
     }
   }
 
-  // Keep a stable identity for the DSH cookie cache. Long-running launches and
-  // background handshakes share the same refresh lock as the HTTP entry point.
+  private async waitForPeerRefresh(record: SessionRecord): Promise<boolean> {
+    if (!this.db || !this.oauth) return false
+    for (let i = 0; i < 8; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      const [row] = await this.db.rows<StoredRow>(
+        'SELECT sid_hash,user_sub,oauth_enc,created_ms,expires_ms,last_active_ms FROM ac_web_sessions WHERE sid_hash=?',
+        record.sidHash,
+      )
+      if (!row) throw new Error('OAuth session revoked')
+      if (row.oauth_enc) {
+        const fresh = this.oauth.openCredentials(record.sidHash, String(row.oauth_enc))
+        if (fresh && this.clock() < (fresh.refreshAt ?? fresh.expires)) {
+          record.credentials = fresh
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  async revoke(token: string): Promise<void> {
+    this.sessions.delete(token)
+    const sidHash = digestToken(token)
+    if (this.db) await this.db.rows('DELETE FROM ac_web_sessions WHERE sid_hash=?', sidHash)
+    if (this.cache) await this.cache.delKey('sess:' + sidHash).catch(() => {})
+  }
+
+  touch(user: string): void {
+    const now = this.clock()
+    for (const s of this.sessions.values()) {
+      if (s.user === user && now <= s.expiresAt) s.lastActiveAt = now
+    }
+  }
+
   dshGrant(session: UserSession): WebGrant | undefined {
-    const grant = session.oauth
-    const oauth = this.oauth
-    if (!grant || !oauth) return grant
-    let managed = this.dshGrants.get(grant)
-    if (!managed) {
-      managed = {
-        user: grant.user,
-        expired: () => grant.expired(),
-        accessToken: async () => {
-          if (this.getByToken(session.token) !== session) throw Error('OAuth session expired')
-          if (grant.expired() && (this.cache || this.sharedDb)) {
-            if (await this.isOAuthRevoked(digestToken(session.token))) throw Error('OAuth session revoked')
-            if (!await this.refreshSharedOAuth(session, grant, oauth) || grant.expired()) throw Error('oauth-refresh-busy')
-          }
-          return grant.accessToken()
-        },
-      }
-      this.dshGrants.set(grant, managed)
-    }
-    return managed
+    return session.oauth
   }
 
-  async refreshOAuth(session: UserSession, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-    const grant = session.oauth
-    if (!grant || !this.oauth) return true
-    if (grant.expired()) {
-      if (this.cache || this.sharedDb) {
-        if (!await this.refreshSharedOAuth(session, grant, this.oauth)) return false
-      } else {
-        await grant.accessToken()
+  async activeGrant(user: string): Promise<WebGrant | undefined> {
+    const now = this.clock()
+    for (const s of this.sessions.values()) {
+      if (s.user === user && now <= s.expiresAt && s.oauth && !s.oauth.expired()) return s.oauth
+    }
+    return undefined
+  }
+
+  getUserState(user: string): { activeCount: number; lastActiveAt: number } {
+    const now = this.clock()
+    let activeCount = 0
+    let lastActiveAt = 0
+    for (const [token, s] of this.sessions) {
+      if (now > s.expiresAt) {
+        this.sessions.delete(token)
+        continue
+      }
+      if (s.user === user) {
+        activeCount++
+        if (s.lastActiveAt > lastActiveAt) lastActiveAt = s.lastActiveAt
       }
     }
-    await this.renewOAuthCookie(session, req, res)
-    return true
+    return { activeCount, lastActiveAt }
   }
 
-  // A DSH handshake can rotate the token even if the enclosing operation later fails.
-  async withOAuthRenewal<T>(session: UserSession | undefined, req: IncomingMessage, res: ServerResponse,
-    action: (grant?: WebGrant) => Promise<T>): Promise<T> {
-    if (!session?.oauth) return action()
-    try {
-      return await action(this.dshGrant(session))
-    } finally {
-      if (!res.headersSent && !res.destroyed) await this.renewOAuthCookie(session, req, res)
+  listActiveUsers(): string[] {
+    const now = this.clock()
+    const users = new Set<string>()
+    for (const [token, s] of this.sessions) {
+      if (now > s.expiresAt) {
+        this.sessions.delete(token)
+        continue
+      }
+      users.add(s.user)
     }
-  }
-
-  private async renewOAuthCookie(session: UserSession, req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!session.oauth || !this.oauth?.needsRenewal(req, session.oauth)) return
-    if (await this.isOAuthRevoked(digestToken(session.token)) || this.getByToken(session.token) !== session) return
-    appendSetCookie(res, this.buildSetCookie(session.token), this.cookieName)
+    return [...users]
   }
 
   buildSetCookie(token: string): string {
-    let value = token
-    let maxAge = Math.floor(this.ttlMs / 1000)
-    if (this.oauth) {
-      const session = this.getByToken(token)
-      if (!session) throw Error('Invalid Web OAuth session')
-      maxAge = Math.ceil((session.expiresAt - this.clock()) / 1000)
-      value = this.oauth.sealSession(session)
-    }
-    const cookie = stringifySetCookie({
+    return stringifySetCookie({
       name: this.cookieName,
-      value,
-      maxAge: Math.max(0, maxAge),
-      path: '/',
-      ...(this.cookieDomain ? { domain: this.cookieDomain } : {}),
+      value: token,
       httpOnly: true,
       sameSite: 'lax',
+      path: '/',
+      maxAge: Math.floor(this.ttlMs / 1000),
       ...(this.cookieSecure ? { secure: true } : {}),
     })
-    if (this.oauth && cookie.length > 4096) {
-      this.sessions.delete(digestToken(token))
-      throw Error('Web OAuth session exceeds browser cookie limit')
-    }
-    return cookie
   }
 
   buildClearCookie(): string {
     return stringifySetCookie({
       name: this.cookieName,
       value: '',
-      maxAge: 0,
-      path: '/',
-      ...(this.cookieDomain ? { domain: this.cookieDomain } : {}),
       httpOnly: true,
       sameSite: 'lax',
+      path: '/',
+      maxAge: 0,
       ...(this.cookieSecure ? { secure: true } : {}),
     })
-  }
-
-  async revoke(token: string | undefined): Promise<UserSession | undefined> {
-    if (!token) return undefined
-    const hash = digestToken(token)
-    const existing = this.sessions.get(hash)
-    if (existing?.oauth || this.oauth) {
-      const expiresAt = existing?.expiresAt ?? (this.clock() + this.ttlMs)
-      // Keep the local session retryable until the authoritative store confirms revocation.
-      if (this.sharedDb) {
-        await this.sharedDb.rows(
-          `INSERT INTO ac_oauth_state(token_hash,kind,payload,expires_ms) VALUES(?,'revoked','1',?)
-           ON CONFLICT(token_hash) DO UPDATE SET expires_ms=excluded.expires_ms`,
-          'rev:' + hash,
-          expiresAt,
-        ).catch(() => { throw new OAuthStateUnavailable() })
-      }
-      if (this.cache) {
-        const ttlSec = Math.max(1, Math.ceil((expiresAt - this.clock()) / 1000))
-        const stored = await this.cache.setString('oauth:revoked:' + hash, '1', ttlSec)
-        if (!stored && !this.sharedDb) throw new OAuthStateUnavailable()
-      }
-      if (existing) this.forgetOAuth(existing)
-      else this.revoked.set(hash, expiresAt)
-    } else {
-      this.sessions.delete(hash)
-    }
-    return existing
-  }
-
-  // The browser clears the cookie on logout. Also reject stale in-flight copies on this owner.
-  private forgetOAuth(session: UserSession) {
-    const hash = digestToken(session.token)
-    this.revoked.set(hash, session.expiresAt)
-    this.sessions.delete(hash)
-  }
-
-  touch(user: string): number {
-    const now = this.clock()
-    for (const s of this.sessions.values()) {
-      if (s.user === user && s.expiresAt > now) {
-        s.lastActiveAt = now
-      }
-    }
-    return now
-  }
-
-  getUserState(user: string): { activeCount: number; epoch?: string; lastActiveAt: number; expiresAt: number } {
-    this.prune()
-    const now = this.clock()
-    let activeCount = 0
-    let epoch: string | undefined
-    let lastActiveAt = 0
-    let expiresAt = 0
-    for (const s of this.sessions.values()) {
-      if (s.user === user && s.expiresAt > now) {
-        activeCount++
-        epoch = s.epoch
-        lastActiveAt = Math.max(lastActiveAt, s.lastActiveAt)
-        expiresAt = Math.max(expiresAt, s.expiresAt)
-      }
-    }
-    return { activeCount, epoch, lastActiveAt, expiresAt }
-  }
-
-  listActiveUsers(): string[] {
-    this.prune()
-    const now = this.clock()
-    const users = new Set<string>()
-    for (const s of this.sessions.values()) {
-      if (s.expiresAt > now) users.add(s.user)
-    }
-    return [...users]
-  }
-
-  async activeGrant(user: string): Promise<WebGrant | undefined> {
-    for (const [hash, session] of this.sessions) {
-      if (session.user !== user || session.expiresAt <= this.clock() || !session.oauth) continue
-      if (await this.isOAuthRevoked(hash)) {
-        this.forgetOAuth(session)
-        continue
-      }
-      if (this.sessions.get(hash) === session) return this.dshGrant(session)
-    }
-    return undefined
-  }
-
-  prune(): void {
-    const now = this.clock()
-    for (const [hash, expires] of this.revoked) if (expires <= now) this.revoked.delete(hash)
-    for (const [hash, s] of this.sessions) {
-      if (s.expiresAt <= now) this.sessions.delete(hash)
-    }
   }
 }

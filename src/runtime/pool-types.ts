@@ -5,8 +5,7 @@ import type { BusinessTemplates, SandboxProfile } from '../agent/templates.js'
 import type { Sandboxes } from '../agent/sandboxes.js'
 import type { SecretBox } from '../auth/seal.js'
 import type { SandboxRun, BackupControl } from './sandbox-run.js'
-import type { ArchiveCheckpoint } from '../storage/reuse.js'
-import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
+import type { SyncReason } from '../storage/types.js'
 import type { WebGrant } from '../auth/web-oauth.js'
 import type { SandboxHandle, SandboxProvider, SandboxRuntime } from './types.js'
 
@@ -31,6 +30,15 @@ export interface LifecycleEvent {
 
 export type PoolState = 'sleeping' | 'waking' | 'running' | 'syncing' | 'paused' | 'error'
 
+export interface SyncSummary {
+  sandboxId: string
+  snapshotId: string | null
+  skippedLargeFiles: number
+  nextWakeAt: number | null
+  reason: SyncReason
+  syncedAt: number
+}
+
 export interface SandboxStatusView {
   state: PoolState
   skippedLargeFiles?: number
@@ -40,6 +48,7 @@ export interface SandboxStatusView {
   renewedAt: number | null
   lastSyncedAt: number | null
   lastSyncReason: SyncReason | null
+  lastSnapshotId?: string | null
   idleDeadline: number | null
   wsConnections: number
   syncError: string | null
@@ -55,23 +64,22 @@ export interface SandboxSummaryView {
   lastActiveAt: number
   createdAt: number
   allowSkillInstall: boolean
-  userPolicyMutable: boolean
 }
 
 export type SleepCommand =
-  | { id: string; action: 'pause' | 'destroy' | 'expire' | 'turn' }
+  | { id: string; action: 'pause' | 'destroy' | 'expire' }
   | { id: string; action: 'idle'; epoch: number }
 
 export interface ActiveEntry {
   sandboxId: string
   run: SandboxRun
   profile?: SandboxProfile
-  turnEnded?: boolean
   liveHandoff?: boolean
   oauthOnly?: boolean
+  dshPid?: number | null
   launchPath?: string
-  pendingDestroy?: { manifest: UserManifest | null; holder?: string }
-  paused?: { manifest: UserManifest; checkedAt: number; durable?: boolean }
+  pendingDestroy?: { holder?: string }
+  paused?: { checkedAt: number; nextWakeAt?: number | null; durable?: boolean }
   protectUntil: number
   runningSince: number
   renewing?: Promise<void>
@@ -82,7 +90,6 @@ export interface ActiveEntry {
   lastSyncedAt: number | null
   lastSyncReason: SyncReason | null
   lastSyncAttemptAt: number
-  checkpoint?: ArchiveCheckpoint
   wsConnections: number
   syncError: string | null
   syncFailures: number
@@ -132,11 +139,9 @@ export interface PoolLifecycleObserver {
   onSynced?(info: {
     user: string
     sandboxId: string
-    manifest: UserManifest
-    index: UserIndex | null
-    guestSnapshot?: string
+    snapshotId: string | null
     oversizedSkippedCount: number
-    nextWakeAt?: number | null
+    nextWakeAt: number | null
     syncedAt: number
   }): Promise<void> | void
   onPaused?(info: {
@@ -170,7 +175,6 @@ export interface AccountPoolOptions {
   cache?: GatewayCache
   sealBox?: Pick<SecretBox, 'seal' | 'open'>
   runtime: SandboxRuntime
-  storage: StorageBackend
   getUserSessionState: (user: string) => { activeCount: number; lastActiveAt: number }
   activeGrant?: (user: string) => Promise<WebGrant | undefined>
   idleTimeoutMs: number

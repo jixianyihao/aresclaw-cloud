@@ -16,7 +16,6 @@ const WS_HANDSHAKE_TIMEOUT_MS = 15_000
 export interface ReverseProxyCallbacks {
   onActivity?: (sandboxKey: string) => void
   onWsCountChange?: (sandboxKey: string, delta: number) => void
-  onDshFrame?: (chunk: Buffer) => void
   onUnauthorized?: () => void
   onProxyError?: (sandboxKey: string, err: Error) => void
   /** Stripped upstream path+query when proxying a path-prefixed workspace (/w/{id}/...). */
@@ -220,8 +219,6 @@ export function proxyWsToSandbox(
   const target = new URL(handle.serviceUrl.replace(/\/+$/, '') + reqUrl)
   const transport = target.protocol === 'https:' ? https : http
   const headers = buildUpstreamHeaders(req, handle, dshCookie, true, reqUrl)
-  const observe = target.pathname === '/api/remote.mux' ? callbacks.onDshFrame : undefined
-  if (observe) delete headers['sec-websocket-extensions']
   const upstream = transport.request(target, {
     method: 'GET',
     headers,
@@ -250,10 +247,6 @@ export function proxyWsToSandbox(
     if (head.length > 0) remote.write(head)
 
     callbacks.onWsCountChange?.(activityKey, 1)
-    if (observe && !upRes.headers['sec-websocket-extensions']) {
-      if (rest.length) observe(rest)
-      remote.on('data', observe)
-    }
     let closed = false
     const cleanup = () => {
       if (closed) return

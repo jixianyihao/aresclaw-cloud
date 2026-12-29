@@ -115,12 +115,7 @@ export interface PolicyAuditLog {
 }
 
 export interface SyncMetricsInput {
-  fileCount: number | null
-  filesS3Bytes: number | null
   oversizedSkippedCount: number
-  sessionCount: number | null
-  sessionsS3Bytes: number
-  revision: number
   syncedAt: number
   nextWakeAt: number | null
 }

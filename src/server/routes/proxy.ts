@@ -2,62 +2,36 @@ import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import type { FastifyInstance } from 'fastify'
 import { proxyHttpToSandbox, proxyWsToSandbox } from '../../proxy/reverse-proxy.js'
-import { writeDomainError, type ServerContext } from '../context.js'
-import { logError } from '../log.js'
-import { watchTurns } from '../fleet-events.js'
+import type { ServerContext } from '../context.js'
 import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
 import { authenticateWeb } from './auth.js'
 
 /**
- * Streaming pass-through plugin for machine Agent API (`/v1/agent/*`, `/v1/artifacts/*`),
- * warm static web assets, and native `dsh web` HTTP reverse proxy.
+ * Streaming pass-through plugin for native `dsh web` HTTP reverse proxy.
  * Uses `reply.hijack()` with a no-op content-type parser for zero-buffer streaming.
  */
 export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
-  const { config, sessions, pool, agent } = ctx.deps
+  const { sessions, pool } = ctx.deps
 
   app.removeAllContentTypeParsers()
   app.addContentTypeParser('*', (_req, _payload, done) => done(null))
-
-  const serveAgent = async (req: { raw: IncomingMessage }, reply: import('fastify').FastifyReply) => {
-    if (!agent) return reply.code(404).send({ error: 'agent-api-disabled' })
-    const expectedOrigin = ctx.resolveExpectedOrigin(req.raw)
-    const url = new URL(req.raw.url || '/', expectedOrigin)
-    reply.hijack()
-    try {
-      await agent.serve(req.raw, reply.raw, url, pool)
-    } catch (err) {
-      writeDomainError(reply.raw, err, ctx.metrics)
-    }
-  }
-
-  app.all('/v1/agent', serveAgent)
-  app.all('/v1/agent/*', serveAgent)
-  app.all('/v1/artifacts', serveAgent)
-  app.all('/v1/artifacts/*', serveAgent)
 
   app.all('/*', async (req, reply) => {
     const auth = await authenticateWeb(req.raw, reply, ctx)
     if (!auth) return reply
     const { session, expectedOrigin } = auth
-    if (ctx.serveWebAsset(req.raw, reply.raw)) {
-      reply.hijack()
-      return
-    }
 
     const url = new URL(req.raw.url || '/', expectedOrigin)
-    const route = parseSandboxContext(req.raw, url, session.user, config.workspaceDomain)
+    const route = parseSandboxContext(req.raw, url, session.user)
     const sandboxId = route.sandboxId
     if (sandboxId !== session.user && typeof pool.assertOwnedSandbox === 'function') {
       await pool.assertOwnedSandbox(session.user, sandboxId)
     }
 
-    const active = await sessions.withOAuthRenewal(session, req.raw, reply.raw,
-      () => ctx.resolveActive(session, sandboxId))
+    const active = await ctx.resolveActive(session, sandboxId)
     if (!active) {
       const innerPath = route.upstreamUrl.split('?', 1)[0]
-      const origin = route.mode === 'subdomain' ? config.publicOrigin : undefined
-      const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined, origin)
+      const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined)
       if (req.method === 'GET' && (innerPath === '/' || innerPath === '/index.html')) {
         return reply.code(303).header('location', portalUrl).send('')
       }
@@ -80,7 +54,7 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
 
 /** Native WebSocket upgrade handler attached directly to the underlying http(s).Server. */
 export function createUpgradeHandler(ctx: ServerContext) {
-  const { config, sessions, pool, lifecycle } = ctx.deps
+  const { sessions, pool, lifecycle } = ctx.deps
 
   return async (req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> => {
     const expectedOrigin = ctx.resolveExpectedOrigin(req)
@@ -91,9 +65,8 @@ export function createUpgradeHandler(ctx: ServerContext) {
       rawUrl.includes('\\') ||
       rawUrl.startsWith('/_ac/') ||
       req.method !== 'GET' ||
-      /^\/v1\/(agent|artifacts)(\/|$)/.test(rawUrl) ||
       req.headers.upgrade?.toLowerCase() !== 'websocket' ||
-      !isSandboxOriginAllowed(req, expectedOrigin, config.workspaceDomain) ||
+      !isSandboxOriginAllowed(req, expectedOrigin) ||
       (lifecycle && !lifecycle.ready)
     ) {
       socket.destroy()
@@ -105,7 +78,7 @@ export function createUpgradeHandler(ctx: ServerContext) {
       return
     }
     const wsUrl = new URL(rawUrl, expectedOrigin)
-    const route = parseSandboxContext(req, wsUrl, session.user, config.workspaceDomain)
+    const route = parseSandboxContext(req, wsUrl, session.user)
     const sandboxId = route.sandboxId
     if (sandboxId !== session.user && typeof pool.assertOwnedSandbox === 'function') {
       await pool.assertOwnedSandbox(session.user, sandboxId)
@@ -118,15 +91,6 @@ export function createUpgradeHandler(ctx: ServerContext) {
     }
     proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
       targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
-      onDshFrame: ctx.observeTurns ? watchTurns(
-        () => {
-          sessions.touch(session.user)
-          pool.recordActivity?.(sandboxId)
-        },
-        () => {
-          void pool.turnCompleted(sandboxId).catch((err) => logError('TURN_SYNC_FAILED', { sandboxId }, err))
-        },
-      ) : undefined,
       onWsCountChange: (key, delta) => {
         pool.adjustWsCount(key, delta)
         if (delta > 0) {

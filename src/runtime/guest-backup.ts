@@ -4,10 +4,18 @@ import http from 'node:http'
 import https from 'node:https'
 import { isDeepStrictEqual } from 'node:util'
 import { Sandbox } from 'e2b'
-import type { SandboxKeys } from '../agent/db.js'
 import { issueResticRepository } from '../backup-proxy/ticket.js'
 import { logWarn } from '../server/log.js'
 import type { SandboxHandle } from './types.js'
+
+export interface EnvdKeyBinding {
+  sandboxId: string
+  ownerSub: string
+  cubeSandboxId: string
+  envdToken: string
+}
+
+export type EnvdKeyResolver = (cubeSandboxId: string) => Promise<EnvdKeyBinding | null>
 
 type Epoch = string | number | bigint
 type Action = 'init' | 'restore' | 'start' | 'refresh' | 'snapshot' | 'stop'
@@ -113,7 +121,7 @@ async function execute(handle: SandboxHandle, token: string, input: string, time
 /** Internal operations only. Authorize each call against the initialized VM's binding. */
 export class GuestBackup {
   constructor(
-    private readonly keys: Pick<SandboxKeys, 'getActive'>,
+    private readonly resolveKey: EnvdKeyResolver,
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {}
 
@@ -126,11 +134,12 @@ export class GuestBackup {
     profilePersist = handle.profilePersist,
   ) {
     const sandboxId = handle.sandboxId ?? handle.user
-    const key = await this.keys.getActive(handle.id)
-    if (!key?.envd_token || key.revoked_ms !== null || !handle.cubeSandboxId || !handle.serviceToken ||
-        handle.provider !== 'cubesandbox' || key.provider !== handle.provider || handle.id !== handle.cubeSandboxId ||
-        (key.sandbox_id != null && key.sandbox_id !== sandboxId) ||
-        (key.account !== handle.user && key.account !== sandboxId) || key.cube_sandbox_id !== handle.cubeSandboxId ||
+    const key = handle.envdToken
+      ? { sandboxId, ownerSub: handle.user, cubeSandboxId: handle.cubeSandboxId ?? handle.id, envdToken: handle.envdToken }
+      : await this.resolveKey(handle.id)
+    if (!key?.envdToken || !handle.cubeSandboxId || !handle.serviceToken ||
+        handle.provider !== 'cubesandbox' || handle.id !== handle.cubeSandboxId ||
+        key.sandboxId !== sandboxId || key.ownerSub !== handle.user || key.cubeSandboxId !== handle.cubeSandboxId ||
         handle.serviceUrl !== new URL(this.env.CUBE_PROXY_URL || 'http://ac-cube-proxy').origin ||
         !/^\d{1,19}$/.test(String(epoch)) || (typeof epoch === 'number' && !Number.isSafeInteger(epoch))) {
       throw Error('Invalid backup sandbox binding')
@@ -157,7 +166,7 @@ export class GuestBackup {
     })
     try {
       const timeoutMs = action === 'start' || action === 'refresh' ? 20_000 : 300_000
-      const result = await execute(handle, key.envd_token, input, timeoutMs)
+      const result = await execute(handle, key.envdToken, input, timeoutMs)
       if (result?.ok !== true) throw Error()
       return result
     } catch {

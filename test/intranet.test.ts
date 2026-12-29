@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { it } from 'node:test'
 import { randomBytes } from 'node:crypto'
-import { openDatabase, SandboxKeys } from '../src/agent/db.js'
+import { Environments, openDatabase } from '../src/agent/db.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { SecretBox } from '../src/auth/seal.js'
 import { BusinessTemplates } from '../src/agent/templates.js'
 import { loadConfig } from '../src/config.js'
@@ -32,29 +33,25 @@ it('intranet DSH mode ignores host model settings and preserves explicit network
   } finally { process.env = before }
 })
 
-it('seals old and new envd credentials, binds them to the sandbox and clears revoked values', async () => {
+it('seals envd credentials onto sandboxes with cube-scoped AAD and clears them on termination', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'ac-keys-'))
   const db = await openDatabase(dir)
   try {
     const box = new SecretBox(randomBytes(32).toString('hex'))
-    const keys = new SandboxKeys(db,box)
-    const legacy = new SandboxKeys(db)
-    const record = { account: 'sub', sandboxId: 'sb-test', provider: 'cubesandbox', envdToken: 'test-token' }
-    await legacy.record({ ...record, cubeSandboxId: 'a' })
-    await keys.record({ ...record, cubeSandboxId: 'b' })
-    await keys.protectExisting()
-    await keys.protectExisting()
-    const [one, two] = await db.rows<{ envd_token: string }>(
-      'SELECT envd_token FROM ac_sandbox_keys WHERE sandbox_id=? ORDER BY cube_sandbox_id', record.sandboxId,
-    )
-    assert.match(one!.envd_token, /^v1:/)
-    assert.notEqual(one!.envd_token, two!.envd_token)
-    assert.throws(() => box.open(one!.envd_token, 'envd:b'))
-    assert.equal((await keys.getActive('a'))?.envd_token, record.envdToken)
-    await keys.revoke('a')
-    assert.equal((await db.rows("SELECT envd_token FROM ac_sandbox_keys WHERE cube_sandbox_id='a'"))[0]!.envd_token, '')
-    assert.equal((await keys.getActive('b'))?.envd_token, record.envdToken)
-  } finally { await db.close(); await rm(dir, {recursive:true,force:true}) }
+    const sandboxes = new Sandboxes(db)
+    await sandboxes.ensure()
+    const lease = await new Environments(db, 60_000).acquire('alice')
+    await sandboxes.claim('alice', lease.holder)
+    const sealedA = box.seal('token-a', 'envd:cube-a')
+    await sandboxes.update('alice', 1, { state: 'running', cubeSandboxId: 'cube-a', envdTokenEnc: sealedA })
+    const row = await sandboxes.getByCubeId('cube-a')
+    assert.match(row!.envdTokenEnc!, /^v1:/)
+    assert.equal(box.open(row!.envdTokenEnc!, 'envd:cube-a'), 'token-a')
+    assert.throws(() => box.open(row!.envdTokenEnc!, 'envd:cube-b'))
+    await sandboxes.update('alice', 1, { state: 'terminated' })
+    assert.equal((await sandboxes.get('alice'))?.envdTokenEnc, null)
+    await lease.release()
+  } finally { await db.close(); await rm(dir, { recursive: true, force: true }) }
 })
 
 it('selects an enabled, explicitly assigned template without reading plugin settings', async () => {
@@ -70,5 +67,5 @@ it('selects an enabled, explicitly assigned template without reading plugin sett
     assert.equal(await new BusinessTemplates(db, 'warm', 'phone').forAccount(''), 'ac-phone')
     await assert.rejects(pick.forAccount('n'), /disabled/)
     await assert.rejects(new BusinessTemplates(db, 'warm', 'missing').forAccount('u'), /missing/)
-  } finally { await db.close(); await rm(dir,{recursive:true,force:true}) }
+  } finally { await db.close(); await rm(dir, { recursive: true, force: true }) }
 })

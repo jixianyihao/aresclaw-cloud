@@ -17,8 +17,7 @@ export function validSandboxId(id: unknown): id is string {
 }
 
 export function sandboxPrefix(prefix: string, account: string, sandboxId = account): string {
-  // Existing Restic repositories keep their original object names across schema upgrades.
-  return prefix + 'users/' + account + '/workspaces/' + sandboxId + '/'
+  return prefix + 'users/' + account + '/sandboxes/' + sandboxId + '/'
 }
 
 /** Operations credentials are explicitly separate from each other and from the append-only proxy. */

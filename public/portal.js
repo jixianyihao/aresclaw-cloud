@@ -2,28 +2,25 @@ const el = (id) => document.getElementById(id)
 
 const STATE_LABELS = {
   sleeping: '未运行', paused: '已休眠', waking: '正在启动',
-  running: '运行中', syncing: '正在保存', error: '运行异常',
+  running: '运行中', syncing: '正在备份', error: '运行异常',
 }
 
 const EVENT_LABELS = {
   wake: '开始启动', 'sandbox-created': '运行环境已创建', 'sandbox-paused': '已休眠',
-  'sandbox-resumed': '已恢复运行', 'state-restored': '已恢复保存内容', 'dsh-ready': '对话已就绪',
-  'sync-ok': '保存完成', 'sync-skipped': '内容无变化', 'sync-error': '保存失败',
+  'sandbox-resumed': '已恢复运行', 'state-restored': '已恢复备份内容', 'dsh-ready': '对话已就绪',
+  'sync-ok': '备份完成', 'sync-skipped': '内容无变化', 'sync-error': '备份失败',
   sleep: '已结束运行', error: '运行异常',
 }
 
-const PROFILE_LABELS = { standard: '标准', developer: '开发', batch: '批处理' }
+const PROFILE_LABELS = { standard: '标准', developer: '开发' }
 
-let currentFiles = []
 let currentUser = ''
 let selectedSandboxId = new URLSearchParams(location.search).get('sandbox_id') || ''
 let sandboxList = []
 let profilesList = []
 let canCreate = false
-let selectedSessionId = null
 let busyAction = false
 let navigating = false
-let prepareAssets = false
 const openNewSandbox = location.hash === '#new-sandbox'
 
 function activeSandbox() {
@@ -51,13 +48,6 @@ function syncUrlSandbox() {
 
 function esc(value) {
   return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
-}
-
-function fmtBytes(bytes) {
-  if (!Number.isFinite(bytes)) return '—'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
 }
 
 function fmtTime(ts) {
@@ -102,7 +92,6 @@ const actionErrors = {
   'sandbox-forbidden': '无权访问该沙盒。',
   'invalid-sandbox-name': '请输入 1 到 64 个字符的沙盒名称。',
   'sandbox-limit-reached': '已达到沙盒数量上限，无法新建沙盒。',
-  'sandbox-policy-disabled': '暂时无法新建沙盒。',
   'profile-not-allowed': '当前账号不能使用这个沙盒类型。',
   'invalid-profile': '沙盒类型不可用，请重新选择。',
   'sandbox-quota-exceeded': '已达到同时运行的沙盒数量或资源上限，请将其他沙盒休眠后重试。',
@@ -163,12 +152,10 @@ function renderSandboxes() {
       const nextSandboxId = btn.dataset.sandboxId
       if (!nextSandboxId || nextSandboxId === selectedSandboxId || busyAction) return
       selectedSandboxId = nextSandboxId
-      selectedSessionId = null
       syncUrlSandbox()
       clearAlert()
       renderSandboxes()
-      void loadSaveScope().catch(() => {})
-      void refresh().catch((err) => showAlert('加载失败，请稍后重试。', 'error-bar'))
+      void refresh().catch(() => showAlert('加载失败，请稍后重试。', 'error-bar'))
     })
   }
   const canDelete = Boolean(current && !current.isDefault && current.state === 'sleeping')
@@ -178,46 +165,16 @@ function renderSandboxes() {
 
 async function loadSandboxesAndProfiles() {
   const requested = selectedSandboxId
-  try {
-    const [{ sandboxes, supportsSandboxCreation }, { profiles }] = await Promise.all([
-      api('/_ac/api/sandboxes'),
-      api('/_ac/api/profiles'),
-    ])
-    if (requested !== selectedSandboxId) return
-    sandboxList = sandboxes || []
-    profilesList = profiles || []
-    canCreate = supportsSandboxCreation === true && profilesList.length > 0
-    renderProfiles()
-    renderSandboxes()
-  } catch (err) {
-    if (err.status === 404) {
-      canCreate = false
-      el('sandboxBar')?.classList.add('hidden')
-      return
-    }
-    throw err
-  }
-}
-
-async function readSaveScope() {
-  try {
-    return await api(sandboxPath('/_ac/api/sandbox/policy'))
-  } catch (err) {
-    if (err.status !== 404) throw err
-  }
-}
-
-async function loadSaveScope() {
-  const requested = selectedSandboxId
-  const scope = await readSaveScope()
+  const [{ sandboxes }, { profiles }] = await Promise.all([
+    api('/_ac/api/sandboxes'),
+    api('/_ac/api/profiles'),
+  ])
   if (requested !== selectedSandboxId) return
-  const warning = el('policyWarning')
-  const excludesFiles = scope?.backupEnabled === false
-  const files = !excludesFiles ? '' : scope.ephemeral
-    ? '本轮对话结束后文件不会保留，请及时下载需要的文件。'
-    : '保存内容不包含沙盒文件。如需保留文件，请另行下载。'
-  warning.textContent = (scope?.sessionPersist === false ? '保存内容不包含会话。' : '') + files
-  warning.classList.toggle('hidden', !warning.textContent)
+  sandboxList = sandboxes || []
+  profilesList = profiles || []
+  canCreate = profilesList.length > 0
+  renderProfiles()
+  renderSandboxes()
 }
 
 el('newSandboxProfile')?.addEventListener('change', updateProfileSummary)
@@ -254,7 +211,6 @@ el('createSandboxForm')?.addEventListener('submit', (event) => {
     if (!created.sandbox_id || created.isDefault) throw new Error('未获取到新沙盒 ID')
     showCreateForm(false)
     selectedSandboxId = created.sandbox_id
-    selectedSessionId = null
     syncUrlSandbox()
     sandboxList.push(created)
     renderSandboxes()
@@ -268,7 +224,6 @@ el('createSandboxForm')?.addEventListener('submit', (event) => {
     } else {
       showAlert(`已创建「${created.name}」，进入时启动沙盒。`)
     }
-    await loadSaveScope().catch(() => {})
   })
 })
 
@@ -279,97 +234,20 @@ el('deleteSandboxBtn')?.addEventListener('click', () => {
   void runAction('正在删除沙盒…', async () => {
     await api(`/_ac/api/sandboxes/${encodeURIComponent(current.sandbox_id)}`, { method: 'DELETE' })
     selectedSandboxId = currentUser || ''
-    selectedSessionId = null
     syncUrlSandbox()
     await loadSandboxesAndProfiles()
-    await loadSaveScope().catch(() => {})
     showAlert(`已删除沙盒「${current.name}」。`)
   })
 })
 
-function renderFiles() {
-  const showDot = el('showDotfiles').checked
-  const visible = showDot ? currentFiles : currentFiles.filter((f) => !f.isDotfile)
-  const hiddenCount = currentFiles.length - visible.length
-  el('filesSummary').textContent = showDot
-    ? `共 ${visible.length} 个文件`
-    : `显示 ${visible.length} 个文件（已隐藏 ${hiddenCount} 个隐藏文件）`
-
-  const tbody = el('fileRows')
-  if (visible.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="3" class="empty">暂无匹配文件。</td></tr>'
-    return
-  }
-  tbody.innerHTML = visible
-    .map(
-      (f) => `<tr>
-        <td class="mono">${esc(f.path)}</td>
-        <td class="mono">${esc(fmtBytes(f.size))}</td>
-        <td><a class="btn btn-secondary" href="${esc(sandboxPath(`/_ac/api/files/download?path=${encodeURIComponent(f.path)}`))}">下载</a></td>
-      </tr>`,
-    )
-    .join('')
-}
-
-async function loadSessionDetail(sessionId) {
-  const requested = selectedSandboxId
-  selectedSessionId = sessionId
-  for (const node of document.querySelectorAll('.session-item')) {
-    node.classList.toggle('active', node.dataset.id === sessionId)
-  }
-  const view = el('transcriptView')
-  view.innerHTML = '<div class="empty">正在读取保存内容...</div>'
-  try {
-    const { session } = await api(sandboxPath(`/_ac/api/sessions/${encodeURIComponent(sessionId)}`))
-    if (selectedSandboxId !== requested || selectedSessionId !== sessionId) return
-    const header = `<div><strong>${esc(session.title)}</strong> <span class="muted">· ${esc(fmtTime(session.updatedAt))}</span></div>`
-    const body = (session.messages || [])
-      .map((m) => {
-        const tools = (m.tools || [])
-          .map((t) => `<span class="tool-tag">${esc(t.name)}${t.summary ? `: ${esc(t.summary)}` : ''}</span>`)
-          .join('')
-        const roleLabel = m.role === 'user' ? '用户' : m.role === 'assistant' ? '助手' : '工具输出'
-        return `<div class="msg ${esc(m.role)}">
-          <div class="msg-role">${roleLabel}</div>
-          ${m.text ? `<pre class="msg-body">${esc(m.text)}</pre>` : ''}
-          ${tools ? `<div class="tool-tags">${tools}</div>` : ''}
-        </div>`
-      })
-      .join('')
-    view.innerHTML = header + (body || '<div class="empty">此会话暂无可展示的文本消息。</div>')
-  } catch (err) {
-    if (selectedSandboxId !== requested || selectedSessionId !== sessionId) return
-    view.innerHTML = '<div class="empty">暂时无法加载会话，请稍后重试。</div>'
-  }
-}
-
-let legacyPortal = false
-
-async function readOverview() {
-  if (!legacyPortal) {
-    try {
-      return await api(sandboxPath('/_ac/api/overview'))
-    } catch (err) {
-      if (err.status !== 404) throw err
-      // Older running gateways can serve the new static files before the next restart.
-      legacyPortal = true
-    }
-  }
-  const [state, { sessions }, { files }] = await Promise.all([
-    api(sandboxPath('/_ac/api/state')), api(sandboxPath('/_ac/api/sessions')), api(sandboxPath('/_ac/api/files')),
-  ])
-  return { ...state, sessions, files }
-}
-
 async function refresh() {
   await loadSandboxesAndProfiles().catch(() => {})
   const requested = selectedSandboxId
-  const state = await readOverview()
+  const state = await api(sandboxPath('/_ac/api/overview'))
   if (requested !== selectedSandboxId) return
   if (requested && state.sandbox_id !== requested) throw new Error('返回的沙盒与选择不一致')
   currentUser = state.user || currentUser
   if (!selectedSandboxId && state.sandbox_id) selectedSandboxId = state.sandbox_id
-  prepareAssets = state.webAssets === true
 
   const selected = activeSandbox()
   const sandboxSuffix = selected ? ` · ${selected.name}` : ''
@@ -382,47 +260,20 @@ async function refresh() {
   el('metricState').textContent = pill.textContent
   el('metricIdle').textContent = selected?.name || '默认沙盒'
 
-  const m = state.manifest
-  el('metricRevision').textContent = m ? `v${m.revision}` : '尚未保存'
-  el('metricSynced').textContent = m ? `上次保存于 ${fmtTime(m.updatedAt)}` : '保存后可在门户查看'
-  el('metricSessions').textContent = String(m?.sessionCount ?? 0)
-  el('metricFiles').textContent = String(m?.fileCount ?? 0)
+  el('metricSnapshot').textContent = sb.lastSnapshotId ? sb.lastSnapshotId.slice(0, 12) : (sb.lastSyncedAt ? '本地持久' : '尚未备份')
+  el('metricSynced').textContent = sb.lastSyncedAt ? `上次备份于 ${fmtTime(sb.lastSyncedAt)}` : '进入沙盒后自动增量备份'
+  el('metricProfile').textContent = selected ? profileBadge(selected.profileCode) : '标准'
+  el('metricSkillNote').textContent = selected?.allowSkillInstall ? '支持安装个人技能' : '使用预装技能'
 
   el('wakeBtn').textContent = sb.state === 'running' ? '继续对话' : '进入沙盒'
   el('syncBtn').disabled = busyAction || sb.state !== 'running'
   el('sleepBtn').disabled = busyAction || sb.state !== 'running'
 
-  if (sb.syncError) showAlert('最近一次保存失败，请重试。', 'error-bar')
+  if (sb.syncError) showAlert('最近一次备份失败，请重试。', 'error-bar')
   const large = el('largeFileWarning')
   large.classList.toggle('hidden', !(sb.skippedLargeFiles > 0))
   large.textContent = sb.skippedLargeFiles > 0
-    ? `至少有 ${sb.skippedLargeFiles} 个文件超过 100 MiB，未能保存。请另行下载。` : ''
-
-  const sessionList = el('sessionList')
-  const sessions = state.sessions || []
-  if (sessions.length === 0) {
-    sessionList.innerHTML = '<div class="empty">暂无已保存会话。</div>'
-    el('transcriptView').innerHTML = '<div class="empty">暂无已保存会话。点击右上角「进入沙盒」开始对话。</div>'
-  } else {
-    sessionList.innerHTML = sessions
-      .map(
-        (s) => `<button type="button" class="session-item ${s.sessionId === selectedSessionId ? 'active' : ''}" data-id="${esc(s.sessionId)}">
-          <span class="session-title">${esc(s.title)}</span>
-          <span class="session-meta">${esc(fmtTime(s.updatedAt))} · ${esc(s.messageCount)} 条消息</span>
-          <span class="session-preview">${esc(s.preview || '')}</span>
-        </button>`,
-      )
-      .join('')
-    for (const node of sessionList.querySelectorAll('.session-item')) {
-      node.addEventListener('click', () => loadSessionDetail(node.dataset.id))
-    }
-    if (!selectedSessionId) {
-      void loadSessionDetail(sessions[0].sessionId)
-    }
-  }
-
-  currentFiles = state.files || []
-  renderFiles()
+    ? `至少有 ${sb.skippedLargeFiles} 个超大文件未能备份，请另行下载。` : ''
 
   const events = (state.events || []).filter(ev => Object.hasOwn(EVENT_LABELS, ev.type))
   const eventList = el('eventList')
@@ -464,15 +315,6 @@ async function runAction(label, fn) {
   }
 }
 
-function preloadAssets() {
-  if (prepareAssets) {
-    void api('/_ac/api/web-assets').then(urls => Promise.allSettled(urls.map(async url => {
-      const response = await fetch(url, { mode: 'same-origin', cache: 'force-cache', redirect: 'error' })
-      await response.arrayBuffer()
-    }))).catch(() => { /* The browser will load missing assets with the native page. */ })
-  }
-}
-
 function startLaunchTimer(phase, start) {
   const timer = el('launchTimer')
   const label = el('launchPhase')
@@ -497,21 +339,14 @@ async function enterSandbox() {
   const start = performance.now()
   const stopTimer = startLaunchTimer(phase, start)
   try {
-    const pending = api(sandboxPath('/_ac/api/wake'), { method: 'POST' })
-    preloadAssets()
-    const res = await pending
+    const res = await api(sandboxPath('/_ac/api/wake'), { method: 'POST' })
     const elapsed = performance.now() - start
     if (target && res.sandbox_id !== target) throw new Error('返回的沙盒与所选沙盒不一致')
     if (!res.redirect && target && target !== currentUser) throw new Error('未获取到新沙盒地址')
     const dest = new URL(res.redirect || '/', location.href)
     const timing = { phase, start: performance.timeOrigin + start, elapsed }
-    // Pass timing only to this navigation. Never share a conversation or a credential.
-    if (dest.origin === location.origin) {
-      const key = res.sandbox_id === currentUser ? '' : res.sandbox_id
-      try { sessionStorage.setItem('ac:launch:' + key, JSON.stringify(timing)) } catch { /* storage disabled */ }
-    } else {
-      dest.hash = 'ac-launch=' + encodeURIComponent(JSON.stringify(timing))
-    }
+    const key = res.sandbox_id === currentUser ? '' : res.sandbox_id
+    try { sessionStorage.setItem('ac:launch:' + key, JSON.stringify(timing)) } catch { /* storage disabled */ }
     location.href = dest.href
     navigating = true
   } finally {
@@ -524,45 +359,27 @@ el('wakeBtn').addEventListener('click', () => {
 })
 
 el('syncBtn').addEventListener('click', () => {
-  void runAction('正在保存…', async () => {
+  void runAction('正在备份…', async () => {
     const res = await api(sandboxPath('/_ac/api/sync'), { method: 'POST' })
-    const omitted = [res.includesSessions === false && '会话', res.includesFiles === false && '沙盒文件'].filter(Boolean)
     const skipped = Number(res.skippedLargeFiles) > 0 ? `，${res.skippedLargeFiles} 个超大文件未包含` : ''
-    showAlert(!res.revision ? '暂无可保存的内容。' : omitted.length
-      ? `版本 v${res.revision} 未保存${omitted.join('和')}${skipped}。` : `已保存至版本 v${res.revision}${skipped}。`)
+    showAlert(res.snapshotId
+      ? `已备份快照 ${res.snapshotId.slice(0, 12)}${skipped}。`
+      : res.updatedAt ? `备份已更新${skipped}。` : '当前沙盒未运行，无需备份。')
   })
 })
 
 el('sleepBtn').addEventListener('click', () => {
   void runAction('正在休眠…', async () => {
-    const scope = await readSaveScope()
-    if (scope?.ephemeral && !scope.backupEnabled &&
-        !window.confirm('结束本次运行后，沙盒中的文件将丢失。是否继续？')) return clearAlert()
     await api(sandboxPath('/_ac/api/sleep'), { method: 'POST' })
-    showAlert('沙盒已停止运行。')
+    showAlert('沙盒已休眠。')
   })
 })
-
-el('showDotfiles').addEventListener('change', renderFiles)
-
-for (const tab of document.querySelectorAll('.tab')) {
-  if (tab.dataset.tab === 'policy') continue
-  tab.addEventListener('click', () => {
-    clearAlert()
-    const target = tab.dataset.tab
-    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t === tab)
-    for (const panel of ['sessions', 'files', 'events']) {
-      el(`tab-${panel}`).classList.toggle('hidden', panel !== target)
-    }
-  })
-}
 
 void refresh()
   .then(() => {
     if (openNewSandbox) showCreateForm(true)
-    return loadSaveScope().catch(() => showAlert('暂时无法确认保存范围，请刷新后重试。', 'error-bar'))
   })
-  .catch((err) => showAlert('加载失败，请稍后重试。', 'error-bar'))
+  .catch(() => showAlert('加载失败，请稍后重试。', 'error-bar'))
 setInterval(() => {
   if (!busyAction) void refresh().catch(() => {})
 }, 8000)

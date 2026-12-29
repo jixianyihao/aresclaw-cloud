@@ -6,7 +6,6 @@ import type { AddressInfo } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { zstdCompressSync } from 'node:zlib'
 import { openDatabase } from '../src/agent/db.js'
 import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
@@ -14,11 +13,11 @@ import { SessionStore } from '../src/auth/sessions.js'
 import { WebOAuth } from '../src/auth/web-oauth.js'
 import { loadConfig } from '../src/config.js'
 import { authenticateDsh } from '../src/proxy/dsh-client.js'
-import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
 import type { SandboxRuntime } from '../src/runtime/types.js'
 import { createAresClawServer } from '../src/server/app.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
+import { mockGuestBackup } from './fixtures/mock-sandbox.js'
 import { startMockOidc } from './fixtures/mock-oidc.js'
 
 async function listen(t: TestContext, server: Server) {
@@ -61,7 +60,7 @@ async function setup(t: TestContext) {
   const serviceUrl = await listen(t, plugin)
   const dir = await mkdtemp(join(tmpdir(), 'ac-oidc-'))
   const accounts = new AccountStore()
-  accounts.add('demo1', '0'.repeat(64))
+  accounts.addPlaintextForDev('demo1', 'dev-pass')
   const sessions = new SessionStore({ ttlMs: 3600000, cookieSecure: false })
   const storage = new LocalFsStorage(dir)
   const runtime: SandboxRuntime = {
@@ -73,9 +72,6 @@ async function setup(t: TestContext) {
     control: {
       async startDshAndWait() { return { launchPath: '/?token=launch', dshPid: 1 } },
       async stopDsh() {},
-      async fingerprint() { return { fingerprint: 'empty', workEntries: 0, dshEntries: 0 } },
-      async exportArchive() { return zstdCompressSync(Buffer.alloc(1024)) },
-      async importArchive() {},
     },
     async destroy() {}, async pause() { return true },
     async connect() { return { connect: 1 } }, async extend() { return true },
@@ -83,17 +79,17 @@ async function setup(t: TestContext) {
   const db = await openDatabase(join(dir, 'db'))
   const sandboxes = new Sandboxes(db)
   await sandboxes.ensure()
-  await sandboxes.setPolicy('demo1', { ...policyForMode('pause'), backupEnabled: false }, 0)
   t.after(async () => {
     await db.close()
     await rm(dir, { recursive: true, force: true })
   })
   const pool = new AccountSandboxPool({
     sandboxes,
-    runtime, storage, getUserSessionState: user => sessions.getUserState(user),
+    guestBackup: mockGuestBackup(sandboxes),
+    runtime, getUserSessionState: user => sessions.getUserState(user),
     activeGrant: user => sessions.activeGrant(user), idleTimeoutMs: 60000, syncIntervalMs: 0, renewIntervalMs: 60000,
   })
-  const config = { ...loadConfig(), autoLoginUser: 'demo1', publicOrigin: 'http://127.0.0.1:14318', webAssets: undefined }
+  const config = { ...loadConfig(), autoLoginUser: 'demo1', publicOrigin: 'http://127.0.0.1:14318' }
   const env = {
     ARES_WEB_OAUTH_ISSUER: idp.issuer, ARES_WEB_OAUTH_CLIENT_ID: idp.clientId, ARES_WEB_OAUTH_CLIENT_SECRET: idp.clientSecret,
     ARES_WEB_OAUTH_USERS: JSON.stringify([{ issuer: idp.issuer, sub: idp.subject, user: 'demo1' }]),
@@ -237,7 +233,7 @@ it('maps enterprise OIDC users dynamically by verified ID token claim without a 
   idp.claims = { email: 'w0012@corp.example' }
 
   const accounts = new AccountStore()
-  accounts.add('static_override', '0'.repeat(64))
+  accounts.addPlaintextForDev('static_override', 'dev-pass')
   const baseEnv = {
     ARES_WEB_OAUTH_ISSUER: idp.issuer,
     ARES_WEB_OAUTH_CLIENT_ID: idp.clientId,
@@ -263,9 +259,6 @@ it('maps enterprise OIDC users dynamically by verified ID token claim without a 
     control: {
       async startDshAndWait() { return { launchPath: '/?token=launch', dshPid: 1 } },
       async stopDsh() {},
-      async fingerprint() { return { fingerprint: 'empty', workEntries: 0, dshEntries: 0 } },
-      async exportArchive() { return zstdCompressSync(Buffer.alloc(1024)) },
-      async importArchive() {},
     },
     async destroy() {}, async extend() { return true },
   }
@@ -278,10 +271,10 @@ it('maps enterprise OIDC users dynamically by verified ID token claim without a 
   })
   const pool = new AccountSandboxPool({
     sandboxes,
-    runtime, storage, getUserSessionState: u => sessions.getUserState(u),
+    runtime, getUserSessionState: u => sessions.getUserState(u),
     idleTimeoutMs: 60000, syncIntervalMs: 0, renewIntervalMs: 60000,
   })
-  const config = { ...loadConfig(), publicOrigin: 'http://127.0.0.1:14318', webAssets: undefined }
+  const config = { ...loadConfig(), publicOrigin: 'http://127.0.0.1:14318' }
   const oauth = WebOAuth.fromEnvironment(config.publicOrigin, accounts, baseEnv)!
   assert.equal(oauth.isAccountAllowed('w0012'), true)
   assert.equal(oauth.isAccountAllowed('bad user!'), false)
@@ -296,18 +289,15 @@ it('maps enterprise OIDC users dynamically by verified ID token claim without a 
     return fetch(origin + back.pathname + back.search, { headers: { cookie: flowCookie }, redirect: 'manual' })
   }
 
-  // Dynamic corporate user logs in without being listed in static AccountStore.
   const ok = await runFlow()
   assert.equal(ok.status, 303)
   const accessCookie = ok.headers.getSetCookie().find(c => c.startsWith('acaccess='))!.split(';')[0]!
   const state = await (await fetch(origin + '/_ac/api/state', { headers: { cookie: accessCookie } })).json() as { user: string }
   assert.equal(state.user, 'w0012')
 
-  // Reject unsafe characters in claim value.
   idp.claims = { email: '../bad@corp.example' }
   assert.equal((await runFlow()).status, 401)
 
-  // Static mapping still takes precedence when configured.
   idp.subject = 'override-sub'
   idp.claims = { email: 'w0099@corp.example' }
   const over = await runFlow()

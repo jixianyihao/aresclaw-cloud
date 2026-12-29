@@ -1,31 +1,22 @@
-import type { Ownership } from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
-import { BUILTIN_PROFILES, sandboxPolicyFromProfile, type BusinessTemplates, type SandboxProfile } from '../agent/templates.js'
-import { boundProfileCode, type SandboxRecord, type Sandboxes } from '../agent/sandboxes.js'
-import { governedIdlePolicy, lifecycleTiming, policyForMode, type SandboxPolicy } from './lifecycle-policy.js'
-import type { ActiveEntry, SandboxStatusView, SandboxSummaryView } from './pool-types.js'
-import type { SandboxRuntime } from './types.js'
-import type { BackupControl } from './sandbox-run.js'
+import { BUILTIN_PROFILES, type BusinessTemplates, type SandboxProfile } from '../agent/templates.js'
+import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
+import { governedIdlePolicy, lifecycleTiming } from './lifecycle-policy.js'
+import type { SandboxStatusView, SandboxSummaryView } from './pool-types.js'
 
 export interface SandboxManagerDeps {
   sandboxes: Sandboxes
   templates?: BusinessTemplates
   governance?: UserGovernanceStore
-  guestBackup?: BackupControl
-  runtime: SandboxRuntime
   idleTimeoutMs: number
   clock: () => number
   getUserSessionState: (user: string) => { activeCount: number; lastActiveAt: number }
   getSharedStatus: (user: string, sandboxId?: string) => Promise<SandboxStatusView>
   invalidateRoute: (sandboxId: string) => Promise<void>
-  withUserLock: <T>(key: string, fn: () => Promise<T>) => Promise<T>
-  withTransitionLock: <T>(key: string, fn: (owner: Ownership) => Promise<T>) => Promise<T>
-  ensureAttachedRunning: (user: string, sandboxId: string, owner: Ownership, opts: { bumpEpoch: boolean }) => Promise<ActiveEntry | null>
 }
 
 /**
- * Owns profile resolution, effective cooldown timing, sandbox CRUD,
- * ownership verification, and sandbox lifecycle policy updates.
+ * Owns profile resolution, effective cooldown timing, sandbox CRUD, and ownership verification.
  */
 export class SandboxManager {
   constructor(private readonly deps: SandboxManagerDeps) {}
@@ -60,16 +51,14 @@ export class SandboxManager {
     const { templates, governance } = this.deps
     if (!governance) {
       const profile = row?.idlePolicy === 'pause' || row?.state === 'paused'
-        ? await templates?.profileForAccount(user, boundProfileCode(row)) : undefined
+        ? await templates?.profileForAccount(user, row.profileCode) : undefined
       return row ? { ...lifecycleTiming(row, profile), idlePolicy: row.idlePolicy }
         : { timeoutSeconds: 86400, idleMs: this.deps.idleTimeoutMs, pauseRetentionMs: null, idlePolicy: 'pause' as const }
     }
-    // Resolve temporary admin overrides afresh. They are never the sandbox's saved mode.
-    const { effective: eff } = await governance.profilePolicy(user, templates, { boundCode: boundProfileCode(row) })
-    // The template supplies defaults at creation. Only explicit governance may override a saved mode.
+    const { effective: eff } = await governance.profilePolicy(user, templates, { boundCode: row?.profileCode })
     const useSavedMode = row && eff.sources.idle === 'profile'
     const idlePolicy = !row ? eff.idlePolicy : useSavedMode ? row.idlePolicy : governedIdlePolicy(row, eff.idlePolicy)
-    const policy = { ephemeral: false, backupEnabled: true, sessionPersist: true, ...row, idlePolicy }
+    const policy = { backupEnabled: true, sessionPersist: true, ...row, idlePolicy }
     const timing = lifecycleTiming(policy, {
       idlePauseSec: useSavedMode && idlePolicy !== eff.idlePolicy ? undefined : eff.idlePauseSec,
       pauseRetentionSec: eff.pauseRetentionSec === null && eff.idlePolicy === 'pause' ? 0 : eff.pauseRetentionSec,
@@ -106,7 +95,6 @@ export class SandboxManager {
         lastActiveAt: row.lastActiveAt,
         createdAt: row.createdAt,
         allowSkillInstall: prof.allowSkillInstall,
-        userPolicyMutable: prof.userPolicyMutable,
       })
     }
     if (!hasDefault) {
@@ -123,7 +111,6 @@ export class SandboxManager {
         lastActiveAt: this.deps.getUserSessionState(user).lastActiveAt || this.deps.clock(),
         createdAt: status.createdAt ?? this.deps.clock(),
         allowSkillInstall: profile.allowSkillInstall,
-        userPolicyMutable: profile.userPolicyMutable,
       })
     }
     return result
@@ -147,49 +134,11 @@ export class SandboxManager {
       lastActiveAt: row.lastActiveAt,
       createdAt: row.createdAt,
       allowSkillInstall: profile.allowSkillInstall,
-      userPolicyMutable: profile.userPolicyMutable,
     }
   }
 
   async deleteSandbox(user: string, sandboxId: string): Promise<void> {
     await this.deps.sandboxes.deleteSandbox(user, sandboxId)
     await this.deps.invalidateRoute(sandboxId)
-  }
-
-  async getSandboxPolicy(user: string, sandboxId = user) {
-    const row = await this.assertOwnedSandbox(user, sandboxId)
-    if (row) return row
-    const profile = await this.resolveProfile(user)
-    const policy = profile ? sandboxPolicyFromProfile(profile) : policyForMode('ephemeral')
-    return { ...policy, version: 0, profileCode: profile?.code ?? 'standard' }
-  }
-
-  async setSandboxPolicy(user: string, policy: SandboxPolicy, expectedVersion: number, sandboxId = user) {
-    return this.deps.withUserLock(sandboxId, async () => {
-      const existingRow = await this.assertOwnedSandbox(user, sandboxId)
-      if (this.deps.templates) {
-        const profile = await this.resolveProfile(user, boundProfileCode(existingRow))
-        if (profile && !profile.userPolicyMutable) {
-          throw Object.assign(new Error('sandbox-policy-immutable'), { statusCode: 403 })
-        }
-      }
-      if (policy.backupEnabled && !this.deps.guestBackup && this.deps.runtime.provider !== 'local') {
-        throw Error('sandbox-backup-unavailable')
-      }
-      return this.deps.withTransitionLock(sandboxId, async (owner) => {
-        const entry = await this.deps.ensureAttachedRunning(user, sandboxId, owner, { bumpEpoch: false })
-        if (entry) {
-          if (entry.state !== 'running') throw Error('sandbox-busy')
-          await entry.renewing
-          const row = await entry.run.change(entry.handle, this.deps.runtime, policy, expectedVersion)
-          entry.checkpoint = undefined
-          entry.turnEnded = false
-          return row
-        }
-        const current = await this.deps.sandboxes.get(sandboxId)
-        if (current && current.state !== 'terminated') throw Error('sandbox-busy')
-        return await this.deps.sandboxes.setPolicy(sandboxId, policy, expectedVersion)
-      })
-    })
   }
 }

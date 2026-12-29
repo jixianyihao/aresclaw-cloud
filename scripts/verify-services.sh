@@ -23,5 +23,4 @@ until docker exec "$pg" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && c
   sleep 1
 done
 echo TEMPORARY_POSTGRES_AND_MINIO_READY
-if [ -f test/agent.test.ts ]; then node --import tsx --test test/agent.test.ts; fi
 node --import tsx scripts/verify-local-e2e.ts

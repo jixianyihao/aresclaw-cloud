@@ -1,11 +1,12 @@
 import fs from 'node:fs'
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 
 const USERNAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/
 
-export type VerifierRecord =
-  | { kind: 'scrypt'; salt: Buffer; key: Buffer }
-  | { kind: 'legacy-sha256'; digest: Buffer }
+export interface VerifierRecord {
+  salt: Buffer
+  key: Buffer
+}
 
 export function validUsername(value: unknown): value is string {
   return typeof value === 'string' && USERNAME_RE.test(value)
@@ -19,27 +20,18 @@ export function hashPasswordScrypt(password: string): string {
 
 export function parseVerifier(raw: string): VerifierRecord {
   const trimmed = raw.trim()
-  if (trimmed.startsWith('scrypt:')) {
-    const parts = trimmed.split(':')
-    if (parts.length !== 3) throw new Error('Invalid scrypt verifier format')
-    const salt = Buffer.from(parts[1]!, 'hex')
-    const key = Buffer.from(parts[2]!, 'hex')
-    if (salt.length < 8 || key.length !== 32) throw new Error('Invalid scrypt verifier length')
-    return { kind: 'scrypt', salt, key }
-  }
-  if (/^[a-fA-F0-9]{64}$/.test(trimmed)) {
-    return { kind: 'legacy-sha256', digest: Buffer.from(trimmed, 'hex') }
-  }
-  throw new Error('Unsupported password verifier format')
+  if (!trimmed.startsWith('scrypt:')) throw new Error('Unsupported password verifier format')
+  const parts = trimmed.split(':')
+  if (parts.length !== 3) throw new Error('Invalid scrypt verifier format')
+  const salt = Buffer.from(parts[1]!, 'hex')
+  const key = Buffer.from(parts[2]!, 'hex')
+  if (salt.length < 8 || key.length !== 32) throw new Error('Invalid scrypt verifier length')
+  return { salt, key }
 }
 
 export function verifyPassword(password: string, record: VerifierRecord): boolean {
-  if (record.kind === 'scrypt') {
-    const derived = scryptSync(password, record.salt, record.key.length)
-    return timingSafeEqual(derived, record.key)
-  }
-  const digest = createHash('sha256').update(password, 'utf8').digest()
-  return digest.length === record.digest.length && timingSafeEqual(digest, record.digest)
+  const derived = scryptSync(password, record.salt, record.key.length)
+  return timingSafeEqual(derived, record.key)
 }
 
 export class AccountStore {
@@ -64,7 +56,6 @@ export class AccountStore {
     if (!validUsername(user)) return false
     const record = this.accounts.get(user)
     if (!record) {
-      // Constant-ish work on missing accounts.
       scryptSync(password, Buffer.alloc(16), 32)
       return false
     }
@@ -81,7 +72,7 @@ export class AccountStore {
   }
 
   static fromEnvString(spec: string): AccountStore {
-    // Format: "user1=scrypt:...,user2=<64-hex-sha256>"
+    // Format: "user1=scrypt:...,user2=scrypt:..."
     const store = new AccountStore()
     for (const entry of spec.split(',')) {
       const trimmed = entry.trim()

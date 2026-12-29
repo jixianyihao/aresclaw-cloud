@@ -3,7 +3,6 @@
 const MIN_INTERVAL_MS = 15_000
 let lastSent = 0
 let sleeping = false
-let createLink
 
 const SANDBOX_ID = typeof window.__ARES_SANDBOX_ID === 'string' ? window.__ARES_SANDBOX_ID : ''
 function apiPath(base, query = '') {
@@ -169,30 +168,19 @@ function mountCapsule() {
   async function runAction(sleep) {
     if (saveBtn.disabled) return
     saveBtn.disabled = sleepBtn.disabled = true
-    const label = sleep ? '休眠' : '保存'
+    const label = sleep ? '休眠' : '备份'
     status.textContent = label + '中…'
     try {
-      if (sleep) {
-        const check = await fetch(apiPath('/_ac/api/sandbox/policy'))
-        if (check.status === 401) return login()
-        if (!check.ok && check.status !== 404) throw Error()
-        const scope = check.ok ? await check.json() : null
-        if (scope?.ephemeral && !scope.backupEnabled &&
-            !window.confirm('结束本次运行后，沙盒中的文件将丢失。是否继续？')) {
-          status.textContent = '云沙盒'
-          return
-        }
-      }
       sleeping = sleep
       const res = await fetch(apiPath(sleep ? '/_ac/api/sleep' : '/_ac/api/sync'), { method: 'POST' })
       if (res.status === 401) return login()
       if (!res.ok) throw Error()
       if (sleep) return window.location.replace(apiPath('/_ac/'))
-      const { revision, includesSessions, includesFiles, skippedLargeFiles } = await res.json()
-      const omitted = [includesSessions === false && '会话', includesFiles === false && '沙盒文件'].filter(Boolean)
+      const { snapshotId, updatedAt, skippedLargeFiles } = await res.json()
       const skipped = Number(skippedLargeFiles) > 0 ? `，${skippedLargeFiles} 个超大文件未包含` : ''
-      status.textContent = !revision ? '暂无可保存的内容' : omitted.length
-        ? '本次未保存' + omitted.join('和') + skipped : `已保存 v${revision}${skipped}`
+      status.textContent = snapshotId
+        ? `已备份 ${snapshotId.slice(0, 8)}${skipped}`
+        : updatedAt ? `已更新${skipped}` : '暂无变化'
     } catch {
       sleeping = false
       status.textContent = label + '失败'
@@ -201,8 +189,7 @@ function mountCapsule() {
     }
   }
 
-  createLink = makeLink('+ 新建沙盒', apiPath('/_ac/') + '#new-sandbox')
-  createLink.hidden = true
+  const createLink = makeLink('+ 新建沙盒', apiPath('/_ac/') + '#new-sandbox')
   bar.append(
     status,
     makeLink('门户', apiPath('/_ac/')),
@@ -231,7 +218,6 @@ async function checkConnection() {
     if (!res.ok) return
     const data = await res.json()
     if (sleeping) return
-    if (createLink) createLink.hidden = data.supportsSandboxCreation !== true
     interval = 10_000
     if (data.reconnect) {
       if (++attempts > 3) {

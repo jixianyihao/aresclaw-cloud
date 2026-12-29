@@ -70,14 +70,11 @@ export class SandboxCatalog {
 
   async recordSyncMetrics(owner: string, id: string, input: SyncMetricsInput) {
     await this.ensureSchema()
-    // A stale checkpoint must not overwrite newer metrics or re-create a deleted sandbox.
     await this.db.rows(
-      `UPDATE sandboxes SET file_count=COALESCE(?,file_count), s3_bytes=COALESCE(?,s3_bytes),
-       session_count=COALESCE(?,session_count), sessions_s3_bytes=?, oversized_skipped_count=?,
-       last_sync_revision=?, last_synced_at=?, next_wake_at=?
-       WHERE owner_sub=? AND sandbox_id=? AND last_sync_revision<=?`,
-      input.fileCount, input.filesS3Bytes, input.sessionCount, input.sessionsS3Bytes, input.oversizedSkippedCount,
-      input.revision, utcIso(input.syncedAt), utcIso(input.nextWakeAt), owner, id, input.revision,
+      `UPDATE sandboxes SET oversized_skipped_count=?, last_sync_revision=last_sync_revision+1,
+       last_synced_at=?, next_wake_at=?
+       WHERE owner_sub=? AND sandbox_id=?`,
+      input.oversizedSkippedCount, utcIso(input.syncedAt), utcIso(input.nextWakeAt), owner, id,
     )
   }
 

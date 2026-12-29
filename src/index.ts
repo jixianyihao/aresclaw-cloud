@@ -1,22 +1,16 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { RedisCache, RedisClient } from './storage/redis.js'
 import { Sandboxes } from './agent/sandboxes.js'
 import { GatewayLifecycle } from './server/lifecycle.js'
 import { GuestBackup } from './runtime/guest-backup.js'
-import { AgentWorker } from './agent/worker.js'
-import { AgentApi } from './agent/http.js'
-import { Clients } from './agent/auth.js'
-import { Files } from './agent/files.js'
-import { Tasks } from './agent/tasks.js'
-import { Environments, openDatabase, SandboxKeys } from './agent/db.js'
+import { Environments, openDatabase } from './agent/db.js'
 import { UserGovernanceStore } from './agent/governance.js'
-import fs from 'node:fs'
-import path from 'node:path'
 import { loadConfig, type AppConfig } from './config.js'
 import { AccountStore } from './auth/accounts.js'
 import { loadHostDshCredentials } from './auth/host-credentials.js'
 import { SessionStore } from './auth/sessions.js'
 import { SecretBox } from './auth/seal.js'
-import { ResumeStore } from './runtime/resume-store.js'
 import { BusinessTemplates } from './agent/templates.js'
 import { WebOAuth } from './auth/web-oauth.js'
 import { LocalFsStorage } from './storage/local-fs.js'
@@ -61,6 +55,12 @@ function buildStorage(config: AppConfig): StorageBackend {
   return new LocalFsStorage(dir)
 }
 
+function positive(key: string, fallback: number): number {
+  const value = Number(process.env[key] ?? fallback)
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid ' + key)
+  return value
+}
+
 async function main(): Promise<void> {
   const config = loadConfig()
   const accounts = buildAccountStore(config)
@@ -68,7 +68,6 @@ async function main(): Promise<void> {
   const sessions = new SessionStore({
     ttlMs: config.sessionTtlMs,
     cookieSecure: config.cookieSecure,
-    cookieDomain: config.cookieDomain,
   })
   const storage = buildStorage(config)
   const cache = config.redis ? new RedisCache(new RedisClient(config.redis)) : undefined
@@ -78,11 +77,7 @@ async function main(): Promise<void> {
   if (config.cube && !box) {
     throw Error('CubeSandbox requires ARES_STATE_KEY')
   }
-  if (process.env.ARES_DATABASE_URL || cache) {
-    sessions.enableSharedState({ db: process.env.ARES_DATABASE_URL ? database : undefined, cache })
-  }
-  const sandboxKeys = new SandboxKeys(database, box)
-  await sandboxKeys.protectExisting()
+  sessions.enableSharedState({ db: database, cache })
 
   let modelProxy: ModelProxy | undefined
   let configuredProviders: string[] = []
@@ -113,43 +108,46 @@ async function main(): Promise<void> {
     if (providers.deepseek) modelProxyUrl = modelProxy.providerUrl('deepseek')
     if (providers['minimax-cn']) minimaxProxyUrl = modelProxy.providerUrl('minimax-cn')
   }
+
+  const sandboxes = new Sandboxes(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) })
+  await sandboxes.ensure()
+  const governance = new UserGovernanceStore(database)
+  await governance.ensure()
+
   const templates = config.cube
     ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
         process.env.ARES_ACCOUNT_TEMPLATES)
     : undefined
-  const standbySize = process.env.CUBE_STANDBY_SIZE ? Number(process.env.CUBE_STANDBY_SIZE) : 1
-  if (!Number.isSafeInteger(standbySize) || standbySize < 1) throw new Error('Invalid CUBE_STANDBY_SIZE')
+  const standbySize = positive('CUBE_STANDBY_SIZE', 1)
   const runtime: SandboxRuntime = config.cube
-    ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys,
-        box ? new ResumeStore(database, box) : undefined,
-        templates, config.maxWorkspaceArchiveBytes, standbySize)
+    ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxes, box, templates, standbySize)
     : new LocalRuntime({
         dataDir: config.dataDir,
         nodeBin: config.localNodeBin,
         dshBin: config.localDshBin,
         guestDir: config.guestDir,
-        maxArchiveBytes: config.maxWorkspaceArchiveBytes,
         modelProxyUrl,
         minimaxProxyUrl,
         modelProxyTokenProvider: modelProxy ? (u, id) => modelProxy!.issueToken(u, id) : undefined,
       })
 
-  const positive = (key: string, fallback: number) => {
-    const value = Number(process.env[key] ?? fallback)
-    if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid ' + key)
-    return value
+  const resolveEnvdKey = async (cubeSandboxId: string) => {
+    const row = await sandboxes.getByCubeId(cubeSandboxId)
+    if (!row?.envdTokenEnc || !box) return null
+    try {
+      return {
+        sandboxId: row.sandboxId,
+        ownerSub: row.ownerSub,
+        cubeSandboxId,
+        envdToken: box.open(row.envdTokenEnc, 'envd:' + cubeSandboxId),
+      }
+    } catch {
+      return null
+    }
   }
+
   const lifecycle = new GatewayLifecycle()
-  const sandboxes = new Sandboxes(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) })
-  const batch = process.env.CUBE_BATCH_TEMPLATE
-  if (config.cube && batch && batch === config.cube.template)
-    throw Error('CUBE_BATCH_TEMPLATE must differ from CUBE_TEMPLATE')
-  await sandboxes.ensure()
-  const governance = new UserGovernanceStore(database)
-  await governance.ensure()
   const enabled = (user: string) => accounts.has(user) || Boolean(oauth?.isAccountAllowed(user))
-  const clients = Clients.fromEnvironment(enabled)
-  // Short transition lock (30s): acquired only during state transitions, released immediately after commit.
   const environments = new Environments(database, positive('ARES_TRANSITION_LOCK_MS', 30_000))
   const pool = new AccountSandboxPool({
     sandboxes,
@@ -157,7 +155,7 @@ async function main(): Promise<void> {
     governance,
     cache,
     sealBox: box,
-    guestBackup: process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
+    guestBackup: process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(resolveEnvdKey) : undefined,
     native: {
       environments,
       enabled,
@@ -165,7 +163,6 @@ async function main(): Promise<void> {
       batchSize: positive('ARES_WAKE_BATCH', 10),
     },
     runtime,
-    storage,
     getUserSessionState: (u) => sessions.getUserState(u),
     activeGrant: (u) => sessions.activeGrant(u),
     idleTimeoutMs: config.idleTimeoutMs,
@@ -178,30 +175,6 @@ async function main(): Promise<void> {
   pool.startTicker(5_000)
   if (runtime instanceof CubeSandboxRuntime && process.env.CUBE_WARM_STANDBY === '1') runtime.startStandby()
 
-  const tasks = new Tasks(database)
-  const files = new Files(storage)
-  const batchRuntime = batch && config.cube
-    ? new CubeSandboxRuntime({ ...config.cube, template: batch }, 300_000, config.guestDir, modelProxy,
-        sandboxKeys, undefined, undefined, config.maxWorkspaceArchiveBytes)
-    : undefined
-  const worker = new AgentWorker({
-    tasks,
-    files,
-    pool,
-    runtime,
-    batchRuntime,
-    sandboxes,
-    account: (owner) => clients.account(owner),
-    revoke: (id) => modelProxy?.revokeSandbox(id),
-    concurrency: positive('ARES_RUN_CONCURRENCY', 4),
-    renewMs: config.renewIntervalMs,
-    maxRunMs: positive('ARES_MAX_RUN_MS', 3600000),
-  })
-  const cube = runtime instanceof CubeSandboxRuntime ? runtime : undefined
-  const agent = new AgentApi(clients, tasks, files, cube ? {
-    pool, sandboxes, db: database, cache, sandbox: handle => cube.userSandbox(handle),
-  } : undefined, worker)
-  worker.start()
   let lastReadyCheck = { at: 0, ok: true }
   const checkReady = async (): Promise<boolean> => {
     const now = Date.now()
@@ -213,21 +186,9 @@ async function main(): Promise<void> {
     lastReadyCheck = { at: Date.now(), ok }
     return ok
   }
-  let lastQueueMetrics = { at: 0, value: { queuedRuns: 0, oldestQueuedRunAgeSec: 0 } }
-  const getQueueMetrics = async () => {
-    const now = Date.now()
-    if (now - lastQueueMetrics.at < 5_000) return lastQueueMetrics.value
-    const [row] = await database.rows<{ count: string | number; oldest_ms: string | number | null }>(
-      "SELECT COUNT(*) AS count, MIN(created_ms) AS oldest_ms FROM ac_runs WHERE state='queued'",
-    )
-    const queuedRuns = Number(row?.count ?? 0)
-    const oldestMs = row?.oldest_ms == null ? null : Number(row.oldest_ms)
-    const oldestQueuedRunAgeSec = oldestMs != null && queuedRuns > 0 ? Math.max(0, Math.round((now - oldestMs) / 1000)) : 0
-    lastQueueMetrics = { at: now, value: { queuedRuns, oldestQueuedRunAgeSec } }
-    return lastQueueMetrics.value
-  }
+
   const server = createAresClawServer({
-    config, accounts, sessions, storage, pool, agent, oauth, lifecycle, cache, checkReady, getQueueMetrics,
+    config, accounts, sessions, storage, pool, oauth, lifecycle, cache, checkReady,
     governance, templates, adminToken: process.env.ARES_ADMIN_TOKEN,
   })
   await new Promise<void>((resolve) => {
@@ -242,10 +203,8 @@ async function main(): Promise<void> {
 
   const shutdown = async () => {
     console.log('Shutting down gracefully (draining connections)...')
-    const draining = worker.close()
     await lifecycle.drain()
     server.close()
-    await draining
     await pool.shutdownAll()
     if (runtime instanceof CubeSandboxRuntime) await runtime.stopStandby().catch(() => {})
     await cache?.close().catch(() => {})

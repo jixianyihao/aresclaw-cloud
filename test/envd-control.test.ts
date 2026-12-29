@@ -44,7 +44,7 @@ it('keeps CubeProxy HTTP and WebSocket requests on the DSH port', () => {
 
 it('starts one DSH per instance and waits for a complete login address across stdout chunks', async () => {
   let calls = 0
-  const control = new EnvdControl('guest')
+  const control = new EnvdControl()
   const sandbox = {
     commands: {
       async run(cmd: string, opts: {onStdout: (data: string) => void; user: string; timeoutMs: number}) {
@@ -64,7 +64,6 @@ it('starts one DSH per instance and waits for a complete login address across st
   assert.equal(first, next)
   assert.equal(first.launchPath, '/?token=first_second')
   assert.equal(calls, 1)
-  await assert.rejects(control.importArchive(handle, 'workspace', Buffer.from('x')), /stopped/)
   control.detach(handle)
   assert.throws(() => control.startDshAndWait(handle), /not attached/)
 })

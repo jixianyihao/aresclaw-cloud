@@ -9,11 +9,11 @@ import { resticSigningKey, verifyResticTicket } from '../src/backup-proxy/ticket
 
 const snapshotId = 'd'.repeat(64)
 const key = {
-  sandbox_id: 'alice', account: 'alice', provider: 'cubesandbox', cube_sandbox_id: 'vm',
-  envd_token: 'initialized', created_ms: 1, updated_ms: 1, revoked_ms: null,
+  sandboxId: 'alice', ownerSub: 'alice', cubeSandboxId: 'vm', envdToken: 'initialized',
 }
+const resolveKey = async () => key
 const handle: SandboxHandle = {
-  id: 'vm', user: key.account, provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy',
+  id: 'vm', user: key.ownerSub, provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy',
   serviceToken: 'traffic', cubeSandboxId: 'vm', workDir: '/workspace/project',
   dshHome: '/home/user/.dsh-cloud', createdAt: 1, renewedAt: 1,
 }
@@ -102,7 +102,7 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   assert.ok(addr && typeof addr !== 'string')
   env.CUBE_PROXY_URL = 'http://127.0.0.1:' + addr.port
   const h = { ...handle, serviceUrl: env.CUBE_PROXY_URL }
-  const service = new GuestBackup({ getActive: async () => key }, env)
+  const service = new GuestBackup(resolveKey, env)
   await service.init(h, 42)
   await service.restore({ ...h, profilePersist: true, allowSkillInstall: false }, '42', snapshotId, false)
   await assert.rejects(service.start(h, 42n), /sandbox-backup-unavailable/)
@@ -115,12 +115,12 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   fail = true
   await assert.rejects(service.snapshot(h, 42), { message: 'Guest backup snapshot failed' })
   fail = false
-  await new GuestBackup({ getActive: async () => key }, { CUBE_PROXY_URL: h.serviceUrl }).stop(h, 42)
+  await new GuestBackup(resolveKey, { CUBE_PROXY_URL: h.serviceUrl }).stop(h, 42)
   assert.deepEqual(requests, ['init', 'restore', 'start', 'start', 'snapshot', 'refresh', 'snapshot', 'stop'])
 })
 
 it('rejects stale or mismatched VM bindings and ambiguous restore inputs before contacting envd', async () => {
-  const service = new GuestBackup({ getActive: async () => key }, {})
+  const service = new GuestBackup(resolveKey, {})
   for (const snapshot of ['latest', '', 'a'.repeat(12), '-'.repeat(64)]) {
     await assert.rejects(service.restore(handle, 42, snapshot), /full restic snapshot ID/)
   }
@@ -128,8 +128,8 @@ it('rejects stale or mismatched VM bindings and ambiguous restore inputs before 
     { serviceToken: '' }, { id: 'other' }, { provider: 'local' as const }]) {
     await assert.rejects(service.start({ ...handle, ...mismatch }, 42), /binding/)
   }
-  for (const record of [null, { ...key, revoked_ms: 42 }, { ...key, envd_token: '' }]) {
-    await assert.rejects(new GuestBackup({ getActive: async () => record }).stop(handle, 42), /binding/)
+  for (const record of [null, { ...key, envdToken: '' }]) {
+    await assert.rejects(new GuestBackup(async () => record).stop(handle, 42), /binding/)
   }
   await assert.rejects(service.start(handle, 42), /RESTIC_PASSWORD/)
 })

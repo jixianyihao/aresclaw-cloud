@@ -19,8 +19,8 @@ import { createAresClawServer } from '../src/server/app.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 
 describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 metrics', () => {
-  it('ships additive 006 migration file without breaking earlier migrations', () => {
-    const mig = new URL('../deploy/intranet/sql/migrations/006_user_governance_and_metrics.sql', import.meta.url)
+  it('ships unified 001_init.sql migration file', () => {
+    const mig = new URL('../deploy/intranet/sql/migrations/001_init.sql', import.meta.url)
     assert.equal(existsSync(mig), true)
   })
 
@@ -97,9 +97,9 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       assert.equal(sbAfterDelete?.profileCode, 'developer')
 
       // lifecycleTiming respects custom cooldowns & VIP none
-      assert.equal(lifecycleTiming({ ephemeral: false, idlePolicy: 'none', backupEnabled: true, sessionPersist: true }).idleMs, null)
-      assert.equal(lifecycleTiming({ ephemeral: false, idlePolicy: 'pause', backupEnabled: true, sessionPersist: true }, { idlePauseSec: 7200, pauseRetentionSec: 0 }).idleMs, 7_200_000)
-      assert.equal(lifecycleTiming({ ephemeral: false, idlePolicy: 'pause', backupEnabled: true, sessionPersist: true }, { idlePauseSec: 7200, pauseRetentionSec: 0 }).pauseRetentionMs, null)
+      assert.equal(lifecycleTiming({ idlePolicy: 'none', backupEnabled: true, sessionPersist: true }).idleMs, null)
+      assert.equal(lifecycleTiming({ idlePolicy: 'pause', backupEnabled: true, sessionPersist: true }, { idlePauseSec: 7200, pauseRetentionSec: 0 }).idleMs, 7_200_000)
+      assert.equal(lifecycleTiming({ idlePolicy: 'pause', backupEnabled: true, sessionPersist: true }, { idlePauseSec: 7200, pauseRetentionSec: 0 }).pauseRetentionMs, null)
     } finally {
       await db.close()
       await rm(dir, { recursive: true, force: true })
@@ -140,16 +140,12 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       assert.equal(b.bootCount, 1)
       assert.equal(b.leaseEpoch, 3)
 
-      const input = {
-        fileCount: 3, filesS3Bytes: 1000, sessionCount: 4, sessionsS3Bytes: 500,
-        revision: 2, oversizedSkippedCount: 0, syncedAt: Date.now(), nextWakeAt: null,
-      }
-      await gov.catalog.recordSyncMetrics(user, 'A', input)
-      await gov.catalog.recordSyncMetrics(user, 'B', {
-        ...input, fileCount: 2, filesS3Bytes: 2000, sessionCount: 6, sessionsS3Bytes: 700,
-      })
-      await gov.catalog.recordSyncMetrics(user, 'B', { ...input, revision: 1 })
-      await gov.catalog.recordSyncMetrics('other', 'B', { ...input, revision: 3 })
+      const syncInput = { oversizedSkippedCount: 0, syncedAt: Date.now(), nextWakeAt: null }
+      await gov.catalog.recordSyncMetrics(user, 'A', syncInput)
+      await gov.catalog.recordSyncMetrics(user, 'B', syncInput)
+      await gov.catalog.recordSyncMetrics('other', 'B', syncInput)
+      await db.rows("UPDATE sandboxes SET file_count=3,s3_bytes=1000,session_count=4,sessions_s3_bytes=500 WHERE sandbox_id='A'")
+      await db.rows("UPDATE sandboxes SET file_count=2,s3_bytes=2000,session_count=6,sessions_s3_bytes=700 WHERE sandbox_id='B'")
       await gov.recordArtifactDelta('other', 'B', { countDelta: 1, bytesDelta: 999 })
       await gov.recordArtifactDelta(user, 'A', { countDelta: 1, bytesDelta: 100 })
       await gov.upsertUserPolicy(user, { s3QuotaBytes: 5000 })
@@ -157,6 +153,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       assert.equal(summary.sandboxes.length, 2)
       assert.equal('cube_sandbox_id' in summary.sandboxes[0]!, false)
       assert.equal(summary.sandboxes.find(s => s.sandbox_id === 'B')!.artifactCount, 0)
+      assert.equal(summary.sandboxes.find(s => s.sandbox_id === 'B')!.lastSyncRevision, 1)
       assert.equal(summary.storage.filesBytes, 3000)
       assert.equal(summary.storage.sessionsBytes, 1200)
       assert.equal(summary.storage.artifactsBytes, 100)
@@ -171,7 +168,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       assert.equal(overview.s3TotalBytes, 4300)
 
       await db.rows("DELETE FROM sandboxes WHERE sandbox_id='A'")
-      await gov.catalog.recordSyncMetrics(user, 'A', input)
+      await gov.catalog.recordSyncMetrics(user, 'A', syncInput)
       await gov.recordArtifactDelta(user, 'A', { countDelta: 1, bytesDelta: 100 })
       assert.deepEqual((await gov.listSandboxes()).map(s => s.sandbox_id), ['B'])
       assert.equal((await gov.getUserSandboxSummary(user)).storage.totalBytes, 2700)
@@ -196,13 +193,11 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
 
       const sandboxes = new Sandboxes(db)
       await sandboxes.ensure()
-      const storage = new LocalFsStorage(join(dir, 's3'))
       const { runtime, pausedIds } = makeFakeRuntime(dsh.url, () => now)
       const pool = new AccountSandboxPool({
         sandboxes,
         governance: gov,
         runtime,
-        storage,
         getUserSessionState: () => ({ activeCount: 1, lastActiveAt: startedAt }),
         idleTimeoutMs: 15 * 60_000, // default 15m — overridden per user by governance!
         syncIntervalMs: 0,
@@ -214,7 +209,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       await pool.wake('act1')
       await pool.wake('nor1')
 
-      // Trigger manual sync for nor1 to populate file + session S3 metrics
+      // Trigger manual sync for nor1 to record sync metrics + artifact delta
       await pool.sync('nor1', 'manual')
       await gov.recordArtifactDelta('nor1', 'nor1', { countDelta: 2, bytesDelta: 2048 })
 
@@ -222,14 +217,10 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       assert.equal(summary.sandboxes[0]?.sandboxState, 'running')
       assert.equal(summary.sandboxes[0]?.bootCount, 1)
       assert.equal(summary.sandboxes.length, 1)
-      assert.ok((summary.sandboxes[0]?.filesS3Bytes ?? 0) > 0)
-      assert.ok((summary.sandboxes[0]?.sessionsS3Bytes ?? 0) > 0)
+      assert.equal(summary.sandboxes[0]?.lastSyncRevision, 1)
       assert.equal(summary.sandboxes[0]?.artifactCount, 2)
       assert.equal(summary.sandboxes[0]?.artifactsS3Bytes, 2048)
-      assert.equal(
-        summary.sandboxes[0]?.s3TotalBytes,
-        (summary.sandboxes[0]?.filesS3Bytes ?? 0) + (summary.sandboxes[0]?.sessionsS3Bytes ?? 0) + 2048,
-      )
+      assert.equal(summary.sandboxes[0]?.s3TotalBytes, 2048)
 
       // Advance 1 hour -> nobody pauses yet (normal=2h, active=24h, vip=never)
       now += 3_600_000
@@ -276,7 +267,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       assert.equal(overview.vipAlwaysOnUsers, 1)
       assert.equal(overview.byState.running, 1)
       assert.equal(overview.byState.paused, 2)
-      assert.ok(overview.s3TotalBytes > 2048)
+      assert.equal(overview.s3TotalBytes, 2048)
 
       const ranked = await gov.listSandboxes({ sortBy: 's3_total_bytes' })
       assert.equal(ranked[0]!.ownerSub, 'nor1')
@@ -306,7 +297,6 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
         sandboxes,
         governance: gov, templates,
         runtime,
-        storage,
         getUserSessionState: (u) => sessions.getUserState(u),
         idleTimeoutMs: 1800_000,
         syncIntervalMs: 0,
@@ -407,10 +397,6 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
         })
         const cookie = loginRes.headers.getSetCookie().map(c => c.split(';')[0]).join('; ')
         const sumRes = await fetch(`${base}/_ac/api/account/summary`, { headers: { cookie } })
-        for (const path of ['sandboxes', 'state?connection=1']) {
-          const res = await fetch(base + '/_ac/api/' + path, { headers: { cookie } })
-          assert.equal((await res.json()).supportsSandboxCreation, true)
-        }
         assert.equal(sumRes.status, 200)
         const sum = await sumRes.json() as Awaited<ReturnType<UserGovernanceStore['getUserSandboxSummary']>>
         assert.equal(sum.ownerSub, 'alice')

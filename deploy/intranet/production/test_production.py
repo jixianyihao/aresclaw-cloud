@@ -29,20 +29,9 @@ class Production(unittest.TestCase):
                           {"lbClass": ""}, {"sentinels": ["redis:26379"] * 3},
                           {"allowOut": ["*:443:tcp"]}, {"s3Endpoint": "https://u:p@s3.test"},
                           {"s3PresignEndpoint": "http://upload.test"}, {"s3PresignEndpoint": "https://u@s3.test"},
-                          {"cookieDomain": ".example.invalid"},
-                          {"batchTemplate": "dsh-interactive"}, {"password": "forbidden"}):
+                          {"password": "forbidden"}):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.config(**overrides)
-
-    def test_subdomain_routing_requires_a_shared_cookie_and_a_distinct_portal(self):
-        site = dict(publicHost="portal.team.internal", workspaceDomain="ws.team.internal", cookieDomain=".team.internal")
-        for override in (dict(workspaceDomain="team.internal"), dict(cookieDomain=""),
-                         dict(cookieDomain="eam.internal"), dict(cookieDomain="ws.team.internal"),
-                         dict(cookieDomain="portal.team.internal")):
-            with self.subTest(override=override), self.assertRaises(ValueError):
-                self.config(**{**site, **override})
-        self.config(**site)
-        self.config(**{**site, "publicHost": "team.internal", "cookieDomain": "team.internal"})
 
     def test_ha_and_credential_isolation(self):
         def env(apps):
@@ -64,10 +53,8 @@ class Production(unittest.TestCase):
         self.assertIn("ARES_WEB_OAUTH_USERS", gateway)
         self.assertNotIn("ARES_WEB_OAUTH_USERS", env(web(self.config(oauth=False, pullSecret=""))[:-1]))
         self.assertIn("NODE_EXTRA_CA_CERTS", env(app(self.config(caConfigMap="custom-ca"), RESTIC)))
-        sdk = env(web(self.config(sdkClients=True, runConcurrency=67))[:-1])
-        self.assertEqual(sdk["ARES_RUN_CONCURRENCY"]["value"], "67")
-        self.assertIn("ARES_AGENT_CLIENTS", sdk)
         self.assertNotIn("ARES_AGENT_CLIENTS", gateway)
+        self.assertNotIn("CUBE_BATCH_TEMPLATE", gateway)
         self.assertEqual(self.proxy[0]["spec"]["loadBalancerSourceRanges"], self.site["computeCidrs"])
 
     def test_browser_transfers(self):
@@ -123,13 +110,16 @@ class Production(unittest.TestCase):
         self.assertIn("current_database() <> 'aresclaw'", sql)
         self.assertIn("business_templates", sql)
         self.assertIn("pg_advisory_xact_lock", sql)
-        self.assertIn("ac_sandbox_jobs", sql)
+        self.assertIn("001_init", sql)
         self.assertIn("allow_skill_install", sql)
-        self.assertLess(sql.index("007_sandboxes"), sql.index("008_instance_bindings"))
-        self.assertLess(sql.index("008_instance_bindings"), sql.index("FROM public.sandboxes LIMIT 0"))
+        self.assertIn("envd_token_enc", sql)
+        self.assertIn("ac_web_sessions", sql)
         self.assertIn("SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0", sql)
-        self.assertIn("011_sandbox_pins", sql)
         self.assertIn("FROM public.ac_sandbox_pins LIMIT 0", sql)
+        self.assertIn("FROM public.ac_web_sessions LIMIT 0", sql)
+        self.assertNotIn("ac_sandbox_keys", sql)
+        self.assertNotIn("ac_paused_sandboxes", sql)
+        self.assertNotIn("ac_runs", sql)
         self.assertTrue(sql.strip().endswith("COMMIT;"))
         spec = job["spec"]["template"]["spec"]
         self.assertIn(self.site["postgresHost"], spec["containers"][0]["command"])

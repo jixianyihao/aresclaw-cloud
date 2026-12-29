@@ -2,10 +2,9 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Sandbox } from 'e2b'
-import type { SandboxKeys } from '../agent/db.js'
-import type { UserManifest } from '../storage/types.js'
-import type { ResumeRecord, ResumeStore } from './resume-store.js'
+import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
 import type { BusinessTemplates } from '../agent/templates.js'
+import type { SecretBox } from '../auth/seal.js'
 import type { CubeConfig } from '../config.js'
 import type { ModelProxy } from '../proxy/model-proxy.js'
 import { CubeApiClient } from './cube-api.js'
@@ -21,8 +20,7 @@ export { StandbySandboxPool } from './standby-pool.js'
 /**
  * CubeSandbox runtime adapter: orchestrates VM allocation, standby checkout,
  * stateless direct-route resolution, on-demand envd attachment, pause/connect, and reconciliation.
- * Delegates CubeAPI HTTP calls to `CubeApiClient`, envd tunneling to `envdRelay`,
- * and warm VM pooling to `StandbySandboxPool`.
+ * Reads and persists VM credentials exclusively via the unified `sandboxes` table.
  */
 export class CubeSandboxRuntime implements SandboxRuntime {
   readonly provider = 'cubesandbox'
@@ -36,18 +34,17 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     private ttlMs: number,
     private guestDir: string,
     private proxy?: ModelProxy,
-    private keys?: SandboxKeys,
-    private resumeStore?: ResumeStore,
+    private sandboxes?: Sandboxes,
+    private sealBox?: Pick<SecretBox, 'seal' | 'open'>,
     private templates?: BusinessTemplates,
-    maxArchiveBytes?: number,
     standbySize = 1,
   ) {
-    this.control = new EnvdControl(guestDir, maxArchiveBytes)
+    this.control = new EnvdControl()
     this.api = new CubeApiClient(cfg)
     this.standbyPool = new StandbySandboxPool({
       allocateAndPrime: () => this.allocateAndPrimeStandby(),
       extend: (h) => this.tryExtend(h),
-      forget: (h) => this.forget(h),
+      forget: (h) => { this.detach(h); return Promise.resolve() },
       destroy: (h) => this.destroy(h),
       detach: (h) => this.detach(h),
     }, ttlMs, standbySize)
@@ -85,7 +82,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     }
   }
 
-  private async allocate(user: string, template?: string, ttlMs = this.ttlMs, sandboxId = user): Promise<SandboxHandle> {
+  private async allocate(user: string, template?: string, ttlMs = this.ttlMs): Promise<SandboxHandle> {
     template ??= await this.templateFor(user)
     const relay = await envdRelay(this.cfg.proxyUrl)
     let box: Sandbox | undefined
@@ -117,6 +114,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         user,
         provider: this.provider,
         cubeSandboxId: box.sandboxId,
+        envdToken,
         serviceUrl: this.cfg.proxyUrl,
         serviceToken: box.trafficAccessToken,
         workDir: '/workspace/project',
@@ -125,13 +123,6 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         renewedAt: createdAt,
         meta: { cubeTemplate: template },
       }
-      await this.keys?.record({
-        sandboxId,
-        account: user || '_standby',
-        provider: this.provider,
-        cubeSandboxId: box.sandboxId,
-        envdToken,
-      })
       this.active.set(handle, { box, close: relay.close })
       return handle
     } catch (err) {
@@ -145,18 +136,12 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     const started = Date.now()
     const template = options.template ?? await this.templateFor(user)
     const spare = await this.standbyPool.checkout(template, options.ttlMs)
-    const handle = spare ?? await this.allocate(user, template, options.ttlMs, options.sandboxId)
+    const handle = spare ?? await this.allocate(user, template, options.ttlMs)
     handle.ttlMs = options.ttlMs
     handle.user = user
     if (options.sandboxId) handle.sandboxId = options.sandboxId
     if (options.profileCode) handle.profileCode = options.profileCode
     if (options.profilePersist !== undefined) handle.profilePersist = options.profilePersist
-    if (spare) {
-      await this.keys?.assign(handle.id, user, options.sandboxId).catch(async (err) => {
-        await this.destroy(handle).catch(() => {})
-        throw err
-      })
-    }
     const allocated = Date.now()
     handle.startupMs = { [spare ? 'standby' : 'create']: allocated - started }
     const { box, close } = this.active.get(handle)!
@@ -166,14 +151,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         if (info.sandboxId !== handle.cubeSandboxId || !info.templateId) throw Error('Unconfirmed CubeSandbox template')
         handle.meta = { cubeTemplate: info.templateId }
       }
-      let secret: string | undefined
-      if (this.cfg.modelProxyUrl && this.proxy && this.keys && !this.cfg.pluginMode) {
-        // Batch VMs have instance credentials even though they never resume.
-        const key = await this.keys.getActive(handle.id)
-        if (!key?.envd_token || key.account !== user) throw Error('Missing CubeSandbox relay binding')
-        secret = key.envd_token
-      }
-      const envs = this.guestEnv(handle, secret)
+      const envs = this.guestEnv(handle, handle.envdToken)
       if (envs.MINIMAX_CN_BASE_URL) {
         const patch = readFileSync(join(this.guestDir, 'web.patch.yml'), 'utf8')
           .replace('provider: deepseek-official', 'provider: minimax-cn')
@@ -210,78 +188,71 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     return this.templates ? this.templates.forAccount(user) : this.cfg.template
   }
 
-  private async attachment(handle: SandboxHandle) {
-    const { dshPid, launchPath } = await this.control.dshLaunch(handle)
-    if (!handle.cubeSandboxId) throw Error('Missing CubeSandbox ID')
-    return {
-      cubeId: handle.cubeSandboxId, traffic: handle.serviceToken, createdAt: handle.createdAt,
-      template: String(handle.meta?.cubeTemplate ?? this.cfg.template), dshPid, launchPath,
+  private openCredentials(row: SandboxRecord): { cubeId: string; dshPid: number; launchPath: string; traffic: string; envd: string } | null {
+    if (!this.sealBox || !row.cubeSandboxId || row.dshPid == null || !row.launchPath || !row.trafficTokenEnc || !row.envdTokenEnc) {
+      return null
+    }
+    try {
+      const traffic = this.sealBox.open(row.trafficTokenEnc, 'traffic:' + row.sandboxId + ':' + row.cubeSandboxId)
+      const envd = this.sealBox.open(row.envdTokenEnc, 'envd:' + row.cubeSandboxId)
+      return { cubeId: row.cubeSandboxId, dshPid: row.dshPid, launchPath: row.launchPath, traffic, envd }
+    } catch {
+      return null
     }
   }
 
-  private buildHandle(bindingKey: string, record: ResumeRecord, ownerSub?: string): SandboxHandle {
-    const user = ownerSub ?? bindingKey
+  private buildHandle(row: SandboxRecord, traffic: string, envdToken?: string): SandboxHandle {
+    const cubeId = row.cubeSandboxId!
     return {
-      id: record.id,
-      user,
-      ...(bindingKey !== user ? { sandboxId: bindingKey } : {}),
+      id: cubeId,
+      user: row.ownerSub,
+      ...(row.sandboxId !== row.ownerSub ? { sandboxId: row.sandboxId } : {}),
+      profileCode: row.profileCode,
       provider: this.provider,
-      cubeSandboxId: record.cubeId,
+      cubeSandboxId: cubeId,
+      ...(envdToken ? { envdToken } : {}),
       serviceUrl: this.cfg.proxyUrl,
-      serviceToken: record.traffic,
+      serviceToken: traffic,
       workDir: '/workspace/project',
       dshHome: '/home/user/.dsh-cloud',
-      createdAt: record.createdAt,
+      createdAt: row.vmCreatedAt ?? row.createdAt,
       renewedAt: Date.now(),
-      meta: { cubeTemplate: record.template },
+      meta: { cubeTemplate: row.templateId ?? this.cfg.template },
     }
   }
 
-  private async verifyRecordKey(bindingKey: string, record: ResumeRecord, ownerSub?: string) {
-    if (!this.keys || !this.resumeStore) throw Error('Incompatible CubeSandbox resume mode')
-    const user = ownerSub ?? bindingKey
-    const key = await this.keys.getActive(record.id)
-    if (!key || key.sandbox_id !== bindingKey || (key.account !== user && key.account !== bindingKey) || key.provider !== this.provider ||
-        key.cube_sandbox_id !== record.cubeId || !key.envd_token) {
-      throw Error('CubeSandbox credentials unavailable')
+  resolveRunning(row: SandboxRecord): RunningSandboxRoute | null {
+    if (!this.sealBox || !row.cubeSandboxId || row.dshPid == null || !row.launchPath || !row.trafficTokenEnc) {
+      return null
     }
-    return { user, key }
+    let traffic: string
+    try {
+      traffic = this.sealBox.open(row.trafficTokenEnc, 'traffic:' + row.sandboxId + ':' + row.cubeSandboxId)
+    } catch {
+      return null
+    }
+    return {
+      handle: this.buildHandle(row, traffic),
+      launchPath: row.launchPath,
+      dshPid: row.dshPid,
+    }
   }
 
-  async saveRunning(handle: SandboxHandle, pausedRevision?: number): Promise<boolean> {
-    if (!this.resumeStore || !this.keys) return false
-    await this.resumeStore.saveRunning(handle.sandboxId ?? handle.user, handle.id, await this.attachment(handle), pausedRevision)
-    return true
-  }
-
-  async savePaused(handle: SandboxHandle, revision: number): Promise<boolean> {
-    if (!this.resumeStore || !this.keys) return false
-    await this.resumeStore.save(handle.sandboxId ?? handle.user, handle.id, revision, await this.attachment(handle))
-    return true
-  }
-
-  async resolveRunning(bindingKey: string, ownerSub?: string): Promise<RunningSandboxRoute | null> {
-    const record = await this.resumeStore?.loadRunning(bindingKey)
-    if (!record) return null
-    return { handle: this.buildHandle(bindingKey, record, ownerSub), launchPath: record.launchPath, dshPid: record.dshPid }
-  }
-
-  async attachRunning(bindingKey: string, expectedId?: string, ownerSub?: string): Promise<SandboxHandle | null> {
-    const record = await this.resumeStore?.loadRunning(bindingKey)
-    if (!record || (expectedId && record.id !== expectedId)) return null
-    const { user, key } = await this.verifyRecordKey(bindingKey, record, ownerSub)
+  async attachRunning(row: SandboxRecord): Promise<SandboxHandle | null> {
+    const creds = this.openCredentials(row)
+    if (!creds) return null
     const relay = await envdRelay(this.cfg.proxyUrl)
     try {
-      relay.attach({ sandboxId: record.cubeId, trafficAccessToken: record.traffic }, key.envd_token)
+      relay.attach({ sandboxId: creds.cubeId, trafficAccessToken: creds.traffic }, creds.envd)
       const box = new Sandbox({
-        sandboxId: record.cubeId, apiUrl: this.cfg.apiUrl, apiKey: this.cfg.apiKey,
+        sandboxId: creds.cubeId, apiUrl: this.cfg.apiUrl, apiKey: this.cfg.apiKey,
         sandboxUrl: relay.sandboxUrl, domain: this.cfg.domain ?? 'sandbox.ares.test',
-        envdVersion: '0.2.10', trafficAccessToken: record.traffic,
+        envdVersion: '0.2.10', trafficAccessToken: creds.traffic,
         httpVersion: '1.1', retries: 0, requestTimeoutMs: 60_000,
       })
-      const handle = this.buildHandle(bindingKey, record, user)
-      const envs = this.guestEnv(handle, key.envd_token)
-      this.control.attachExisting(handle, box, record.dshPid, record.launchPath, envs)
+      const handle = this.buildHandle(row, creds.traffic, creds.envd)
+      const envs = this.guestEnv(handle, creds.envd)
+      this.control.attachExisting(handle, box, creds.dshPid, creds.launchPath, envs)
       this.active.set(handle, { box, close: relay.close })
       return handle
     } catch (error) {
@@ -294,47 +265,28 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     return this.api.extendTimeout(cubeSandboxId, ttlMs)
   }
 
-  async recoverRunning(bindingKey: string, expectedId?: string, ownerSub?: string) {
-    const record = await this.resumeStore?.loadRunning(bindingKey)
-    if (!record || (expectedId && record.id !== expectedId)) return null
-    return this.rejoin(bindingKey, record, ownerSub)
-  }
-
-  async recoverPaused(bindingKey: string, manifest: UserManifest | null, ownerSub?: string,
-    rollback?: (handle: SandboxHandle) => Promise<void>) {
-    if (!this.resumeStore) return null
-    const record = await this.resumeStore.load(bindingKey, manifest, ownerSub)
-    if (record) return this.rejoin(bindingKey, record, ownerSub, rollback)
-    const user = ownerSub ?? bindingKey
-    if (!this.keys) throw Error('Incompatible CubeSandbox resume mode')
-    for (const binding of await this.keys.activeCubeBindings(user, bindingKey)) {
-      if (await this.api.getStatus(binding.cube_sandbox_id) !== 404) {
-        throw Error('CubeSandbox resume credentials unavailable')
+  async rejoin(row: SandboxRecord, rollback?: (handle: SandboxHandle) => Promise<void>): Promise<SandboxHandle | null> {
+    const creds = this.openCredentials(row)
+    if (!creds) {
+      if (row.cubeSandboxId && await this.api.getStatus(row.cubeSandboxId) !== 404) {
+        throw Error('CubeSandbox credentials unavailable')
       }
-      await this.keys.revoke(binding.cube_sandbox_id)
+      return null
     }
-    return null
-  }
-
-  private async rejoin(bindingKey: string, record: ResumeRecord, ownerSub?: string,
-    rollback?: (handle: SandboxHandle) => Promise<void>): Promise<SandboxHandle | null> {
-    const { user, key } = await this.verifyRecordKey(bindingKey, record, ownerSub)
-    const handle = this.buildHandle(bindingKey, record, user)
+    const handle = this.buildHandle(row, creds.traffic, creds.envd)
     const relay = await envdRelay(this.cfg.proxyUrl)
     const start = Date.now()
     try {
       let box: Sandbox
       try {
-        box = await Sandbox.connect(record.cubeId, {
+        box = await Sandbox.connect(creds.cubeId, {
           apiUrl: this.cfg.apiUrl, apiKey: this.cfg.apiKey, sandboxUrl: relay.sandboxUrl,
           domain: this.cfg.domain ?? 'sandbox.ares.test', timeoutMs: this.ttlMs,
           requestTimeoutMs: 60_000, httpVersion: '1.1', retries: 0,
         })
       } catch (error) {
-        const state = await this.api.probeState(record.cubeId)
+        const state = await this.api.probeState(creds.cubeId)
         if (state === 'missing') {
-          await this.resumeStore!.clear(bindingKey, record.id)
-          await this.keys!.revoke(record.id)
           relay.close()
           return null
         }
@@ -342,11 +294,11 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         if (state !== 'paused') await rollback?.(handle)
         throw error
       }
-      if (box.sandboxId !== record.cubeId) throw Error('Wrong CubeSandbox returned by connect')
+      if (box.sandboxId !== creds.cubeId) throw Error('Wrong CubeSandbox returned by connect')
       this.active.set(handle, { box, close: relay.close })
-      relay.attach({ sandboxId: record.cubeId, trafficAccessToken: record.traffic }, key.envd_token)
-      const envs = this.guestEnv(handle, key.envd_token)
-      await this.control.rejoin(handle, box, record.dshPid, record.launchPath, envs)
+      relay.attach({ sandboxId: creds.cubeId, trafficAccessToken: creds.traffic }, creds.envd)
+      const envs = this.guestEnv(handle, creds.envd)
+      await this.control.rejoin(handle, box, creds.dshPid, creds.launchPath, envs)
       handle.startupMs = { connect: Date.now() - start }
       return handle
     } catch (error) {
@@ -364,33 +316,24 @@ export class CubeSandboxRuntime implements SandboxRuntime {
   async reconcile(): Promise<{ lost: Set<string>; running: Map<string, string> }> {
     const lost = new Set<string>()
     const running = new Map<string, string>()
-    if (!this.keys) return { lost, running }
-    const bindings = await this.keys.activeCubeBindings()
+    if (!this.sandboxes) return { lost, running }
+    const bindings = await this.sandboxes.listActiveBindings()
     if (!bindings.length) return { lost, running }
     const states = await this.api.listSandboxes()
-    for (const binding of bindings) {
-      const { sandbox_id: sandboxId, cube_sandbox_id: id } = binding
+    for (const { sandboxId, cubeSandboxId: id } of bindings) {
       const state = states.get(id)
-      if (state === 'running' && this.resumeStore && sandboxId && !sandboxId.startsWith('_')) running.set(sandboxId, id)
+      if (state === 'running') running.set(sandboxId, id)
       if (state === 'running' || state === 'paused' || state === 'pausing') continue
       if (await this.api.getStatus(id).catch(() => 0) !== 404) continue
-      await this.resumeStore?.clear(sandboxId, id)
-      await this.keys.revoke(id)
       this.standbyPool.dropLost(id)
       lost.add(id)
     }
     return { lost, running }
   }
 
-  async discardPaused(bindingKey: string, manifest: UserManifest, requireRecord = false, ownerSub = bindingKey): Promise<void> {
-    const record = await this.resumeStore?.load(bindingKey, manifest, ownerSub)
-    if (!record || !this.resumeStore || !this.keys) {
-      if (requireRecord) throw Error('CubeSandbox pause record unavailable')
-      return
-    }
-    await this.api.deleteConfirmedPause(record.cubeId)
-    await this.resumeStore.clear(bindingKey, record.id)
-    await this.keys.revoke(record.id)
+  async discardPaused(row: SandboxRecord): Promise<void> {
+    if (!row.cubeSandboxId) throw Error('CubeSandbox pause record unavailable')
+    await this.api.deleteConfirmedPause(row.cubeSandboxId)
   }
 
   async pause(handle: SandboxHandle): Promise<boolean> {
@@ -400,7 +343,6 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       return this.api.waitPauseConfirmed(instance.box.sandboxId)
     }
     if (!handle.cubeSandboxId) throw Error('Missing CubeSandbox handle')
-    // Support pause rollback when connect/rejoin failed before this.active was registered.
     await this.api.pauseSandbox(handle.cubeSandboxId).catch(() => false)
     return this.api.waitPauseConfirmed(handle.cubeSandboxId)
   }
@@ -414,7 +356,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     } catch (error) {
       const state = await this.api.probeState(instance.box.sandboxId)
       if (state === 'missing') {
-        await this.forget(handle)
+        this.detach(handle)
         return null
       }
       if (state !== 'paused') {
@@ -433,15 +375,9 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     this.control.detach(handle)
   }
 
-  private async forget(handle: SandboxHandle): Promise<void> {
-    await this.resumeStore?.clear(handle.sandboxId ?? handle.user, handle.id)
-    await this.keys?.revoke(handle.id)
-    this.detach(handle)
-  }
-
   async extend(handle: SandboxHandle): Promise<boolean> {
     const alive = await this.tryExtend(handle)
-    if (!alive && handle.cubeSandboxId) await this.forget(handle)
+    if (!alive && handle.cubeSandboxId) this.detach(handle)
     return alive
   }
 
@@ -471,12 +407,12 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     if (instance) {
       await instance.box.kill({ requestTimeoutMs: 20_000 }).catch(() => {})
       await this.api.confirmDeletion(instance.box.sandboxId)
-      await this.forget(handle)
+      this.detach(handle)
       return
     }
     if (!handle.cubeSandboxId) return
     await this.api.requestSandbox(handle.cubeSandboxId, 'DELETE').then((r) => r.body?.cancel()).catch(() => {})
     await this.api.confirmDeletion(handle.cubeSandboxId)
-    await this.forget(handle)
+    this.detach(handle)
   }
 }

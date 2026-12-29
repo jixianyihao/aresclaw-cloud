@@ -36,18 +36,21 @@ SELECT NOT EXISTS (SELECT FROM public.ac_schema_migrations WHERE version='{path.
 INSERT INTO public.ac_schema_migrations(version,sha256) VALUES ('{path.stem}','{digest}');
 \endif
 """)
-    lines.append("""SELECT id,name,cube_template_id,default_model,config,enabled,code,visible
+    lines.append("""SELECT id,name,cube_template_id,default_model,config,enabled,code,visible,allow_skill_install
 FROM public.business_templates LIMIT 0;
+SELECT tier_code,idle_policy,max_sandboxes FROM public.policy_tiers LIMIT 0;
+SELECT owner_sub,tier_code,max_sandboxes FROM public.user_policies LIMIT 0;
+SELECT id,target_type,target_id FROM public.policy_audit_logs LIMIT 0;
 SELECT sandbox_id,cube_sandbox_id,owner_sub,sandbox_state,profile_code,lease_epoch,
+       dsh_pid,launch_path,vm_created_at,envd_token_enc,traffic_token_enc,dsh_cookie_enc,
        repo_initialized,backup_enabled,last_snapshot_id,session_count,s3_bytes
 FROM public.sandboxes LIMIT 0;
-SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0;
-SELECT sandbox_id,cube_sandbox_id FROM public.ac_sandbox_keys LIMIT 0;
-SELECT sandbox_id,cube_sandbox_id FROM public.ac_paused_sandboxes LIMIT 0;
-SELECT max_sandboxes FROM public.user_policies LIMIT 0;
-SELECT owner,ticket,sandbox_id FROM public.ac_session_creates LIMIT 0;
 SELECT sandbox_id,owner_sub,s3_bytes FROM public.ac_retained_archives LIMIT 0;
+SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0;
+SELECT owner_sub,max_running_sandboxes FROM public.tenant_quotas LIMIT 0;
+SELECT account,holder,expires_ms,next_ms FROM public.ac_environments LIMIT 0;
 SELECT pin_id,sandbox_id,expires_ms FROM public.ac_sandbox_pins LIMIT 0;
+SELECT sid_hash,user_sub,oauth_enc,expires_ms FROM public.ac_web_sessions LIMIT 0;
 COMMIT;
 """)
     return "\n".join(lines)

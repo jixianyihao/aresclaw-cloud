@@ -33,8 +33,8 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 - `computeCidrs` 填独立计算节点经 SNAT 后的真实源地址，`podCidrs` 填集群 Pod 地址，使用互不重叠的 RFC1918 网段。Master 8089 和 Ops 3010 的 LB 仅放行两类地址，Pod 入口进一步限制到计算节点和 Cube 控制面。计算节点防火墙仅向 Master 放行 9999、Ops 放行 8890、Proxy 放行 20000–29999。必须按真实路由和源地址核对。若计算节点 SNAT 统一为集群节点 IP，需先解决网络隔离，不能把全内网加入白名单。
 - CubeAPI 3000、CubeProxy 80 仅允许业务网关访问。Master 单独访问 Proxy 8082 以失效路由缓存。TemplateCenter 仅接受 Master。WebUI 禁止普通 Pod 入站，运维经授权的 `kubectl port-forward` 访问。Cube 控制面到 PG、Redis、计算节点及网关到 Cube 使用上游协议，需隔离管理网络、启用受信传输通道。未开启集群 CoreDNS 修改或 Proxy Ingress。
 - 选择支持 NGINX 注解、WebSocket Upgrade、上游 TLS 验证的内网 Ingress Controller。匹配 `ingressClass`、`ingressNamespace` 及 `ingressLabels`。网站对外 HTTPS，后端再次建立 TLS，使用网站域名做 SNI 校验。读写超时均为 3600 秒，关闭请求和响应缓冲。代理链的空闲超时与上传限制也需匹配。Ingress 将请求发送到 `ac-gateway:4318` 的任一就绪副本。副本经 CubeProxy 直连目标沙盒，无需会话粘滞或网关间转发。WebSocket 断线后客户端需重新连接。
-- `workspaceDomain` 留空时，其他沙盒使用 `/w/{sandbox_id}/`。启用独立子域名时，准备 `*.workspaceDomain` 的 DNS 和覆盖该通配域及 `publicHost` 的证书。将 `cookieDomain` 设为门户和沙盒共同使用的受控父域。检查所有可接收该 Cookie 的子域都属于受信服务。
-- PostgreSQL 15 预建两个逻辑库，业务库 `aresclaw` 归 `aresclaw` 所有，控制库 `aresclaw_cube` 归 `cube` 所有。使用稳定的读写主地址，预留连接，确认备份可恢复。Cube 自行迁移控制库，业务库重放 [迁移目录](../sql/migrations)，含 business_templates、sandboxes、sandbox_runs、tenant_quotas。详见 [SQL 说明](../sql/README.md)。
+- 沙盒路由统一采用路径寻址：默认沙盒挂载在 `/`，非默认沙盒统一挂载在 `/w/{sandbox_id}/`（门户控制面通过 `?sandbox_id=` 选择目标）。不依赖通配符子域名 DNS 或跨子域 Cookie。
+- PostgreSQL 15 预建两个逻辑库，业务库 `aresclaw` 归 `aresclaw` 所有，控制库 `aresclaw_cube` 归 `cube` 所有。使用稳定的读写主地址，预留连接，确认备份可恢复。Cube 自行迁移控制库，业务库通过 [001_init.sql](../sql/migrations/001_init.sql) 一次初始化全部核心表。详见 [SQL 说明](../sql/README.md)。
 - 配置至少三个不同的 Sentinel 地址。Cube 和网关都读取 `redisMaster` 和 `sentinels`，默认使用 DB 0。分别为控制面和网关提供数据面及 Sentinel 的认证信息。S3 预建四个独立桶并启用路径寻址。计算节点也要能访问 S3 和 `resticHost`。确认桶访问策略、证书链及备份恢复可用，验证 Ops、Master 所用镜像对内网 CA 的信任。
 - 按 [构建说明](../FROM-GIT.md) 导入镜像并用 `bash gateway/build.sh` 构建发布。构建的 `REGISTRY`、`GATEWAY_TAG` 与本站点的 `registry`、`gatewayTag` 一致，标签不可复用。确认镜像包含 `dist/index.js` 和 `dist/backup-proxy/index.js`。生产清单启用 DSH 插件模式，模型配置由插件维护。按现场配置 `allowOut` 的 DNS、镜像源及插件所需出站目标。程序自动加入 `resticHost:443`；当 `s3Presign: true`（默认）时自动加入预签名地址所在的 S3 入口（未指定 `s3PresignEndpoint` 时使用 `s3Endpoint`），设为 `s3Presign: false` 时关闭直传且不放行沙盒出向 S3。
 - 对接华为 OceanStor Pacific 8.2 等对象存储前，先运行 `npx tsx scripts/verify-s3-compat.ts` 探测 S3 条件写、Flexible Checksums 与预签名支持情况，再按推荐结果在站点配置中设置 `s3Compat`（`standard` 或 `basic`）、`s3Checksums`、`s3ConditionalPut` 和 `s3Presign`。
@@ -43,7 +43,7 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 
 `s3Endpoint` 映射为服务端 `S3_ENDPOINT`。当 `s3Presign: false` 时，网关设置 `ARES_S3_PRESIGN=0` 并跳过客户端直传；开启直传时，如果浏览器不能直连 `s3Endpoint`，填写可从用户网络访问、指向同一归档桶的 `s3PresignEndpoint`。仅网关接收 `ARES_S3_PRESIGN_ENDPOINT`，省略或留空时默认使用 `S3_ENDPOINT`。两个地址都填 HTTPS 源地址，不含桶名、路径、凭据或查询。转发层保留签名的 Host、路径、查询和请求头，放行 OPTIONS 预检，避免把带签名的 URL 写入访问日志。
 
-`cors` 仅生成 S3 API 格式的 JSON。由桶管理员核对后将规则合并到 `buckets.archives`，保留原有业务规则。生成规则仅允许门户源 `https://<publicHost>` 的 GET、PUT，以及 Content-Type、If-Match、If-None-Match、x-amz-checksum-sha256、x-amz-meta-filename 和 x-amz-meta-sha256 六个请求头。Content-Length 由浏览器根据文件生成。独立子域名发起直传时，还需按实际浏览器 Origin 核对授权范围。不要为 restic、工件和 Ops 桶添加此规则。核对门户 CSP 的 connect-src 包含预签名源，在浏览器验证门户可上传、下载，其他来源预检不获准。
+`cors` 仅生成 S3 API 格式的 JSON。由桶管理员核对后将规则合并到 `buckets.archives`，保留原有业务规则。生成规则仅允许门户源 `https://<publicHost>` 的 GET、PUT，以及 Content-Type、If-Match、If-None-Match、x-amz-checksum-sha256、x-amz-meta-filename 和 x-amz-meta-sha256 六个请求头。Content-Length 由浏览器根据文件生成。不要为 restic、工件和 Ops 桶添加此规则。核对门户 CSP 的 connect-src 包含预签名源，在浏览器验证门户可上传、下载，其他来源预检不获准。
 
 ## 三、敏感配置
 
@@ -60,15 +60,14 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 | Secret `ac-web-users` | `accounts` 沿用现有 ARES_ACCOUNTS 格式和账号，使用 scrypt 校验值。当启用 `oauth: true` 且配置了 `oauthUserClaim` 时该 Secret 变为可选 |
 | Secret `ac-web-oauth` | `oauth: true` 时需要 `issuer`、`client-id`、`client-secret`，以及静态 `users`（配置 `oauthUserClaim` 后变为可选），可选 `scope` 含 openid。回调路径 `/_ac/oauth/callback`。网关优先匹配静态 `users`，未命中且设置 `oauthUserClaim` 时按已验签 ID Token 声明动态映射企业账号，并在建立 DSH 登录态时把 access_token 作为 `w3-sso` Cookie 交给插件 |
 | Secret `ac-admin-token` | `token` 映射为 `ARES_ADMIN_TOKEN`，用于保护 `/_ac/admin/*` 与 `/_ac/metrics`。在站点配置设 `adminToken: true` 时发布前强制检查该 Secret 存在 |
-| Secret `ac-sdk-clients` | `sdkClients: true` 时需要 `clients`，沿用 ARES_AGENT_CLIENTS 的 JSON 数组。启用 SDK OAuth 时同时提供 `issuer`、`audience`、`jwks-url`。API 访问令牌仅保存 SHA-256 摘要。与网页 OAuth 分开 |
-| Secret `ac-archives`、`ac-restic-store` | 各自的 `access-key`、`secret-key`。网关仅访问 archives 桶 `aresclaw/v1/`，代理仅访问 restic 桶 `restic/v1/`，仅可删除仓库内的 `locks/*`。离线 GC 使用另配身份 |
+| Secret `ac-archives`、`ac-restic-store` | 各自的 `access-key`、`secret-key`。网关仅访问 archives 桶 `aresclaw/v1/`（Web 会话文件直传），代理仅访问 restic 桶 `restic/v1/`，仅可删除 `users/*/sandboxes/*/locks/*`。离线 GC 使用另配身份 |
 | Secret `ac-restic-signing` | `key` 为另一个独立随机 32 字节，64 位十六进制，由网关和代理共享 |
 | Secret `ac-restic-repository` | `password` 为持久备份密码，由网关注入受保护的来宾进程。单独备份，代理不持有 |
 | TLS Secret `ac-web-tls`、`ac-restic-tls` | `tls.crt` 和 `tls.key` 分别匹配 publicHost、resticHost，提供完整证书链 |
 | Secret `ac-web-upstream-ca` | `ca.crt` 用于 Ingress 校验网关证书，按控制器要求配置验证链。如控制器要求提供客户端证书，另备对应 tls.crt 和 tls.key |
 | ConfigMap `caConfigMap` | 内网 CA 时指定现有对象，键 `ca.crt`，仅存受信 CA 合集。供 Node、PG 迁移、TemplateCenter、Master、Ops 使用。留空时迁移单独使用 ConfigMap `ac-pg-ca` 的 `ca.crt`。计算机和沙盒镜像也需信任实际 CA |
 
-跨副本 OAuth 使用 HTTPS 和共享的 `ARES_STATE_KEY`。OAuth 的 `Set-Cookie` 长度上限为 4096 字符，登录有效期最长为 8 小时。
+跨副本 OAuth 使用 HTTPS、共享的 `ARES_STATE_KEY` 与服务端 `ac_web_sessions` 会话表（浏览器仅保存 64-hex 随机 `sid` Cookie，OAuth 令牌加密保存在服务端并原地刷新，登录有效期默认 8 小时）。
 
 当前 Chart 的控制库、Sentinel 和 S3 工件配置需要明文值。发布端通过标准输入交给 Helm，保留上游 Secret 模板与自动生成的内部令牌。**Helm release 历史 Secret 也包含这些值**。严格限制读取权限，不要输出 helm get values、helm get manifest 或启用 shell 调试。网关和代理通过 Secret 引用取值，线上凭据不会写进离线预览稿。
 
@@ -101,7 +100,7 @@ kubectl --context "$CONTEXT" -n "$NS" port-forward svc/ac-cube-webui 12088:12088
 首次登录先按 Cube 运维要求修改初始密码。发布网关前完成以下检查。
 
 1. 按 [计算节点](../compute/README.md) 将实际 Master、Ops 地址和端口填入节点 `prod.env`，确认心跳、时间同步、池配额和防火墙。
-2. 按 [模板说明](../template/README.md) 构建生产镜像并注册到对应节点。`interactiveTemplate`、`batchTemplate` 默认对应 `dsh-interactive`、`dsh-sdk`。只读受管模板 `dsh-standard` 需要额外构建和注册，与开发者模板共用交互节点。来宾系统必须信任 `resticHost` 的证书。
+2. 按 [模板说明](../template/README.md) 构建生产镜像并注册到对应节点。`interactiveTemplate` 默认对应 `dsh-interactive`，只读受管模板 `dsh-standard` 需要额外构建和注册，与开发者模板共用交互节点。来宾系统必须信任 `resticHost` 的证书。
 3. 在业务库 [登记模板编码](../sql/README.md)。迁移不会创建 `standard`、`developer` 行。若使用门户默认的 `standard`，确认该编码指向可用镜像。未绑定的账号可通过 `businessTemplateCode` 选择默认模板，按需设置 `accountTemplates`。如修改站点配置，重新执行离线检查。
 4. 将 `publicHost` 指向内网 Ingress。为备份代理准备内网 DNS，取得私有 LB 地址后绑定 `resticHost`。在代理可达前不要开放需要备份的业务流量。
 
@@ -114,17 +113,11 @@ python3 production/deploy.py status --site "$site"
 
 需要定期清理备份时单独部署 [GC CronJob](../backup-proxy/gc-cronjob.yaml)。按现场填写镜像、S3 和 CA，准备独立的 `ac-restic-gc` Secret，含 `database-url`、`access-key`、`secret-key`，复用 `ac-restic-repository` 的仓库密码。默认仅预览。确认保留策略和恢复演练后再启用清理。
 
-`status` 只读显示副本、镜像、LB 分配、Service、PDB、Ingress 和策略状态。网关的健康、就绪和指标端点分别为 `/_ac/health`、`/_ac/ready` 和 `/_ac/metrics`（配置 `ARES_ADMIN_TOKEN` 时需携带管理员 Bearer 令牌）。日志级别由站点 `logLevel`（映射 `ARES_LOG_LEVEL`）控制。计算节点通过 `https://<resticHost>/healthz` 访问备份代理的健康端点。
-
-站点示例默认关闭 SDK 客户端（`sdkClients: false`）。启用后，`runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。开启治理接口与指标保护请设置 `adminToken: true` 并预置 `ac-admin-token`。
+`status` 只读显示副本、镜像、LB 分配、Service、PDB、Ingress 和策略状态。网关的健康、就绪和指标端点分别为 `/_ac/health`、`/_ac/ready` 和 `/_ac/metrics`（配置 `ARES_ADMIN_TOKEN` 时需携带管理员 Bearer 令牌）。日志级别由站点 `logLevel`（映射 `ARES_LOG_LEVEL`）控制。计算节点通过 `https://<resticHost>/healthz` 访问备份代理的健康端点。开启治理接口与指标保护请设置 `adminToken: true` 并预置 `ac-admin-token`。
 
 ## 五、升级与回退
 
-**切换快照确认协议时，升级和回退都需要维护窗口，已运行 008 的站点也适用。** 先按[备份代理切换说明](../backup-proxy/README.md#快照确认协议切换)处理旧实例，核对代理对 `last_snapshot_id` 的读取权限。新网关启动前执行 `migrate`，核对[迁移 009 至 011](../sql/README.md) 已生效。全部代理和来宾模板切换完成、验证新建实例能备份和恢复后，再恢复流量。
-
-**从 006 及更早版本升级时不能混跑新旧网关。** 按[业务库迁移说明](../sql/README.md#保留已有沙盒和会话)排空业务，停旧网关、备份代理和 GC 后执行 `migrate`，再核对上面的代理授权。使用同版本的网关、备份代理和 SDK，GC 及导出工具也要同步更新。迁移提交后如需回到旧表结构，先恢复对应的业务库恢复点，再发布旧程序。
-
 1. 保存上一版 Git 提交、镜像标签、站点配置、模板 ID、Helm revision、Secret 版本和两库恢复点。先在预发核对数据兼容性和非空桶读写。迁移只追加版本。发布前先执行 `check` 和 `render`。
-2. 存在新增迁移时先执行 `migrate`。控制面有变动才运行 `control`。应用升级更新不可变标签，再执行 `apps`、`status`。模板按双池分别切换别名，保留上一版 ID。更换共享状态密钥或仓库密码需要专项数据迁移，不能当作普通配置滚动。
+2. 存在新增迁移时先执行 `migrate`。控制面有变动才运行 `control`。应用升级更新不可变标签，再执行 `apps`、`status`。模板按池切换别名，保留上一版 ID。更换共享状态密钥或仓库密码需要专项数据迁移，不能当作普通配置滚动。
 3. 应用异常时使用上一版已核对的脚本和站点配置重新运行 `apps`，同步恢复模板别名及兼容 Secret。若控制面升级失败，Helm atomic 会尝试撤回。必要时先查 `helm history ac --kube-context "$CONTEXT" -n "$NS"`，再按已知兼容 revision 执行 `helm rollback ac "$REVISION" --kube-context "$CONTEXT" -n "$NS" --wait --timeout 15m`。只回滚此生产方案生成的历史版本。
 4. 网络策略、PDB、业务资源由脚本独立管理。使用旧版生产配置恢复这些清单，并重新执行 `status` 和真实业务检查。Helm 回退不还原数据库、桶或外部 Secret。自有表已发生不兼容变动时先停写，按 DBA 演练方案恢复一致数据，再恢复流量。不要删库、删桶或重建状态密钥。

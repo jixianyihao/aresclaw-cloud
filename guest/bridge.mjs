@@ -1,11 +1,9 @@
 import http from 'node:http'
 import fs from 'node:fs'
-import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { timingSafeEqual } from 'node:crypto'
-import { exportTarZstd, importTarZstd, fingerprint } from './archive.mjs'
 
 const TOKEN_ENV = process.env.ARES_BRIDGE_TOKEN ?? ''
 if (!/^[a-f0-9]{64}$/.test(TOKEN_ENV)) {
@@ -37,7 +35,6 @@ const DSH_BIN = process.env.ARES_DSH_BIN || '/opt/dsh/node_modules/.bin/dsh'
 const NODE_BIN = process.env.ARES_NODE_BIN || process.execPath
 const PATCH_PATH = process.env.ARES_PATCH_PATH || '/opt/aresclaw/web.patch.yml'
 const DEFER_START = process.env.ARES_DEFER_START === '1'
-const MAX_ARCHIVE_BYTES = Number(process.env.ARES_MAX_ARCHIVE_BYTES ?? String(100 * 1024 * 1024))
 const DROP_UID = process.env.ARES_DROP_UID !== undefined && process.env.ARES_DROP_UID !== ''
   ? Number(process.env.ARES_DROP_UID)
   : undefined
@@ -66,30 +63,6 @@ function maybeChownSync(target) {
       fs.chownSync(target, DROP_UID, DROP_GID)
     } catch {
       // Ignore chown errors on read-only or virtual filesystems.
-    }
-  }
-}
-
-async function chownTree(rootDir) {
-  if (typeof process.getuid !== 'function' || process.getuid() !== 0 || DROP_UID === undefined || DROP_GID === undefined) {
-    return
-  }
-  const stack = [rootDir]
-  while (stack.length > 0) {
-    const dir = stack.pop()
-    try {
-      await fsp.chown(dir, DROP_UID, DROP_GID)
-      const entries = await fsp.readdir(dir, { withFileTypes: true })
-      for (const entry of entries) {
-        const full = path.join(dir, entry.name)
-        if (entry.isDirectory()) {
-          stack.push(full)
-        } else {
-          await fsp.lchown(full, DROP_UID, DROP_GID).catch(() => {})
-        }
-      }
-    } catch {
-      // Ignore entries removed concurrently.
     }
   }
 }
@@ -307,37 +280,6 @@ async function handleControl(req, res, pathname, searchParams) {
   }
   if (pathname === '/_bridge/stop-dsh' && req.method === 'POST') {
     const result = await withLifecycle(stopDsh)
-    return jsonReply(res, 200, result)
-  }
-  if (pathname === '/_bridge/fingerprint' && req.method === 'GET') {
-    return jsonReply(res, 200, await fingerprint(WORK_DIR, DSH_HOME))
-  }
-  if (pathname === '/_bridge/export/workspace' && req.method === 'GET') {
-    res.setHeader('content-type', 'application/zstd')
-    res.setHeader('cache-control', 'no-store')
-    return exportTarZstd(res, WORK_DIR, true)
-  }
-  if (pathname === '/_bridge/export/dsh-state' && req.method === 'GET') {
-    res.setHeader('content-type', 'application/zstd')
-    res.setHeader('cache-control', 'no-store')
-    return exportTarZstd(res, DSH_HOME, false)
-  }
-  if (pathname === '/_bridge/import/workspace' && req.method === 'POST') {
-    if (dshChild && dshChild.exitCode === null) {
-      return jsonReply(res, 409, { error: 'Stop DSH before importing workspace' })
-    }
-    const clean = searchParams.get('clean') === '1'
-    const result = await importTarZstd(req, WORK_DIR, clean, MAX_ARCHIVE_BYTES)
-    await chownTree(WORK_DIR)
-    return jsonReply(res, 200, result)
-  }
-  if (pathname === '/_bridge/import/dsh-state' && req.method === 'POST') {
-    if (dshChild && dshChild.exitCode === null) {
-      return jsonReply(res, 409, { error: 'Stop DSH before importing DSH state' })
-    }
-    const clean = searchParams.get('clean') === '1'
-    const result = await importTarZstd(req, DSH_HOME, clean, MAX_ARCHIVE_BYTES)
-    await chownTree(DSH_HOME)
     return jsonReply(res, 200, result)
   }
   return jsonReply(res, 404, { error: 'Unknown bridge route' })

@@ -16,7 +16,7 @@ class Control extends EventTarget {
   setAttribute() {}
 }
 
-async function portal(missing: string[] = [], supportsSandboxCreation = true, temporary = false) {
+async function portal(missing: string[] = [], hasProfiles = true) {
   const html = await readFile(new URL('../public/portal.html', import.meta.url), 'utf8')
   const script = await readFile(new URL('../public/portal.js', import.meta.url), 'utf8')
   const nodes = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(m => [m[1]!, new Control()]))
@@ -25,7 +25,7 @@ async function portal(missing: string[] = [], supportsSandboxCreation = true, te
   const form = get('createSandboxForm')
   form.elements = [get('newSandboxName'), get('newSandboxProfile'), get('createSandboxSubmit')]
   const location = new URL('https://portal.test/_ac/#new-sandbox')
-  const sandboxes = [{ sandbox_id: 'alice', name: 'default', isDefault: true, state: 'sleeping' }]
+  const sandboxes = [{ sandbox_id: 'alice', name: 'default', isDefault: true, state: 'sleeping', profileCode: 'standard' }]
   const posts: string[] = []
   const bodies: unknown[] = []
   const wakes: Response[] = []
@@ -34,27 +34,25 @@ async function portal(missing: string[] = [], supportsSandboxCreation = true, te
     const url = new URL(path, location)
     if (init.method === 'POST') posts.push(path)
     switch (url.pathname) {
-      case '/_ac/api/profiles': return Response.json({ profiles: [{ code: 'standard', name: 'Standard' }] })
-      case '/_ac/api/sandbox/policy': return Response.json({ ephemeral: temporary, mode: temporary ? 'ephemeral' : 'pause',
-        backupEnabled: !temporary, sessionPersist: true, userPolicyMutable: true })
+      case '/_ac/api/profiles': return Response.json({ profiles: hasProfiles ? [{ code: 'standard', name: 'Standard' }] : [] })
       case '/_ac/api/overview': return Response.json({
         user: 'alice', sandbox_id: url.searchParams.get('sandbox_id') ?? 'alice',
-        sandbox: { state: 'running', idleDeadline: Date.now() + 10_000, skippedLargeFiles: 20 },
+        sandbox: { state: 'running', idleDeadline: Date.now() + 10_000, skippedLargeFiles: 20, lastSnapshotId: 'abcdef1234567890' },
         events: [{ type: 'renew', detail: 'internal-id' }, { type: 'dsh-ready', detail: 'internal-id' }],
       })
       case '/_ac/api/sandboxes':
-        if (init.method !== 'POST') return Response.json({ sandboxes, supportsSandboxCreation })
+        if (init.method !== 'POST') return Response.json({ sandboxes })
         bodies.push(JSON.parse(String(init.body)))
-        sandboxes.push({ sandbox_id: 'sb-new', name: 'New', isDefault: false, state: 'sleeping' })
+        sandboxes.push({ sandbox_id: 'sb-new', name: 'New', isDefault: false, state: 'sleeping', profileCode: 'standard' })
         return Response.json(sandboxes.at(-1))
       case '/_ac/api/wake': return wakes.shift() ?? wake()
-      case '/_ac/api/sync': return Response.json({ revision: 7, includesSessions: false, includesFiles: false })
+      case '/_ac/api/sync': return Response.json({ snapshotId: 'abcdef1234567890', updatedAt: Date.now(), skippedLargeFiles: 2 })
+      case '/_ac/api/sleep': return Response.json({ state: 'paused', snapshotId: 'abcdef1234567890', updatedAt: Date.now() })
       default: throw Error(path)
     }
   }
-  const confirmations: string[] = []
   runInNewContext(script, {
-    window: { confirm(text: string) { confirmations.push(text); return false } },
+    window: { confirm: () => true },
     document: { getElementById: get, querySelectorAll: () => [] },
     location, history: { replaceState(_state: unknown, _title: string, url: string) { location.href = new URL(url, location).href } },
     URL, URLSearchParams, performance, fetch, setInterval() {}, clearInterval() {},
@@ -72,28 +70,25 @@ async function portal(missing: string[] = [], supportsSandboxCreation = true, te
     form.dispatchEvent(Object.assign(event, { submitter: index === undefined ? null : buttons[index] }))
     assert.ok(event.defaultPrevented)
   }
-  return { get, submit, location, posts, bodies, wakes, confirmations }
+  return { get, submit, location, posts, bodies, wakes }
 }
 
 const create = '/_ac/api/sandboxes'
 const enter = '/_ac/api/wake?sandbox_id=sb-new'
 
 it('shows task outcomes without operator settings or raw infrastructure details', async () => {
-  const { get, posts, confirmations } = await portal([], true, true)
-  assert.match(get('largeFileWarning').textContent, /至少有 20 个文件超过 100 MiB/)
-  for (const id of ['userLabel', 'metricIdle', 'wakeBtn', 'profileSummary', 'eventList', 'policyWarning']) {
-    assert.doesNotMatch(get(id).textContent + get(id).innerHTML, /internal-id|DSH|备份|销毁|空闲|租期|策略|原生|NaN/)
+  const { get, posts } = await portal([], true)
+  assert.match(get('largeFileWarning').textContent, /至少有 20 个超大文件未能备份/)
+  for (const id of ['userLabel', 'metricIdle', 'wakeBtn', 'profileSummary', 'eventList']) {
+    assert.doesNotMatch(get(id).textContent + get(id).innerHTML, /internal-id|DSH|销毁|空闲|租期|策略|原生|NaN/)
   }
-  get('sleepBtn').dispatchEvent(new Event('click'))
-  await setImmediate()
-  assert.match(confirmations[0]!, /文件/)
-  assert.deepEqual(posts, [])
   get('syncBtn').dispatchEvent(new Event('click'))
   await setImmediate()
-  assert.match(get('alertBar').textContent, /未保存会话和沙盒文件/)
+  assert.deepEqual(posts, ['/_ac/api/sync'])
+  assert.match(get('alertBar').textContent, /已备份快照 abcdef123456.*2 个超大文件未包含/)
 })
 
-it('keeps creation unavailable for a direct #new-sandbox link in single-sandbox mode', async () => {
+it('keeps creation unavailable when no profiles are visible', async () => {
   const { get, posts, submit } = await portal([], false)
   submit()
   await setImmediate()
@@ -128,15 +123,6 @@ it('selects the created sandbox without waking it on secondary submit', async ()
   assert.deepEqual(posts, [create])
   assert.equal(location.pathname, '/_ac/')
   assert.equal(location.searchParams.get('sandbox_id'), 'sb-new')
-})
-
-it('keeps an unmarked legacy create button from starting a sandbox', async () => {
-  const { get, posts } = await portal()
-  const button = get('createSandboxSubmit')
-  button.value = ''
-  get('createSandboxForm').dispatchEvent(Object.assign(new Event('submit'), { submitter: button }))
-  await setImmediate()
-  assert.deepEqual(posts, [create])
 })
 
 for (const failure of ['quota', 'mismatch']) {

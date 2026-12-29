@@ -9,7 +9,6 @@ import type { GatewayCache } from '../storage/redis.js'
 import type { StorageBackend } from '../storage/types.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
 import { OwnerBusy } from '../agent/db.js'
-import type { AgentApi } from '../agent/http.js'
 import { TaskBusy } from '../agent/native.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import type { BusinessTemplates } from '../agent/templates.js'
@@ -17,7 +16,6 @@ import type { GatewayLifecycle } from './lifecycle.js'
 import { logError } from './log.js'
 import type { GatewayMetrics } from './metrics.js'
 import { sendJson } from './http-util.js'
-import { loadWebAssets } from './web-assets.js'
 
 export function writeDomainError(res: ServerResponse, err: unknown, metrics?: GatewayMetrics): void {
   if (res.headersSent) {
@@ -73,7 +71,6 @@ export interface AppServerDeps {
   oauth?: WebOAuth
   sessions: SessionStore
   storage: StorageBackend
-  agent?: AgentApi
   lifecycle?: GatewayLifecycle
   pool: AccountSandboxPool
   governance?: UserGovernanceStore
@@ -81,7 +78,6 @@ export interface AppServerDeps {
   adminToken?: string
   cache?: GatewayCache
   checkReady?: () => Promise<boolean>
-  getQueueMetrics?: () => Promise<{ queuedRuns: number; oldestQueuedRunAgeSec: number }>
   metrics?: GatewayMetrics
 }
 
@@ -116,21 +112,18 @@ export function renderLoginHtml(publicDir: string, errorMessage?: string): Buffe
 }
 
 export function createServerContext(deps: AppServerDeps) {
-  const { config, sessions, pool, oauth, lifecycle } = deps
+  const { config, sessions, pool, oauth } = deps
   if (oauth) sessions.useWebOAuth(oauth)
   const portalCsp = config.s3?.presignEnabled === false
     ? PORTAL_CSP
     : buildPortalPolicy(process.env.ARES_S3_PRESIGN_ENDPOINT || config.s3?.endpoint)
-  const observeTurns = Boolean(lifecycle || config.cube)
-  const webTemplate = config.cube?.template
-  const serveWebAsset = loadWebAssets(config.webAssets, webTemplate)
   let autoSession: UserSession | undefined
 
-  const getOrRefreshAutoSession = (): UserSession | undefined => {
+  const getOrRefreshAutoSession = async (): Promise<UserSession | undefined> => {
     if (!config.autoLoginUser) return undefined
     const existing = autoSession ? sessions.getByToken(autoSession.token) : undefined
     if (existing) return existing
-    autoSession = sessions.create(config.autoLoginUser)
+    autoSession = await sessions.create(config.autoLoginUser)
     return autoSession
   }
 
@@ -141,7 +134,7 @@ export function createServerContext(deps: AppServerDeps) {
   const resolveSession = async (req: IncomingMessage): Promise<UserSession | undefined> => {
     const session = await sessions.getSharedSession(req)
     if (oauth) return session?.oauth ? session : undefined
-    return session ?? getOrRefreshAutoSession()
+    return session ?? await getOrRefreshAutoSession()
   }
 
   const resolveActive = async (session: UserSession, sandboxId = session.user) => {
@@ -174,9 +167,6 @@ export function createServerContext(deps: AppServerDeps) {
     deps,
     metrics: deps.metrics,
     portalCsp,
-    observeTurns,
-    webAssetsEnabled: Boolean(webTemplate && config.webAssets),
-    serveWebAsset,
     clearAutoSession,
     resolveSession,
     resolveActive,

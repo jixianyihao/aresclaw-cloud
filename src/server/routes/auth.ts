@@ -11,19 +11,17 @@ function loginRequired(req: IncomingMessage, reply: FastifyReply, ctx: ServerCon
   if (req.method !== 'GET') return unauthorized()
   const url = new URL(req.url || '/', ctx.resolveExpectedOrigin(req))
   if (url.pathname.startsWith('/_ac/api/')) return unauthorized()
-  const { config } = ctx.deps
-  const route = parseSandboxContext(req, url, '', config.workspaceDomain)
+  const route = parseSandboxContext(req, url, '')
   const page = route.upstreamUrl.split('?', 1)[0]!
   if (!['/', '/_ac', '/_ac/'].includes(page) && !(route.sandboxId && page === '/index.html')) return unauthorized()
-  const origin = route.mode === 'subdomain' ? config.publicOrigin : undefined
-  return reply.code(303).header('location', portalPath('/_ac/login', route.sandboxId, origin)).send('')
+  return reply.code(303).header('location', portalPath('/_ac/login', route.sandboxId)).send('')
 }
 
 /** Portal and HTTP proxy share one origin check and one session refresh policy. */
 export async function authenticateWeb(req: IncomingMessage, reply: FastifyReply, ctx: ServerContext) {
-  const { config, sessions } = ctx.deps
+  const { sessions } = ctx.deps
   const expectedOrigin = ctx.resolveExpectedOrigin(req)
-  if (!isSandboxOriginAllowed(req, expectedOrigin, config.workspaceDomain)) {
+  if (!isSandboxOriginAllowed(req, expectedOrigin)) {
     reply.code(403).send('')
     return
   }
@@ -31,7 +29,7 @@ export async function authenticateWeb(req: IncomingMessage, reply: FastifyReply,
   if (session && !session.oauth) return { session, expectedOrigin }
   if (session) {
     try {
-      if (await sessions.refreshOAuth(session, req, reply.raw)) return { session, expectedOrigin }
+      if (await sessions.refreshOAuth(session)) return { session, expectedOrigin }
       reply.code(503).header('retry-after', '1').send({ error: 'oauth-refresh-busy' })
       return
     } catch (err) {
@@ -57,9 +55,8 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
       const expectedOrigin = ctx.resolveExpectedOrigin(req.raw)
       const url = new URL(req.raw.url || '/_ac/oauth/callback', expectedOrigin)
       try {
-        const { grant, clearCookie, sandboxId } = await oauth.finish(req.raw, url)
-        const session = sessions.create(grant.user, sessions.readCookie(req.raw))
-        session.oauth = grant
+        const { user, credentials, clearCookie, sandboxId } = await oauth.finish(req.raw, url)
+        const session = await sessions.create(user, sessions.readCookie(req.raw), credentials)
         return reply
           .code(303)
           .header('set-cookie', [clearCookie, sessions.buildSetCookie(session.token)])
@@ -74,10 +71,7 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
 
   app.get('/_ac/login', async (req, reply) => {
     const url = new URL(req.raw.url || '/_ac/login', ctx.resolveExpectedOrigin(req.raw))
-    const { sandboxId, mode } = parseSandboxContext(req.raw, url, '', config.workspaceDomain)
-    if (mode === 'subdomain' && config.publicOrigin && new URL(config.publicOrigin).host !== req.headers.host) {
-      return reply.code(303).header('location', portalPath('/_ac/login', sandboxId, config.publicOrigin)).send('')
-    }
+    const { sandboxId } = parseSandboxContext(req.raw, url, '')
     if (await ctx.resolveSession(req.raw)) {
       return reply.code(303).header('location', portalPath('/_ac/', sandboxId)).send('')
     }
@@ -106,7 +100,7 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
       return reply.code(403).send('')
     }
     const url = new URL(req.raw.url || '/_ac/login', expectedOrigin)
-    const { sandboxId } = parseSandboxContext(req.raw, url, '', config.workspaceDomain)
+    const { sandboxId } = parseSandboxContext(req.raw, url, '')
     const ip = req.raw.socket.remoteAddress || 'unknown'
     if (await sessions.isRateLimitedShared(ip)) {
       const html = renderLoginHtml(config.publicDir, '尝试次数过多，请 1 分钟后再试')
@@ -130,7 +124,7 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
     }
     sessions.clearFailures(ip)
     const oldToken = sessions.readCookie(req.raw)
-    const session = sessions.create(user, oldToken)
+    const session = await sessions.create(user, oldToken)
     return reply
       .code(303)
       .header('set-cookie', sessions.buildSetCookie(session.token))
@@ -141,7 +135,7 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
 
   app.post('/_ac/logout', async (req, reply) => {
     const expectedOrigin = ctx.resolveExpectedOrigin(req.raw)
-    if (!isSandboxOriginAllowed(req.raw, expectedOrigin, config.workspaceDomain)) {
+    if (!isSandboxOriginAllowed(req.raw, expectedOrigin)) {
       return reply.code(403).send('')
     }
     const session = await ctx.resolveSession(req.raw)

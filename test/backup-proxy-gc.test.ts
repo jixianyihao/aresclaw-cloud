@@ -16,7 +16,7 @@ test('GC only receives its own S3 credentials and canonical per-sandbox reposito
   }
   const child = nativeRepository('GC', 'alice', env).env
   assert.equal(child.AWS_ACCESS_KEY_ID, 'collector')
-  assert.equal(child.RESTIC_REPOSITORY, 's3:https://store:8443/restic-test/restic/v1/users/alice/workspaces/alice/')
+  assert.equal(child.RESTIC_REPOSITORY, 's3:https://store:8443/restic-test/restic/v1/users/alice/sandboxes/alice/')
   assert.equal(child.ARES_RESTIC_SIGNING_KEY, undefined)
   assert.equal(child.GC_DATABASE_URL, undefined)
   assert.equal(child.S3_ACCESS_KEY, undefined)
