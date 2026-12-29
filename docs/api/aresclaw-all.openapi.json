@@ -354,7 +354,7 @@
           }
         },
         "summary": "接收 OAuth 登录回调",
-        "description": "仅 OAuth 模式启用。由认证中心重定向到同一浏览器，保留发起登录时的临时 Cookie。网关校验 state、PKCE 和 ID Token 的签名、签发方、受众及 nonce，再按 issuer 与 sub 显式匹配已有账号。登录成功后从加密临时 Cookie 恢复所选沙盒，忽略回调 URL 中的 sandbox_id。门户随后验证账号对该沙盒的访问权。请勿在 Postman 手填或重放授权码。",
+        "description": "仅 OAuth 模式启用。由认证中心重定向到同一浏览器，保留发起登录时的临时 Cookie。网关校验 state、PKCE 和 ID Token 的签名、签发方、受众及 nonce，优先按 issuer 与 sub 显式匹配静态账号映射，未命中时如配置 ARES_WEB_OAUTH_USER_CLAIM 则按已验签 ID Token 声明动态映射企业用户。登录成功后从加密临时 Cookie 恢复所选沙盒，忽略回调 URL 中的 sandbox_id。门户随后验证账号对该沙盒的访问权。请勿在 Postman 手填或重放授权码。",
         "tags": [
           "网站功能 / 登录与沙盒"
         ],
@@ -24730,7 +24730,7 @@
         },
         "responses": {
           "200": {
-            "description": "每个 SSE 事件的 data 是包含 type 和 run_id 的 JSON，event 与 type 相同。可收到 run.started、session.ready、text.delta、tool.started、tool.completed、run.waiting 和 stream.interrupted。显式选择沙盒时 run.started 包含 sandbox_id。个人任务的 session.ready 返回 sandbox_id 和 session_id。终态事件 run.completed、run.failed、run.cancelled 或 run.unknown 包含现有 Run 字段。幂等重试时返回 run.existing。",
+            "description": "每个 SSE 事件的 data 是包含 type 和 run_id 的 JSON，event 与 type 相同。可收到 run.started、session.ready、text.delta、tool.started、tool.completed、run.waiting 和 stream.interrupted。显式选择沙盒时 run.started 包含 sandbox_id。个人任务的 session.ready 返回 sandbox_id 和 session_id。终态事件 run.completed、run.failed、run.cancelled 或 run.unknown 包含现有 Run 字段。幂等重试若任务已达终态则直接返回对应终态事件，仍在进行中时返回 run.existing。",
             "content": {
               "text/event-stream": {
                 "schema": {
@@ -24860,6 +24860,19 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "流式执行并发已满或网关正在排空（worker-busy），或未启用执行器（stream-unavailable）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "worker-busy"
+                }
+              }
+            }
           }
         },
         "x-apifox-folder": "外部系统接入/执行任务/提交与查询",
@@ -24871,10 +24884,32 @@
         ],
         "operationId": "listRuns",
         "summary": "列出最近提交的任务",
-        "description": "按创建时间倒序返回最新 100 条，当前不支持分页。",
+        "description": "按创建时间倒序返回任务。不传查询参数时默认返回最新 100 条（仅含 items）；传入 limit 或 cursor 时启用稳定游标分页，并返回 has_more 与 next_cursor。",
         "security": [
           {
             "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "description": "每页返回条数（1-100）；传入 cursor 且省略 limit 时默认 50。"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "上一页响应返回的 next_cursor 游标。"
           }
         ],
         "responses": {
@@ -24891,6 +24926,15 @@
                         "$ref": "#/components/schemas/Run"
                       },
                       "maxItems": 100
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "description": "仅在传入 limit 或 cursor 启用分页时返回，表示是否还有下一页。"
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "仅在传入 limit 或 cursor 启用分页时返回，用于拉取下一页。"
                     }
                   },
                   "required": [
@@ -25831,10 +25875,32 @@
         ],
         "operationId": "listSchedules",
         "summary": "列出当前客户端的计划",
-        "description": "仅返回未删除的计划。按创建时间倒序返回最新 100 条，当前不支持分页。",
+        "description": "仅返回未删除的计划。不传查询参数时默认按创建时间倒序返回最新 100 条（仅含 items）；传入 limit 或 cursor 时启用稳定游标分页，并返回 has_more 与 next_cursor。",
         "security": [
           {
             "AgentToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "description": "每页返回条数（1-100）；传入 cursor 且省略 limit 时默认 50。"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "上一页响应返回的 next_cursor 游标。"
           }
         ],
         "responses": {
@@ -25851,6 +25917,15 @@
                         "$ref": "#/components/schemas/Schedule"
                       },
                       "maxItems": 100
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "description": "仅在传入 limit 或 cursor 启用分页时返回，表示是否还有下一页。"
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "仅在传入 limit 或 cursor 启用分页时返回，用于拉取下一页。"
                     }
                   },
                   "required": [
@@ -59554,7 +59629,6 @@
                       "type": "string",
                       "enum": [
                         "local",
-                        "aliyun-e2b",
                         "cubesandbox"
                       ]
                     },
@@ -59605,7 +59679,7 @@
         ],
         "operationId": "ready",
         "summary": "检查网关是否就绪",
-        "description": "网关就绪时返回 200。启用生命周期管理时，停止接收请求的阶段返回 503。",
+        "description": "检查网关生命周期与数据库连通性（SELECT 1，2 秒缓存与超时）。就绪时返回 200；排空期或数据库不可用时返回 503。",
         "security": [],
         "responses": {
           "200": {
@@ -59627,7 +59701,75 @@
             }
           },
           "503": {
-            "$ref": "#/components/responses/Http503"
+            "description": "网关排空（gateway-draining）或数据库不可用（database-unavailable）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "type": "boolean"
+                        },
+                        "reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "ok",
+                        "reason"
+                      ]
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ]
+                },
+                "example": {
+                  "ok": false,
+                  "reason": "database-unavailable"
+                }
+              }
+            }
+          }
+        },
+        "x-apifox-folder": "开发与维护/健康检查与网页资源/服务检查",
+        "x-use-case": "服务检查"
+      }
+    },
+    "/_ac/metrics": {
+      "get": {
+        "tags": [
+          "开发与维护 / 健康检查与网页资源"
+        ],
+        "operationId": "metrics",
+        "summary": "拉取 Prometheus 运行指标",
+        "description": "返回 Prometheus 文本格式指标（HTTP 请求、沙盒生命周期、启动耗时、备份与配额、队列深度、排空状态、Redis 熔断器与进程内存）。若配置了 ARES_ADMIN_TOKEN，需携带管理员 Bearer 令牌；排空期间仍可正常拉取以观测 aresclaw_gateway_draining。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Prometheus 文本指标",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "已配置 ARES_ADMIN_TOKEN 且缺少或令牌无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "metrics-auth-required"
+                }
+              }
+            }
           }
         },
         "x-apifox-folder": "开发与维护/健康检查与网页资源/服务检查",

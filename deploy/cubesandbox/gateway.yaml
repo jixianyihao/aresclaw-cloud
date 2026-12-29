@@ -24,7 +24,7 @@ spec:
           command: ["node", "dist/index.js"]
           ports: [{name: web, containerPort: 4318}]
           readinessProbe:
-            httpGet: {path: /_ac/login, port: web}
+            httpGet: {path: /_ac/ready, port: web}
             periodSeconds: 3
           env:
             - {name: ARES_MODE, value: cubesandbox}

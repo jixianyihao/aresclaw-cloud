@@ -88,6 +88,8 @@ def app(site, name):
     tls_secret = "ac-web-tls" if gateway else "ac-restic-tls"
     store = "ac-archives" if gateway else "ac-restic-store"
     labels = {"app": name}
+    s3_compat = site.get("s3Compat", "standard")
+    s3_presign = site.get("s3Presign", True)
     env = {
         "ARES_DATABASE_URL": ref("ac-gateway-db" if gateway else "ac-restic-db", "url"),
         "ARES_TLS_CERT": "/srv/tls/tls.crt", "ARES_TLS_KEY": "/srv/tls/tls.key",
@@ -95,21 +97,34 @@ def app(site, name):
         "S3_ACCESS_KEY": ref(store, "access-key"), "S3_SECRET_KEY": ref(store, "secret-key"),
         "S3_BUCKET": site["buckets"]["archives" if gateway else "restic"],
         "S3_ENDPOINT": site["s3Endpoint"], "S3_REGION": site["s3Region"],
-        "S3_PREFIX": "aresclaw/v1/" if gateway else "restic/v1/", "S3_FORCE_PATH_STYLE": "true"}
+        "S3_PREFIX": "aresclaw/v1/" if gateway else "restic/v1/", "S3_FORCE_PATH_STYLE": "true",
+        "ARES_S3_COMPAT": s3_compat}
+    if site.get("s3ConditionalPut"):
+        env["ARES_S3_CONDITIONAL_PUT"] = site["s3ConditionalPut"]
     if gateway:
         s3 = urlsplit(site.get("s3PresignEndpoint") or site["s3Endpoint"])
-        allow = [*site["allowOut"], site["resticHost"] + ":443:tcp", f"{s3.hostname}:{s3.port or 443}:tcp"]
+        allow = [*site["allowOut"], site["resticHost"] + ":443:tcp"]
+        if s3_presign:
+            allow.append(f"{s3.hostname}:{s3.port or 443}:tcp")
+        accounts_ref = ref("ac-web-users", "accounts")
+        if site["oauth"] and site.get("oauthUserClaim"):
+            accounts_ref["secretKeyRef"]["optional"] = True
+        admin_ref = ref("ac-admin-token", "token")
+        if not site.get("adminToken"):
+            admin_ref["secretKeyRef"]["optional"] = True
         env.update(
             ARES_MODE="cubesandbox", ARES_HOST="0.0.0.0", ARES_PORT=str(port),
             ARES_PUBLIC_ORIGIN="https://" + site["publicHost"], ARES_STORAGE_MODE="s3",
-            ARES_S3_PRESIGN_ENDPOINT=site.get("s3PresignEndpoint") or site["s3Endpoint"],
+            ARES_S3_PRESIGN="1" if s3_presign else "0",
             ARES_DATA_DIR="/srv/data", ARES_DSH_PLUGIN_MODE="1", ARES_DISABLE_DEV_ACCOUNTS="1",
             ARES_MULTI_REPLICA="1",
+            ARES_LOG_LEVEL=site.get("logLevel", "info"),
+            ARES_ADMIN_TOKEN=admin_ref,
             ARES_REDIS_MASTER_NAME=site["redisMaster"],
             ARES_REDIS_SENTINEL_NODES=",".join(site["sentinels"]),
             ARES_REDIS_PASSWORD={"secretKeyRef": {"name": "ac-gateway-redis", "key": "password", "optional": True}},
             ARES_REDIS_SENTINEL_PASSWORD={"secretKeyRef": {"name": "ac-gateway-redis", "key": "sentinel-password", "optional": True}},
-            ARES_STATE_KEY=ref("ac-gateway-state", "key"), ARES_ACCOUNTS=ref("ac-web-users", "accounts"),
+            ARES_STATE_KEY=ref("ac-gateway-state", "key"), ARES_ACCOUNTS=accounts_ref,
             ARES_RESTIC_PROXY_URL="https://" + site["resticHost"], ARES_RESTIC_TOKEN_TTL_SECONDS="900",
             RESTIC_PASSWORD=ref("ac-restic-repository", "password"),
             ARES_WORKSPACE_POLICIES="1", ARES_RESTORE_CONCURRENCY="12", ARES_RENEW_INTERVAL_MS="60000",
@@ -121,14 +136,21 @@ def app(site, name):
             CUBE_SANDBOX_DOMAIN=site["sandboxDomain"],
             CUBE_API_KEY=ref("cube-api-key", "key"), CUBE_TEMPLATE=site["interactiveTemplate"],
             CUBE_BATCH_TEMPLATE=site["batchTemplate"], CUBE_ALLOW_OUT=",".join(dict.fromkeys(allow)))
+        if s3_presign:
+            env["ARES_S3_PRESIGN_ENDPOINT"] = site.get("s3PresignEndpoint") or site["s3Endpoint"]
+        if site.get("s3Checksums"):
+            env["ARES_S3_CHECKSUMS"] = site["s3Checksums"]
         if site.get("workspaceDomain"):
             env["ARES_WORKSPACE_DOMAIN"] = site["workspaceDomain"]
         if site.get("cookieDomain"):
             env["ARES_COOKIE_DOMAIN"] = site["cookieDomain"]
         if site["oauth"]:
+            dynamic_claim = bool(site.get("oauthUserClaim"))
+            if dynamic_claim:
+                env["ARES_WEB_OAUTH_USER_CLAIM"] = site["oauthUserClaim"]
             for key in ("issuer", "client-id", "client-secret", "users", "scope"):
                 src = ref("ac-web-oauth", key)
-                if key == "scope":
+                if key == "scope" or (key == "users" and dynamic_claim):
                     src["secretKeyRef"]["optional"] = True
                 env["ARES_WEB_OAUTH_" + key.upper().replace("-", "_")] = src
         if site["sdkClients"]:

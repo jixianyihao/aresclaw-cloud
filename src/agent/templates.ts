@@ -180,11 +180,18 @@ export class BusinessTemplates {
   }
 
   async profileForAccount(account: string, explicitCode?: string, mode?: 'inspect'): Promise<SandboxProfile> {
-    const code = explicitCode || this.codes.get(account) || this.defaultCode
+    const assigned = this.codes.get(account) || this.defaultCode
+    const code = explicitCode || assigned
     if (!code) return this.defaultProfile('standard')
     try {
       return await this.byCode(code, mode)
     } catch (err) {
+      // Allow implicit default 'standard' when business_templates exists with 0 rows and no operator template is assigned.
+      if (err instanceof InvalidBusinessTemplate && !assigned && code === 'standard') {
+        const existing = await this.db.rows('SELECT 1 FROM business_templates LIMIT 1').catch(() => null)
+        if (existing && existing.length === 0) return this.defaultProfile('standard')
+        throw err
+      }
       // Allow known builtin profiles when business_templates has not been created (e.g. standalone SQLite dev DB).
       const msg = err instanceof Error ? err.message : String(err)
       if (/no such table|does not exist/i.test(msg)) {

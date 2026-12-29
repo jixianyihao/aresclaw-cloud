@@ -3,7 +3,7 @@ import { Files } from '../agent/files.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import { ApiError } from '../agent/tasks.js'
 import type { StorageBackend } from '../storage/types.js'
-import { sendJson } from './portal-api.js'
+import { readJsonBody, sendJson } from './http-util.js'
 import { isSandboxOriginAllowed } from './sandbox-route.js'
 
 export interface PresignOptions {
@@ -24,18 +24,11 @@ export async function handlePresign(
     if (!req.headers.origin || !isSandboxOriginAllowed(req, options.expectedOrigin ?? url.origin, options.workspaceDomain)) {
       throw new ApiError(403, 'origin-required')
     }
-    if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
-      throw new ApiError(415, 'expected-json')
-    }
-    const chunks: Buffer[] = []
-    let bytes = 0
-    for await (const chunk of req) {
-      bytes += chunk.length
-      if (bytes > 4096) throw new ApiError(413, 'too-large')
-      chunks.push(chunk)
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400, 'invalid-json')
+    const body = await readJsonBody(req, 4096).catch((err) => {
+      const code = (err as { statusCode?: number }).statusCode
+      if (code && err instanceof Error) throw new ApiError(code, err.message)
+      throw err
+    })
     const granted = await new Files(storage).presign(user, body, true, options.sandboxId)
     if ((body as Record<string, unknown>).id === undefined && options.governance && typeof granted.bytes === 'number') {
       await options.governance.recordArtifactDelta(user, options.sandboxId ?? user, { countDelta: 1, bytesDelta: granted.bytes }).catch(() => {})

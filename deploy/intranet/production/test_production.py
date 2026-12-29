@@ -128,11 +128,42 @@ class Production(unittest.TestCase):
         self.assertLess(sql.index("007_sandboxes"), sql.index("008_instance_bindings"))
         self.assertLess(sql.index("008_instance_bindings"), sql.index("FROM public.sandboxes LIMIT 0"))
         self.assertIn("SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0", sql)
+        self.assertIn("011_sandbox_pins", sql)
+        self.assertIn("FROM public.ac_sandbox_pins LIMIT 0", sql)
         self.assertTrue(sql.strip().endswith("COMMIT;"))
         spec = job["spec"]["template"]["spec"]
         self.assertIn(self.site["postgresHost"], spec["containers"][0]["command"])
         self.assertNotIn("ac-pg-0", str(job))
         self.assertEqual(spec["volumes"][0]["configMap"]["name"], cm["metadata"]["name"])
+
+    def test_oceanstor_s3_and_dynamic_oidc_settings(self):
+        def env(apps):
+            return {v["name"]: v for v in apps[-1]["spec"]["template"]["spec"]["containers"][0]["env"]}
+        custom = self.config(
+            s3Compat="basic", s3ConditionalPut="1", s3Presign=False,
+            oauthUserClaim="preferred_username", adminToken=True, logLevel="warn",
+        )
+        gw = env(web(custom)[:-1])
+        px = env(app(custom, RESTIC))
+        self.assertEqual(gw["ARES_S3_COMPAT"]["value"], "basic")
+        self.assertEqual(px["ARES_S3_COMPAT"]["value"], "basic")
+        self.assertEqual(gw["ARES_S3_CONDITIONAL_PUT"]["value"], "1")
+        self.assertEqual(px["ARES_S3_CONDITIONAL_PUT"]["value"], "1")
+        self.assertEqual(gw["ARES_S3_PRESIGN"]["value"], "0")
+        self.assertNotIn("ARES_S3_PRESIGN_ENDPOINT", gw)
+        self.assertNotIn("s3.example.invalid:9000:tcp", gw["CUBE_ALLOW_OUT"]["value"].split(","))
+        self.assertEqual(gw["ARES_WEB_OAUTH_USER_CLAIM"]["value"], "preferred_username")
+        self.assertTrue(gw["ARES_WEB_OAUTH_USERS"]["valueFrom"]["secretKeyRef"]["optional"])
+        self.assertTrue(gw["ARES_ACCOUNTS"]["valueFrom"]["secretKeyRef"]["optional"])
+        self.assertFalse(gw["ARES_ADMIN_TOKEN"]["valueFrom"]["secretKeyRef"].get("optional", False))
+        self.assertEqual(gw["ARES_LOG_LEVEL"]["value"], "warn")
+        rule, = archive_cors(custom)["CORSRules"]
+        self.assertIn("If-None-Match", rule["AllowedHeaders"])
+        self.assertNotIn("x-amz-checksum-sha256", rule["AllowedHeaders"])
+        with self.assertRaises(ValueError):
+            self.config(oauth=False, oauthUserClaim="email")
+        with self.assertRaises(ValueError):
+            self.config(s3Compat="unknown")
 
 
 if __name__ == "__main__":

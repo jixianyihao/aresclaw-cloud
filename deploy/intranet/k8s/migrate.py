@@ -45,6 +45,9 @@ SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0;
 SELECT sandbox_id,cube_sandbox_id FROM public.ac_sandbox_keys LIMIT 0;
 SELECT sandbox_id,cube_sandbox_id FROM public.ac_paused_sandboxes LIMIT 0;
 SELECT max_sandboxes FROM public.user_policies LIMIT 0;
+SELECT owner,ticket,sandbox_id FROM public.ac_session_creates LIMIT 0;
+SELECT sandbox_id,owner_sub,s3_bytes FROM public.ac_retained_archives LIMIT 0;
+SELECT pin_id,sandbox_id,expires_ms FROM public.ac_sandbox_pins LIMIT 0;
 COMMIT;
 """)
     return "\n".join(lines)

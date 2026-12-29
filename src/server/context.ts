@@ -17,7 +17,7 @@ import type { BusinessTemplates } from '../agent/templates.js'
 import type { GatewayLifecycle } from './lifecycle.js'
 import { logError } from './log.js'
 import type { GatewayMetrics } from './metrics.js'
-import { sendJson } from './portal-api.js'
+import { sendJson } from './http-util.js'
 import { loadWebAssets } from './web-assets.js'
 
 export function writeDomainError(res: ServerResponse, err: unknown, metrics?: GatewayMetrics): void {

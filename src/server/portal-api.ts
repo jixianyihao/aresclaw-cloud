@@ -5,19 +5,11 @@ import { extractFileFromTarZst, normalizeArchivePath } from '../storage/archive.
 import type { StorageBackend, UserIndex, UserManifest } from '../storage/types.js'
 import { isEmptyWorkspace } from '../storage/user-state.js'
 import { userManifestKey, type AccountSandboxPool, type SandboxSummaryView } from '../runtime/pool.js'
+import { readJsonBody, sendJson } from './http-util.js'
 import { handleSandboxPolicy } from './sandbox-policy.js'
 import { isValidSandboxId, sandboxEntryUrl } from './sandbox-route.js'
 
-export function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  if (res.destroyed || res.writableEnded) return
-  const payload = Buffer.from(JSON.stringify(body), 'utf8')
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(payload.byteLength),
-    'cache-control': 'no-store',
-  })
-  res.end(payload)
-}
+export { readJsonBody, sendJson } from './http-util.js'
 
 export interface PortalApiDeps {
   pool: AccountSandboxPool
@@ -28,30 +20,6 @@ export interface PortalApiDeps {
   sandboxId?: string
   publicOrigin?: string
   workspaceDomain?: string
-}
-
-export async function readJsonBody(req: IncomingMessage, maxBytes = 8192): Promise<Record<string, unknown>> {
-  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
-    throw Object.assign(new Error('expected-json'), { statusCode: 415 })
-  }
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of req) {
-    const buf = chunk as Buffer
-    size += buf.byteLength
-    if (size > maxBytes) throw Object.assign(new Error('too-large'), { statusCode: 413 })
-    chunks.push(buf)
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    throw Object.assign(new Error('invalid-json'), { statusCode: 400 })
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw Object.assign(new Error('invalid-json'), { statusCode: 400 })
-  }
-  return parsed as Record<string, unknown>
 }
 
 async function loadUserIndex(

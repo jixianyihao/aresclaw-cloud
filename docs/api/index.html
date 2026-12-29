@@ -134,7 +134,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/oauth/callback",
               "auth": "同一浏览器的临时 Cookie",
-              "note": "仅 OAuth 模式启用。由认证中心重定向到同一浏览器，保留发起登录时的临时 Cookie。网关校验 state、PKCE 和 ID Token 的签名、签发方、受众及 nonce，再按 issuer 与 sub 显式匹配已有账号。登录成功后从加密临时 Cookie 恢复所选沙盒，忽略回调 URL 中的 sandbox_id。门户随后验证账号对该沙盒的访问权。请勿在 Postman 手填或重放授权码。",
+              "note": "仅 OAuth 模式启用。由认证中心重定向到同一浏览器，保留发起登录时的临时 Cookie。网关校验 state、PKCE 和 ID Token 的签名、签发方、受众及 nonce，优先按 issuer 与 sub 显式匹配静态账号映射，未命中时如配置 ARES_WEB_OAUTH_USER_CLAIM 则按已验签 ID Token 声明动态映射企业用户。登录成功后从加密临时 Cookie 恢复所选沙盒，忽略回调 URL 中的 sandbox_id。门户随后验证账号对该沙盒的访问权。请勿在 Postman 手填或重放授权码。",
               "example": "",
               "params": "查询 code，查询 state，查询 iss（可选）",
               "codes": "303"
@@ -1270,9 +1270,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/v1/agent/runs",
               "auth": "业务客户端 Bearer 令牌",
-              "note": "按创建时间倒序返回最新 100 条，当前不支持分页。",
+              "note": "按创建时间倒序返回任务。不传查询参数时默认返回最新 100 条（仅含 items）；传入 limit 或 cursor 时启用稳定游标分页，并返回 has_more 与 next_cursor。",
               "example": "",
-              "params": "无必填参数",
+              "params": "查询 limit（可选），查询 cursor（可选）",
               "codes": "200"
             },
             {
@@ -1400,9 +1400,9 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/v1/agent/schedules",
               "auth": "业务客户端 Bearer 令牌",
-              "note": "仅返回未删除的计划。按创建时间倒序返回最新 100 条，当前不支持分页。",
+              "note": "仅返回未删除的计划。不传查询参数时默认按创建时间倒序返回最新 100 条（仅含 items）；传入 limit 或 cursor 时启用稳定游标分页，并返回 has_more 与 next_cursor。",
               "example": "",
-              "params": "无必填参数",
+              "params": "查询 limit（可选），查询 cursor（可选）",
               "codes": "200"
             },
             {
@@ -3396,7 +3396,19 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/ready",
               "auth": "无需登录",
-              "note": "网关就绪时返回 200。启用生命周期管理时，停止接收请求的阶段返回 503。",
+              "note": "检查网关生命周期与数据库连通性（SELECT 1，2 秒缓存与超时）。就绪时返回 200；排空期或数据库不可用时返回 503。",
+              "example": "",
+              "params": "无必填参数",
+              "codes": "200"
+            },
+            {
+              "key": "metrics",
+              "sub": "服务检查",
+              "title": "拉取 Prometheus 运行指标",
+              "verb": "GET",
+              "path": "/_ac/metrics",
+              "auth": "无需登录",
+              "note": "返回 Prometheus 文本格式指标（HTTP 请求、沙盒生命周期、启动耗时、备份与配额、队列深度、排空状态、Redis 熔断器与进程内存）。若配置了 ARES_ADMIN_TOKEN，需携带管理员 Bearer 令牌；排空期间仍可正常拉取以观测 aresclaw_gateway_draining。",
               "example": "",
               "params": "无必填参数",
               "codes": "200"

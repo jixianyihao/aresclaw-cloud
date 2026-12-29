@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { sendJson } from '../server/portal-api.js'
+import { readJsonBody, readRawBody, sendJson } from '../server/http-util.js'
 import type { Clients } from './auth.js'
 import { SandboxActions, sandboxRoute, type SandboxAccess } from './actions.js'
 import { MAX_WORKSPACE_FILE } from '../runtime/user-actions.js'
@@ -56,27 +56,65 @@ async function streamRun(
 }
 
 async function body(req: IncomingMessage, max: number) {
-  const chunks: Buffer[] = []
-  let bytes = 0
-  for await (const chunk of req) {
-    bytes += chunk.length
-    if (bytes > max) throw new ApiError(413, 'too-large')
-    chunks.push(chunk)
-  }
-  return Buffer.concat(chunks)
-}
-async function json(req: IncomingMessage, allowEmpty = false) {
-  const data = await body(req, 128 * 1024)
-  if (!data.length && allowEmpty) return {}
-  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? ''))
-    throw new ApiError(415, 'expected-json')
   try {
-    const value: unknown = JSON.parse(data.toString('utf8'))
-    requireField(value && typeof value === 'object' && !Array.isArray(value))
-    return value as Record<string, unknown>
-  } catch {
-    throw new ApiError(400, 'invalid-json')
+    return await readRawBody(req, max)
+  } catch (err) {
+    const code = (err as { statusCode?: number }).statusCode
+    if (code && err instanceof Error) throw new ApiError(code, err.message)
+    throw err
   }
+}
+
+async function json(req: IncomingMessage, allowEmpty = false) {
+  try {
+    return await readJsonBody(req, 128 * 1024, allowEmpty)
+  } catch (err) {
+    const code = (err as { statusCode?: number }).statusCode
+    if (code && err instanceof Error) throw new ApiError(code, err.message)
+    throw err
+  }
+}
+
+type PageCursor = { createdMs: number; id: string }
+
+function parsePagination(query: URLSearchParams): { paginated: boolean; limit: number; cursor?: PageCursor } {
+  if (query.size === 0) return { paginated: false, limit: 100 }
+  for (const key of query.keys()) {
+    requireField((key === 'limit' || key === 'cursor') && query.getAll(key).length === 1, 'invalid-query')
+  }
+  const rawLimit = query.get('limit')
+  let limit = 50
+  if (rawLimit !== null) {
+    requireField(/^\d+$/.test(rawLimit), 'invalid-query')
+    limit = Number(rawLimit)
+    requireField(Number.isInteger(limit) && limit >= 1 && limit <= 100, 'invalid-query')
+  }
+  const rawCursor = query.get('cursor')
+  let cursor: PageCursor | undefined
+  if (rawCursor !== null) {
+    try {
+      const parsed: unknown = JSON.parse(Buffer.from(rawCursor, 'base64url').toString('utf8'))
+      requireField(
+        Array.isArray(parsed) &&
+          parsed.length === 2 &&
+          typeof parsed[0] === 'number' &&
+          Number.isSafeInteger(parsed[0]) &&
+          parsed[0] >= 0 &&
+          typeof parsed[1] === 'string' &&
+          /^[0-9a-f-]{36}$/.test(parsed[1]),
+        'invalid-cursor',
+      )
+      cursor = { createdMs: parsed[0] as number, id: parsed[1] as string }
+    } catch (err) {
+      if (err instanceof ApiError) throw err
+      throw new ApiError(400, 'invalid-cursor')
+    }
+  }
+  return { paginated: true, limit, cursor }
+}
+
+function encodeCursor(createdMs: number | string, id: string): string {
+  return Buffer.from(JSON.stringify([Number(createdMs), id]), 'utf8').toString('base64url')
 }
 
 function requestToken(token: string | string[]) {
@@ -146,9 +184,9 @@ export class AgentApi {
         /^\/v1\/agent\/(runs|schedules)(?:\/([0-9a-f-]{36})(?:\/(cancel|pause|resume|run|runs))?)?$/,
       )
       if (!path) throw new ApiError(404, 'unknown-endpoint')
-      requireField(url.searchParams.size === 0, 'invalid-query')
       const [, resource, id, action] = path
       const runs = resource === 'runs'
+      if (!(!id && verb === 'GET')) requireField(url.searchParams.size === 0, 'invalid-query')
       if (!id && verb === 'POST') {
         const input = parseInput(await json(req), !!this.clients.account(owner), !runs)
         if (runs && req.headers.accept?.split(',').some(value => value.trim().split(';')[0] === 'text/event-stream')) {
@@ -159,17 +197,28 @@ export class AgentApi {
         return sendJson(res, 201, scheduleView(await this.tasks.plan(owner, ticket, input as Plan)))
       }
       if (!id && verb === 'GET') {
+        const { paginated, limit, cursor } = parsePagination(url.searchParams)
+        const fetchLimit = paginated ? limit + 1 : limit
+        const cursorClause = cursor ? ' AND (created_ms < ? OR (created_ms = ? AND id < ?))' : ''
+        const cursorArgs = cursor ? [cursor.createdMs, cursor.createdMs, cursor.id] : []
+        const rawRows = runs
+          ? await db.rows<Run>(
+              `SELECT * FROM ac_runs WHERE owner=?${cursorClause} ORDER BY created_ms DESC, id DESC LIMIT ?`,
+              owner, ...cursorArgs, fetchLimit,
+            )
+          : await db.rows<Schedule>(
+              `SELECT * FROM ac_schedules WHERE owner=? AND state<>'deleted'${cursorClause} ORDER BY created_ms DESC, id DESC LIMIT ?`,
+              owner, ...cursorArgs, fetchLimit,
+            )
+        const hasMore = paginated && rawRows.length > limit
+        const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows
         const items = runs
-          ? (
-              await db.rows<Run>('SELECT * FROM ac_runs WHERE owner=? ORDER BY created_ms DESC LIMIT 100', owner)
-            ).map(runView)
-          : (
-              await db.rows<Schedule>(
-                "SELECT * FROM ac_schedules WHERE owner=? AND state<>'deleted' ORDER BY created_ms DESC LIMIT 100",
-                owner,
-              )
-            ).map(scheduleView)
-        return sendJson(res, 200, { items })
+          ? (pageRows as Run[]).map(runView)
+          : (pageRows as Schedule[]).map(scheduleView)
+        if (!paginated) return sendJson(res, 200, { items })
+        const last = pageRows.at(-1)
+        const next_cursor = hasMore && last ? encodeCursor(last.created_ms, last.id) : null
+        return sendJson(res, 200, { items, has_more: hasMore, next_cursor })
       }
       if (id && runs) {
         if (verb === 'GET' && !action) return sendJson(res, 200, runView(await this.tasks.get(owner, id)))

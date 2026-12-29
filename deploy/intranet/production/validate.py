@@ -83,9 +83,16 @@ def validate(s, objects, dummy):
              env(name)["REDIS_SENTINEL_NODES"] == ",".join(s["sentinels"]), "Sentinel 未生效 " + name)
     need(env("ac-cube-ops")["CUBE_OPS_S3_BUCKET"] == s["buckets"]["ops"], "Ops 未使用独立桶")
     gateway, proxy = env(GW), env(RESTIC)
-    need(gateway["ARES_S3_PRESIGN_ENDPOINT"] == (s.get("s3PresignEndpoint") or s["s3Endpoint"])
-         and gateway["S3_ENDPOINT"] == proxy["S3_ENDPOINT"] == s["s3Endpoint"]
-         and "ARES_S3_PRESIGN_ENDPOINT" not in proxy, "浏览器预签名与内部 S3 地址配置错误")
+    s3_presign = s.get("s3Presign", True)
+    if s3_presign:
+        need(gateway["ARES_S3_PRESIGN_ENDPOINT"] == (s.get("s3PresignEndpoint") or s["s3Endpoint"])
+             and gateway["ARES_S3_PRESIGN"] == "1", "浏览器预签名地址配置错误")
+    else:
+        need(gateway["ARES_S3_PRESIGN"] == "0" and "ARES_S3_PRESIGN_ENDPOINT" not in gateway,
+             "禁用预签名时不应注入 ARES_S3_PRESIGN_ENDPOINT")
+    need(gateway["S3_ENDPOINT"] == proxy["S3_ENDPOINT"] == s["s3Endpoint"]
+         and gateway["ARES_S3_COMPAT"] == proxy["ARES_S3_COMPAT"] == s.get("s3Compat", "standard")
+         and "ARES_S3_PRESIGN_ENDPOINT" not in proxy, "内部 S3 地址或兼容模式配置错误")
     need(gateway["CUBE_API_KEY"] == env("ac-cube-api")["CUBE_API_KEY"] ==
          {"secretKeyRef": {"name": "cube-api-key", "key": "key"}}, "API key 不匹配")
     need(gateway["ARES_DSH_PLUGIN_MODE"] == "1" and not any(

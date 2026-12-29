@@ -37,12 +37,26 @@ def read_site(path, online):
     example = yaml.safe_load((HERE / "site.example.yaml").read_text(encoding="utf-8"))
     if isinstance(s, dict):
         s.setdefault("s3PresignEndpoint", "")
+        s.setdefault("s3Compat", "standard")
+        s.setdefault("s3Checksums", "")
+        s.setdefault("s3ConditionalPut", "")
+        s.setdefault("s3Presign", True)
+        s.setdefault("oauthUserClaim", "")
+        s.setdefault("adminToken", False)
+        s.setdefault("logLevel", "info")
         s.setdefault("workspaceDomain", "")
         s.setdefault("cookieDomain", "")
     need(isinstance(s, dict) and s.keys() == example.keys(), "请按 site.example.yaml 核对配置项")
     for k, v in s.items():
         need(type(v) is type(example[k]) and (isinstance(v, bool) or k == "pullSecret"
                                                or not example[k] or v), "缺失或类型错误 " + k)
+    need(s["s3Compat"] in ("standard", "basic"), "s3Compat 仅支持 standard 或 basic")
+    need(s["s3Checksums"] in ("", "0", "1"), "s3Checksums 仅支持空值、0 或 1")
+    need(s["s3ConditionalPut"] in ("", "0", "1"), "s3ConditionalPut 仅支持空值、0 或 1")
+    need(s["logLevel"] in ("debug", "info", "warn", "error"), "logLevel 仅支持 debug/info/warn/error")
+    if s["oauthUserClaim"]:
+        need(s["oauth"], "oauthUserClaim 仅在 oauth: true 时生效")
+        need(re.fullmatch(r"[a-zA-Z0-9_.:-]{1,64}", s["oauthUserClaim"]), "oauthUserClaim 格式错误")
     for k in ("namespace", "ingressNamespace", "ingressClass", "interactiveTemplate", "batchTemplate"):
         need(re.fullmatch(DNS, s[k]), "名称格式错误 " + k)
     for k in ("clusterDomain", "sandboxDomain", "publicHost", "resticHost", "postgresHost"):
@@ -99,11 +113,19 @@ def read_site(path, online):
 
 
 def archive_cors(s):
+    default_cap = s.get("s3Compat", "standard") == "standard"
+    use_checksums = s.get("s3Checksums", "") == "1" if s.get("s3Checksums") else default_cap
+    use_cond = s.get("s3ConditionalPut", "") == "1" if s.get("s3ConditionalPut") else default_cap
+    headers = ["Content-Type", "If-Match"]
+    if use_cond:
+        headers.append("If-None-Match")
+    if use_checksums:
+        headers.append("x-amz-checksum-sha256")
+    headers.extend(["x-amz-meta-filename", "x-amz-meta-sha256"])
     return {"CORSRules": [{
         "AllowedOrigins": ["https://" + s["publicHost"]],
         "AllowedMethods": ["GET", "PUT"],
-        "AllowedHeaders": ["Content-Type", "If-Match", "If-None-Match", "x-amz-checksum-sha256",
-                           "x-amz-meta-filename", "x-amz-meta-sha256"],
+        "AllowedHeaders": headers,
         "MaxAgeSeconds": 300,
     }]}
 

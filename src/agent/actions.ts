@@ -7,7 +7,7 @@ import type { SandboxHandle } from '../runtime/types.js'
 import {
   checkWorkspacePath, userCommand, workspaceFile, type CommandEvent, type CommandResult,
 } from '../runtime/user-actions.js'
-import { sendJson } from '../server/portal-api.js'
+import { sendJson } from '../server/http-util.js'
 import { logError } from '../server/log.js'
 import { isValidSandboxId } from '../server/sandbox-route.js'
 import type { SandboxScope } from './auth.js'

@@ -46,7 +46,7 @@
 
 <!-- API:BEGIN -->
 
-网关 71 个 HTTP 操作，DSH 模板 0.3.0-rc.3 180 个 HTTP 操作，合计 251 个 HTTP 操作。另有 24 个 WebSocket 逻辑流。
+网关 72 个 HTTP 操作，DSH 模板 0.3.0-rc.3 180 个 HTTP 操作，合计 252 个 HTTP 操作。另有 24 个 WebSocket 逻辑流。
 
 <a id="area1"></a>
 ## 网站功能
@@ -280,7 +280,7 @@
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 提交一次任务，获取 run_id | `POST /v1/agent/runs` | 请求头 Idempotency-Key（可选），JSON 必填 prompt |
-| 列出最近提交的任务 | `GET /v1/agent/runs` | 无必填参数 |
+| 列出最近提交的任务 | `GET /v1/agent/runs` | 查询 limit（可选），查询 cursor（可选） |
 | 查询任务进度、回答和结果文件 | `GET /v1/agent/runs/{runId}` | 路径 runId |
 | 取消指定任务 | `POST /v1/agent/runs/{runId}/cancel` | 路径 runId |
 
@@ -314,7 +314,7 @@
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 创建一次性或周期计划 | `POST /v1/agent/schedules` | 请求头 Idempotency-Key（可选），JSON 必填 prompt，at 或 cron |
-| 列出当前客户端的计划 | `GET /v1/agent/schedules` | 无必填参数 |
+| 列出当前客户端的计划 | `GET /v1/agent/schedules` | 查询 limit（可选），查询 cursor（可选） |
 | 查看计划详情和下次执行时间 | `GET /v1/agent/schedules/{scheduleId}` | 路径 scheduleId |
 
 **执行与管理**
@@ -639,6 +639,7 @@
 | --- | --- | --- |
 | 检查网关运行和存储模式 | `GET /_ac/health` | 无必填参数 |
 | 检查网关是否就绪 | `GET /_ac/ready` | 无必填参数 |
+| 拉取 Prometheus 运行指标 | `GET /_ac/metrics` | 无必填参数 |
 
 **网页入口**
 

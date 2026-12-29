@@ -30,6 +30,13 @@ sentinels:
 s3Endpoint: https://s3.example.invalid:9000
 # 浏览器访问归档桶的 HTTPS 地址。省略或留空时使用 s3Endpoint。
 s3PresignEndpoint: ""
+# standard（默认）或 basic（OceanStor Pacific 8.2 等不支持 2022+ Checksum / 2024+ 条件 PUT 的对象存储）
+s3Compat: standard
+# 细粒度覆盖（留空则沿用 s3Compat；可填 "0" 或 "1"）
+s3Checksums: ""
+s3ConditionalPut: ""
+# 是否允许浏览器与沙盒直连 S3 预签名传输；设为 false 时注入 ARES_S3_PRESIGN=0 且不放行沙盒出向 S3
+s3Presign: true
 s3Region: us-east-1
 buckets:
   artifacts: cube-volumes
@@ -40,6 +47,12 @@ buckets:
 caConfigMap: ""
 configRevision: "1"
 oauth: true
+# 可选，企业 OIDC 动态用户声明（如 preferred_username / email / employee_id）；设置后无需维护静态用户映射表
+oauthUserClaim: ""
+# 开启时强制要求预置 Secret ac-admin-token（key: token），用于保护 /_ac/admin/* 与 /_ac/metrics
+adminToken: false
+# 网关结构化日志级别：debug | info | warn | error
+logLevel: info
 # 开启时需预置 ac-sdk-clients。并发值按单个网关副本计算。
 sdkClients: false
 runConcurrency: 4
