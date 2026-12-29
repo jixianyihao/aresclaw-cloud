@@ -299,3 +299,57 @@ test('guest archive program uploads profile and session from a private temp dire
   assert.deepEqual(next?.dshStateBlob, previous.dshStateBlob)
   assert.equal(next?.sessionBlobs[0]?.key, 'users/alice/sessions/session1/rev-2.tar.zst')
 })
+
+test('basic S3 compat mode omits PutObject conditional writes and Flexible Checksums for OceanStor Pacific 8.2', async t => {
+  const objects = new Map<string, { data: Buffer; headers: Record<string, string> }>()
+  const endpoint = await listen(t, createServer(async (req, res) => {
+    const { pathname } = new URL(req.url!, 'http://localhost')
+    if (req.method === 'PUT') {
+      // Simulate an S3 gateway that rejects 2024 PutObject preconditions and 2022 Flexible Checksums.
+      if (req.headers['if-none-match'] || req.headers['if-match'] || req.headers['x-amz-checksum-sha256']) {
+        return res.writeHead(501).end('NotImplemented')
+      }
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      const body = Buffer.concat(chunks)
+      const headers: Record<string, string> = { etag: `"${digest(body).slice(0, 16)}"`, 'content-length': String(body.length) }
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (typeof value === 'string' && name.startsWith('x-amz-meta-')) headers[name] = value
+      }
+      objects.set(pathname, { data: body, headers })
+      return res.writeHead(200, { etag: headers.etag! }).end()
+    }
+    if (req.method === 'HEAD' && req.headers['x-amz-checksum-mode']) {
+      return res.writeHead(501).end('NotImplemented')
+    }
+    const obj = objects.get(pathname)
+    if (!obj) return res.writeHead(404).end()
+    res.writeHead(200, obj.headers).end(req.method === 'HEAD' ? undefined : obj.data)
+  }))
+
+  const basic = new S3Storage({ ...config, endpoint, compat: 'basic' })
+  const saved = await basic.put('users/alice/art-1', data, 'report.txt')
+  assert.equal(saved.sha256, input.sha256)
+  const meta = await basic.uploadedArtifact('users/alice/art-1')
+  assert.equal(meta?.name, 'report.txt')
+  assert.equal(meta?.sha256, input.sha256)
+
+  const manifest: UserManifest = {
+    schemaVersion: 1, user: 'alice', revision: 1, updatedAt: 1000, reason: 'manual',
+    indexBlob: { key: 'idx', bytes: 2, sha256: digest(Buffer.from('{}')) },
+    workspaceBlob: { key: 'workspace:disabled', bytes: 0, sha256: '' },
+    dshStateBlob: { key: 'dsh', bytes: 0, sha256: '' },
+  }
+  await basic.putManifestIfRevision('users/alice/manifest.json', manifest, 0)
+  await basic.putManifestIfRevision('users/alice/manifest.json', { ...manifest, revision: 2 }, 1)
+
+  const putGrant = await basic.presign({ key: 'users/alice/artifacts/s1/a1', bytes: data.length, sha256: input.sha256 }, 'PUT', '结果.txt')
+  assert(putGrant)
+  assert.equal(putGrant.headers['if-none-match'], undefined)
+  assert.equal(putGrant.headers['x-amz-checksum-sha256'], undefined)
+  assert.equal((await fetch(putGrant.url, { method: 'PUT', headers: putGrant.headers, body: data })).status, 200)
+
+  const noPresign = new S3Storage({ ...config, endpoint, compat: 'basic', presignEnabled: false })
+  assert.equal(noPresign.supportsDirectTransfers, false)
+  assert.equal(await noPresign.presign({ key: 'users/alice/a', bytes: 1, sha256: input.sha256 }, 'PUT'), undefined)
+})

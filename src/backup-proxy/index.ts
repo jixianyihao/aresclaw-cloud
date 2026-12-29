@@ -28,6 +28,7 @@ const s3 = new S3Client({
 })
 const handler = createResticProxy({
   database, s3, prefix, bucket: required('S3_BUCKET'), signingKey: resticSigningKey(env),
+  basicCompat: env.ARES_S3_COMPAT?.trim().toLowerCase() === 'basic',
 })
 const server = env.ARES_RESTIC_TLS_TERMINATED === '1'
   ? http(handler)

@@ -7,6 +7,7 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 
 export type RuntimeMode = 'local' | 'cubesandbox'
 export type StorageMode = 'local-fs' | 's3'
+export type S3CompatMode = 'standard' | 'basic'
 
 export interface S3Config {
   endpoint?: string
@@ -16,6 +17,10 @@ export interface S3Config {
   secretAccessKey: string
   prefix: string
   forcePathStyle: boolean
+  /** `'basic'` disables AWS S3 2022+ Flexible Checksums and 2024+ PutObject conditional writes (e.g. OceanStor Pacific 8.2). */
+  compat?: S3CompatMode
+  /** Set false (`ARES_S3_PRESIGN=0`) when S3 is not directly reachable from browsers/sandboxes. */
+  presignEnabled?: boolean
 }
 
 export interface CubeConfig {
@@ -129,6 +134,12 @@ export function loadConfig(): AppConfig {
     if (!bucket || !accessKeyId || !secretAccessKey) {
       throw new Error('S3_BUCKET, S3_ACCESS_KEY, and S3_SECRET_KEY are required when ARES_STORAGE_MODE=s3')
     }
+    const compatRaw = (process.env.ARES_S3_COMPAT || 'standard').trim().toLowerCase()
+    if (compatRaw !== 'standard' && compatRaw !== 'basic') {
+      throw new Error(`Unsupported ARES_S3_COMPAT: ${compatRaw}`)
+    }
+    const presignRaw = process.env.ARES_S3_PRESIGN?.trim().toLowerCase()
+    const presignEnabled = presignRaw !== '0' && presignRaw !== 'false'
     s3 = {
       endpoint: process.env.S3_ENDPOINT || undefined,
       region: process.env.S3_REGION || 'us-east-1',
@@ -137,6 +148,8 @@ export function loadConfig(): AppConfig {
       secretAccessKey,
       prefix: (process.env.S3_PREFIX || 'aresclaw/v1/').replace(/^\/+/, '').replace(/\/?$/, '/'),
       forcePathStyle: process.env.S3_FORCE_PATH_STYLE !== 'false',
+      compat: compatRaw,
+      presignEnabled,
     }
   }
 

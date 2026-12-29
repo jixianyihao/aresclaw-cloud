@@ -17,12 +17,16 @@ export class S3Storage extends StorageBackend {
   private readonly bucket: string
   private readonly prefix: string
   private readonly presignEndpoint?: string
+  private readonly compat: 'standard' | 'basic'
+  private readonly presignEnabled: boolean
 
   constructor(config: S3Config) {
     super()
     this.bucket = config.bucket
     this.prefix = config.prefix
     this.presignEndpoint = process.env.ARES_S3_PRESIGN_ENDPOINT || config.endpoint
+    this.compat = config.compat ?? 'standard'
+    this.presignEnabled = config.presignEnabled !== false
     const baseOptions = {
       region: config.region,
       forcePathStyle: config.forcePathStyle,
@@ -50,10 +54,12 @@ export class S3Storage extends StorageBackend {
 
   /** Callers must derive the scoped key from the authenticated owner, never a request path. */
   presign(ref: BlobRef, method: 'GET' | 'PUT', name?: string) {
-    return signObject(this.presignClient, this.bucket, this.presignEndpoint, this.fullKey(ref.key), ref, method, name)
+    if (!this.presignEnabled) return Promise.resolve(undefined)
+    return signObject(this.presignClient, this.bucket, this.presignEndpoint, this.fullKey(ref.key), ref, method, name, this.compat)
   }
 
   get supportsDirectTransfers(): boolean {
+    if (!this.presignEnabled) return false
     if (!this.presignEndpoint) return true
     return URL.canParse(this.presignEndpoint) && allowedTransferEndpoint(new URL(this.presignEndpoint))
   }
@@ -75,7 +81,8 @@ export class S3Storage extends StorageBackend {
   async uploadedArtifact(key: string) {
     try {
       const obj = await this.client.send(new HeadObjectCommand({
-        Bucket: this.bucket, Key: this.fullKey(key), ChecksumMode: 'ENABLED',
+        Bucket: this.bucket, Key: this.fullKey(key),
+        ...(this.compat === 'standard' ? { ChecksumMode: 'ENABLED' as const } : {}),
       }))
       const digest = obj.Metadata?.sha256
       const filename = obj.Metadata?.filename
@@ -133,7 +140,7 @@ export class S3Storage extends StorageBackend {
         Body: data,
         ...(artifactName && {
           Metadata: { filename: Buffer.from(artifactName).toString('base64url'), sha256: expected },
-          ChecksumSHA256: Buffer.from(expected, 'hex').toString('base64'),
+          ...(this.compat === 'standard' ? { ChecksumSHA256: Buffer.from(expected, 'hex').toString('base64') } : {}),
         }),
       }),
     )
@@ -158,7 +165,7 @@ export class S3Storage extends StorageBackend {
           Bucket: this.bucket,
           Key: fullKey,
           Body: body,
-          ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' }),
+          ...(this.compat === 'standard' ? (etag ? { IfMatch: etag } : { IfNoneMatch: '*' }) : {}),
         }),
       )
     } catch (err) {

@@ -20,6 +20,8 @@ export type ProxyOptions = {
   s3: S3Client
   bucket: string
   prefix: string
+  /** Avoid `PutObject If-None-Match: *` for S3 gateways without 2024 conditional writes (e.g. OceanStor Pacific 8.2). */
+  basicCompat?: boolean
 }
 
 class RestError extends Error {
@@ -156,11 +158,21 @@ async function upload(
     }
     if (size !== length) throw new RestError(400)
   }
+  if (options.basicCompat) {
+    try {
+      await options.s3.send(new HeadObjectCommand({ Bucket: options.bucket, Key: key }), { abortSignal: abort.signal })
+      throw new RestError(409)
+    } catch (error) {
+      if (error instanceof RestError) throw error
+      if (upstreamStatus(error) !== 404) throw error
+    }
+  }
   const body = Readable.from(verifiedStream(), { objectMode: false })
   body.once('error', error => abort.abort(error))
   try {
     await options.s3.send(new PutObjectCommand({
-      Bucket: options.bucket, Key: key, Body: body, ContentLength: length, IfNoneMatch: '*',
+      Bucket: options.bucket, Key: key, Body: body, ContentLength: length,
+      ...(options.basicCompat ? {} : { IfNoneMatch: '*' }),
     }), { abortSignal: abort.signal })
   } catch (error) {
     throw abort.signal.reason ?? error
