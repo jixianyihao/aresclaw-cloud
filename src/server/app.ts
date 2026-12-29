@@ -4,6 +4,8 @@ import https from 'node:https'
 import type { Duplex } from 'node:stream'
 import Fastify, { type FastifyError } from 'fastify'
 import { createServerContext, setSecurityHeaders, writeDomainError, type AppServerDeps } from './context.js'
+import { logError } from './log.js'
+import { GatewayMetrics } from './metrics.js'
 import { adminRoutes } from './routes/admin.js'
 import { authRoutes } from './routes/auth.js'
 import { healthRoutes } from './routes/health.js'
@@ -23,6 +25,10 @@ export type { AppServerDeps } from './context.js'
 export function createAresClawServer(deps: AppServerDeps): http.Server | https.Server {
   const { config, lifecycle } = deps
   const ctx = createServerContext(deps)
+  const metrics = deps.metrics ?? new GatewayMetrics()
+  const detachObserver = typeof deps.pool.addObserver === 'function'
+    ? deps.pool.addObserver(metrics.lifecycleObserver())
+    : undefined
 
   const app = Fastify({
     logger: false,
@@ -46,6 +52,11 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     }
   })
 
+  app.addHook('onResponse', async (req, reply) => {
+    const pathname = (req.raw.url || '/').split('?', 1)[0] || '/'
+    metrics.recordHttp(pathname, reply.statusCode)
+  })
+
   app.setErrorHandler((err: FastifyError | Error, _req, reply) => {
     if (reply.raw.headersSent) {
       reply.raw.destroy()
@@ -59,7 +70,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     if (!reply.sent) reply.hijack()
   })
 
-  void app.register(async (scoped) => { await healthRoutes(scoped, ctx) })
+  void app.register(async (scoped) => { await healthRoutes(scoped, ctx, metrics) })
   void app.register(async (scoped) => { await authRoutes(scoped, ctx) })
   void app.register(adminRoutes, {
     prefix: '/_ac/admin',
@@ -90,7 +101,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     readyPromise.then(
       () => app.routing(req, res),
       (err) => {
-        console.error('FASTIFY_BOOT_ERROR', err instanceof Error ? err.message : String(err))
+        logError('FASTIFY_BOOT_ERROR', undefined, err)
         if (!res.headersSent) res.writeHead(500).end()
       },
     )
@@ -115,6 +126,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
   })
 
   server.once('close', () => {
+    detachObserver?.()
     void app.close().catch(() => {})
   })
 

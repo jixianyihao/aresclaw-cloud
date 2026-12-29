@@ -170,7 +170,7 @@ async function main(): Promise<void> {
   await sandboxes?.ensure()
   const governance = new UserGovernanceStore(database)
   await governance.ensure()
-  const enabled = (user: string) => accounts.has(user)
+  const enabled = (user: string) => accounts.has(user) || Boolean(oauth?.isAccountAllowed(user))
   const clients = Clients.fromEnvironment(enabled)
   // Short transition lock (30s): acquired only during state transitions, released immediately after commit.
   const environments = new Environments(database, positive('ARES_TRANSITION_LOCK_MS', 30_000))
@@ -242,8 +242,19 @@ async function main(): Promise<void> {
     label: config.cube ? 'Primary CubeSandbox Cluster' : config.e2b ? 'Primary Aliyun E2B Cluster' : 'Local Runtime',
     isDefault: true,
   })
+  let lastReadyCheck = { at: 0, ok: true }
+  const checkReady = async (): Promise<boolean> => {
+    const now = Date.now()
+    if (now - lastReadyCheck.at < 2_000) return lastReadyCheck.ok
+    const ok = await Promise.race([
+      database.rows('SELECT 1').then(() => true, () => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000).unref()),
+    ])
+    lastReadyCheck = { at: Date.now(), ok }
+    return ok
+  }
   const server = createAresClawServer({
-    config, accounts, sessions, storage, pool, agent, oauth, lifecycle,
+    config, accounts, sessions, storage, pool, agent, oauth, lifecycle, cache, checkReady,
     governance, templates: poolTemplates, clusters, adminToken: process.env.ARES_ADMIN_TOKEN,
   })
   await new Promise<void>((resolve) => {

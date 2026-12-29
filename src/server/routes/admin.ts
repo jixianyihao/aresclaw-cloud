@@ -17,7 +17,7 @@ const SANDBOX_STATES = ['running', 'pausing', 'paused', 'restoring', 'terminated
 const IDLE_POLICIES = ['none', 'pause', 'kill'] as const
 const AUDIT_TARGETS = ['tier', 'user', 'profile'] as const
 
-function verifyAdminToken(authHeader: string | undefined, expected: string): boolean {
+export function verifyAdminToken(authHeader: string | undefined, expected: string): boolean {
   const match = /^Bearer\s+(.+)$/i.exec(authHeader || '')
   if (!match?.[1]) return false
   const a = Buffer.from(match[1], 'utf8')

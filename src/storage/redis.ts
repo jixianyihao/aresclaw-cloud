@@ -29,6 +29,8 @@ export interface GatewayCache {
   getString(key: string, onError?: 'throw'): Promise<string | null>
   setString(key: string, value: string, ttlSec: number, nx?: boolean): Promise<boolean>
   delKey(key: string): Promise<void>
+  isCircuitOpen?(): boolean
+  errorTotal?(): number
   close(): Promise<void>
 }
 
@@ -279,8 +281,17 @@ export class RedisClient {
   private connecting?: Promise<RespConnection>
   private closed = false
   private retryAt = 0
+  private errors = 0
 
   constructor(readonly config: RedisConfig) {}
+
+  isCircuitOpen(): boolean {
+    return Date.now() < this.retryAt
+  }
+
+  errorTotal(): number {
+    return this.errors
+  }
 
   static fromEnvironment(env: NodeJS.ProcessEnv = process.env): RedisClient | undefined {
     const config = loadRedisConfig(env)
@@ -373,6 +384,7 @@ export class RedisClient {
         }
       }
     } finally {
+      if (!healthy) this.errors++
       // A late result from another in-flight command cannot reset or extend the cooldown.
       if (probing || !this.retryAt) this.retryAt = healthy ? 0 : Date.now() + circuitCooldownMs
     }
@@ -515,6 +527,14 @@ export class RedisCache implements GatewayCache {
     await this.safe(async () => {
       await this.client.command(['DEL', this.key(key)])
     }, undefined)
+  }
+
+  isCircuitOpen(): boolean {
+    return this.client.isCircuitOpen()
+  }
+
+  errorTotal(): number {
+    return this.client.errorTotal()
   }
 
   async close(): Promise<void> {

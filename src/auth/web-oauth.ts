@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
-import type { AccountStore } from './accounts.js'
+import { validUsername, type AccountStore } from './accounts.js'
 import { SecretBox } from './seal.js'
 import { readUniqueCookie, type UserSession } from './sessions.js'
 
@@ -77,6 +77,7 @@ export class WebOAuth {
   private readonly clientId: string
   private readonly basic: string
   private readonly scope: string
+  private readonly userClaim?: string
 
   // Web login has its own client and identity mappings, independent of the /v1 resource server.
   static fromEnvironment(origin: string | undefined, accounts: AccountStore, env: NodeJS.ProcessEnv = process.env) {
@@ -88,11 +89,15 @@ export class WebOAuth {
     const issuer = env.ARES_WEB_OAUTH_ISSUER
     const id = env.ARES_WEB_OAUTH_CLIENT_ID
     const secret = env.ARES_WEB_OAUTH_CLIENT_SECRET
-    if (!issuer || !id || !secret || !origin || !env.ARES_WEB_OAUTH_USERS) {
-      throw new Error('Missing ARES_PUBLIC_ORIGIN or ARES_WEB_OAUTH_{ISSUER,CLIENT_ID,CLIENT_SECRET,USERS}')
+    const rawUsers = env.ARES_WEB_OAUTH_USERS?.trim()
+    const rawClaim = env.ARES_WEB_OAUTH_USER_CLAIM?.trim()
+    if (!issuer || !id || !secret || !origin || (!rawUsers && !rawClaim)) {
+      throw new Error('Missing ARES_PUBLIC_ORIGIN or ARES_WEB_OAUTH_{ISSUER,CLIENT_ID,CLIENT_SECRET,USERS|USER_CLAIM}')
     }
     const publicUrl = endpoint(origin)
     if (publicUrl.href !== publicUrl.origin + '/' || endpoint(issuer).search) throw new Error('Invalid OAuth origin or issuer')
+    if (rawClaim && !/^[a-zA-Z0-9_.:-]{1,64}$/.test(rawClaim)) throw new Error('Invalid ARES_WEB_OAUTH_USER_CLAIM')
+
     this.redirect = publicUrl.origin + callbackPath
     this.secure = publicUrl.protocol === 'https:'
     this.cookie = this.secure ? '__Host-ac-oauth' : 'ac-oauth'
@@ -100,6 +105,7 @@ export class WebOAuth {
     this.clientId = id
     this.basic = Buffer.from(encode(id) + ':' + encode(secret)).toString('base64')
     this.scope = env.ARES_WEB_OAUTH_SCOPE || 'openid'
+    this.userClaim = rawClaim || undefined
     if (!this.scope.split(' ').includes('openid')) throw new Error('Web login requires the openid scope')
     if ((env.ARES_DATABASE_URL || env.ARES_REDIS_URL || env.ARES_REDIS_SENTINEL_NODES || env.ARES_MULTI_REPLICA === '1') &&
         (!this.secure || !env.ARES_STATE_KEY)) {
@@ -108,15 +114,31 @@ export class WebOAuth {
     // Loopback development logins must never share a key with production gateways.
     const key = this.secure && env.ARES_STATE_KEY ? env.ARES_STATE_KEY : randomBytes(32).toString('hex')
     this.box = new SecretBox(key, 'web-oauth')
-    this.context = JSON.stringify([this.redirect, this.issuer, this.clientId, this.scope])
+    this.context = JSON.stringify([this.redirect, this.issuer, this.clientId, this.scope, this.userClaim ?? ''])
     // A single issuer is pinned above. A subject from any other issuer must never match.
-    const mappings = JSON.parse(env.ARES_WEB_OAUTH_USERS)
-    if (!Array.isArray(mappings) || !mappings.length) throw new Error('Missing OAuth user mappings')
-    for (const row of mappings) {
-      if (row?.issuer !== issuer || typeof row.sub !== 'string' || !row.sub || this.users.has(row.sub) ||
-          typeof row.user !== 'string' || !accounts.has(row.user)) throw new Error('Invalid OAuth user mapping')
-      this.users.set(row.sub, row.user)
+    if (rawUsers) {
+      const mappings = JSON.parse(rawUsers)
+      if (!Array.isArray(mappings) || (!mappings.length && !this.userClaim)) throw new Error('Missing OAuth user mappings')
+      for (const row of mappings) {
+        if (row?.issuer !== issuer || typeof row.sub !== 'string' || !row.sub || this.users.has(row.sub) ||
+            typeof row.user !== 'string' || !accounts.has(row.user)) throw new Error('Invalid OAuth user mapping')
+        this.users.set(row.sub, row.user)
+      }
     }
+  }
+
+  /** Whether this account name is permitted under the active OAuth identity policy. */
+  isAccountAllowed(user: string): boolean {
+    return this.accounts.has(user) || (Boolean(this.userClaim) && validUsername(user))
+  }
+
+  private resolveDynamicUser(payload: Record<string, unknown>): string | undefined {
+    if (!this.userClaim) return undefined
+    const raw = payload[this.userClaim]
+    if (typeof raw !== 'string') return undefined
+    const trimmed = raw.trim()
+    const candidate = trimmed.includes('@') ? trimmed.slice(0, trimmed.indexOf('@')) : trimmed
+    return validUsername(candidate) ? candidate : undefined
   }
 
   private async discover(): Promise<Provider> {
@@ -171,7 +193,7 @@ export class WebOAuth {
     return tokens
   }
 
-  private async subject(idToken: string, nonce: string, refresh = false) {
+  private async verifyIdToken(idToken: string, nonce: string, refresh = false) {
     const { payload } = await jwtVerify(idToken, (await this.endpoints()).keys, {
       issuer: this.issuer, audience: this.clientId, algorithms: ['RS256', 'PS256', 'ES256'],
       requiredClaims: ['sub', 'iat', 'exp'],
@@ -181,7 +203,7 @@ export class WebOAuth {
         ((payload.azp !== undefined || (Array.isArray(payload.aud) && payload.aud.length > 1)) && payload.azp !== this.clientId)) {
       throw new Error('Invalid OAuth identity')
     }
-    return payload.sub
+    return { sub: payload.sub, payload: payload as Record<string, unknown> }
   }
 
   async finish(req: IncomingMessage, url: URL) {
@@ -199,9 +221,12 @@ export class WebOAuth {
       grant_type: 'authorization_code', code: query.get('code')!, redirect_uri: this.redirect, code_verifier: flow.verifier,
     })
     if (!tokens.id_token) throw new Error('Missing ID token')
-    const sub = await this.subject(tokens.id_token, flow.nonce)
-    const user = this.users.get(sub)
-    if (!user || !this.accounts.has(user)) throw new Error('Unmapped OAuth user')
+    const { sub, payload } = await this.verifyIdToken(tokens.id_token, flow.nonce)
+    const staticUser = this.users.get(sub)
+    const user = staticUser && this.accounts.has(staticUser)
+      ? staticUser
+      : (!staticUser ? this.resolveDynamicUser(payload) : undefined)
+    if (!user) throw new Error('Unmapped OAuth user')
     const grant = this.grant(user, {
       sub, nonce: flow.nonce, access: tokens.access_token, refresh: tokens.refresh_token,
       expires: Date.now() + (tokens.expires_in ?? 3600) * 1000, revision: 0,
@@ -227,8 +252,11 @@ export class WebOAuth {
       return
     }
     const { token, user, epoch, createdAt, expiresAt, credentials } = claims
-    if (expiresAt <= now || expiresAt > createdAt + ttl ||
-        this.users.get(credentials.sub) !== user || !this.accounts.has(user)) return
+    const staticMapped = this.users.get(credentials.sub)
+    const allowed = staticMapped !== undefined
+      ? staticMapped === user && this.accounts.has(user)
+      : Boolean(this.userClaim) && this.isAccountAllowed(user)
+    if (expiresAt <= now || expiresAt > createdAt + ttl || !allowed) return
     if (req) this.revisions.set(req, credentials.revision)
     const cached = lookup?.(token)
     if (cached) {
@@ -267,7 +295,7 @@ export class WebOAuth {
     const refresh = async () => {
       if (!credentials.refresh) throw new Error('OAuth login expired')
       const next = await this.exchange({ grant_type: 'refresh_token', refresh_token: credentials.refresh })
-      if (next.id_token && await this.subject(next.id_token, credentials.nonce, true) !== credentials.sub) {
+      if (next.id_token && (await this.verifyIdToken(next.id_token, credentials.nonce, true)).sub !== credentials.sub) {
         throw new Error('OAuth subject changed')
       }
       credentials.access = next.access_token

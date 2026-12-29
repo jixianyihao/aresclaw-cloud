@@ -8,6 +8,7 @@ import type { SyncReason, UserManifest } from '../storage/types.js'
 import type { ActiveEntry, LifecycleEvent, SleepCommand } from './pool-types.js'
 import type { SandboxRuntime } from './types.js'
 import type { BackupControl } from './sandbox-run.js'
+import { logWarn } from '../server/log.js'
 
 const governanceTtlMs = 25_000
 /** Covers a full 60s peer activity flush cycle + 5s write throttle during Redis blips. */
@@ -78,11 +79,11 @@ export class PoolGovernanceLoop {
     if (isLeader && this.host.runtime.reconcile && !this.reconciling && now >= this.nextReconcile) {
       this.nextReconcile = now + 30_000
       this.reconciling = this.reconcile()
-        .catch(() => console.warn('SANDBOX_RECONCILE_FAILED'))
+        .catch((err) => logWarn('SANDBOX_RECONCILE_FAILED', undefined, err))
         .finally(() => { this.reconciling = undefined })
     }
     const maintenance = (this.host.native || this.host.sandboxes || this.host.governance) && now >= this.nextActivity
-      ? this.maintainSandboxes(now, isLeader).catch(() => console.warn('SANDBOX_MAINTENANCE_FAILED')) : undefined
+      ? this.maintainSandboxes(now, isLeader).catch((err) => logWarn('SANDBOX_MAINTENANCE_FAILED', undefined, err)) : undefined
     if (maintenance) this.nextActivity = now + 60_000
 
     const localIds = [...this.host.entries.keys()]
@@ -354,7 +355,7 @@ export class PoolGovernanceLoop {
       this.nextActivity = this.nextReconcile = 0
       return true
     } catch (error) {
-      if (!(error instanceof OwnerBusy)) console.warn('GOVERNANCE_LEASE_UNAVAILABLE')
+      if (!(error instanceof OwnerBusy)) logWarn('GOVERNANCE_LEASE_UNAVAILABLE', undefined, error)
       return false
     }
   }
@@ -364,7 +365,7 @@ export class PoolGovernanceLoop {
     await this.flushActivity()
     if (!isLeader || !this.host.native || lease !== this.governanceLease) return
     this.commandCleanup ??= purgeExpiredCommands(this.host.native.environments.db)
-      .catch(() => console.warn('COMMAND_CLEANUP_FAILED'))
+      .catch((err) => logWarn('COMMAND_CLEANUP_FAILED', undefined, err))
       .finally(() => { this.commandCleanup = undefined })
     this.maintenance ??= this.sweepSandboxes(now, lease).finally(() => { this.maintenance = undefined })
     await Promise.all([this.commandCleanup, this.maintenance])

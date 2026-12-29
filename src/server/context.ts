@@ -5,6 +5,7 @@ import type { AppConfig } from '../config.js'
 import type { AccountStore } from '../auth/accounts.js'
 import type { WebOAuth } from '../auth/web-oauth.js'
 import { OAuthStateUnavailable, type SessionStore, type UserSession } from '../auth/sessions.js'
+import type { GatewayCache } from '../storage/redis.js'
 import type { StorageBackend } from '../storage/types.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
 import type { ClusterRuntimeRegistry } from '../runtime/factory.js'
@@ -14,6 +15,8 @@ import { TaskBusy } from '../agent/native.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import type { BusinessTemplates } from '../agent/templates.js'
 import type { GatewayLifecycle } from './lifecycle.js'
+import { logError } from './log.js'
+import type { GatewayMetrics } from './metrics.js'
 import { sendJson } from './portal-api.js'
 import { loadWebAssets } from './web-assets.js'
 
@@ -57,7 +60,7 @@ export function writeDomainError(res: ServerResponse, err: unknown): void {
       return
     }
   }
-  console.error('HTTP_ERROR', err instanceof Error ? err.message : String(err))
+  logError('HTTP_ERROR', undefined, err)
   sendJson(res, 500, { error: 'internal-error' })
 }
 
@@ -74,6 +77,9 @@ export interface AppServerDeps {
   governance?: UserGovernanceStore
   templates?: BusinessTemplates
   adminToken?: string
+  cache?: GatewayCache
+  checkReady?: () => Promise<boolean>
+  metrics?: GatewayMetrics
 }
 
 export const PORTAL_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"

@@ -219,3 +219,83 @@ it('rejects invalid callbacks, alternate login paths, unmapped identities and un
   assert.equal(calls.length, 1)
   assert.equal(JSON.stringify(pool.getEvents('demo1')).includes('invalid-access-token'), false)
 })
+
+it('maps enterprise OIDC users dynamically by verified ID token claim without a static user table', async t => {
+  const idp = await startMockOidc()
+  t.after(() => idp.close())
+  idp.subject = 'oidc-uid-999'
+  idp.claims = { email: 'w0012@corp.example' }
+
+  const accounts = new AccountStore()
+  accounts.add('static_override', '0'.repeat(64))
+  const baseEnv = {
+    ARES_WEB_OAUTH_ISSUER: idp.issuer,
+    ARES_WEB_OAUTH_CLIENT_ID: idp.clientId,
+    ARES_WEB_OAUTH_CLIENT_SECRET: idp.clientSecret,
+    ARES_WEB_OAUTH_USER_CLAIM: 'email',
+    ARES_WEB_OAUTH_USERS: JSON.stringify([{ issuer: idp.issuer, sub: 'override-sub', user: 'static_override' }]),
+  }
+  assert.throws(() => WebOAuth.fromEnvironment('http://127.0.0.1:14318', accounts, {
+    ARES_WEB_OAUTH_ISSUER: idp.issuer,
+    ARES_WEB_OAUTH_CLIENT_ID: idp.clientId,
+    ARES_WEB_OAUTH_CLIENT_SECRET: idp.clientSecret,
+  }), /USERS\|USER_CLAIM/)
+
+  const dir = await mkdtemp(join(tmpdir(), 'ac-oidc-dyn-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sessions = new SessionStore({ ttlMs: 3600000, cookieSecure: false })
+  const storage = new LocalFsStorage(dir)
+  const runtime: SandboxRuntime = {
+    provider: 'cubesandbox',
+    async create(user) {
+      return { id: 'vm', provider: 'cubesandbox', user, serviceUrl: 'http://127.0.0.1:9', serviceToken: 't',
+        workDir: '/workspace/project', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now() }
+    },
+    control: {
+      async startDshAndWait() { return { launchPath: '/?token=launch', dshPid: 1 } },
+      async stopDsh() {},
+      async fingerprint() { return { fingerprint: 'empty', workEntries: 0, dshEntries: 0 } },
+      async exportArchive() { return zstdCompressSync(Buffer.alloc(1024)) },
+      async importArchive() {},
+    },
+    async destroy() {}, async extend() { return true },
+  }
+  const pool = new AccountSandboxPool({
+    runtime, storage, getUserSessionState: u => sessions.getUserState(u),
+    idleTimeoutMs: 60000, syncIntervalMs: 0, renewIntervalMs: 60000,
+  })
+  const config = { ...loadConfig(), publicOrigin: 'http://127.0.0.1:14318', webAssets: undefined }
+  const oauth = WebOAuth.fromEnvironment(config.publicOrigin, accounts, baseEnv)!
+  assert.equal(oauth.isAccountAllowed('w0012'), true)
+  assert.equal(oauth.isAccountAllowed('bad user!'), false)
+  assert.equal(oauth.isAccountAllowed('static_override'), true)
+
+  const origin = await listen(t, createAresClawServer({ accounts, config, storage, pool, sessions, oauth }))
+  const runFlow = async () => {
+    const start = await fetch(origin + '/_ac/login', { redirect: 'manual' })
+    const flowCookie = start.headers.getSetCookie()[0]!.split(';')[0]!
+    const idpResp = await fetch(start.headers.get('location')!, { redirect: 'manual' })
+    const back = new URL(idpResp.headers.get('location')!)
+    return fetch(origin + back.pathname + back.search, { headers: { cookie: flowCookie }, redirect: 'manual' })
+  }
+
+  // Dynamic corporate user logs in without being listed in static AccountStore.
+  const ok = await runFlow()
+  assert.equal(ok.status, 303)
+  const accessCookie = ok.headers.getSetCookie().find(c => c.startsWith('acaccess='))!.split(';')[0]!
+  const state = await (await fetch(origin + '/_ac/api/state', { headers: { cookie: accessCookie } })).json() as { user: string }
+  assert.equal(state.user, 'w0012')
+
+  // Reject unsafe characters in claim value.
+  idp.claims = { email: '../bad@corp.example' }
+  assert.equal((await runFlow()).status, 401)
+
+  // Static mapping still takes precedence when configured.
+  idp.subject = 'override-sub'
+  idp.claims = { email: 'w0099@corp.example' }
+  const over = await runFlow()
+  assert.equal(over.status, 303)
+  const overCookie = over.headers.getSetCookie().find(c => c.startsWith('acaccess='))!.split(';')[0]!
+  const overState = await (await fetch(origin + '/_ac/api/state', { headers: { cookie: overCookie } })).json() as { user: string }
+  assert.equal(overState.user, 'static_override')
+})

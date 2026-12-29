@@ -3,6 +3,7 @@ import type { Duplex } from 'node:stream'
 import type { FastifyInstance } from 'fastify'
 import { proxyHttpToSandbox, proxyWsToSandbox } from '../../proxy/reverse-proxy.js'
 import { writeDomainError, type ServerContext } from '../context.js'
+import { logError } from '../log.js'
 import { watchTurns } from '../fleet-events.js'
 import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
 import { authenticateWeb } from './auth.js'
@@ -123,7 +124,7 @@ export function createUpgradeHandler(ctx: ServerContext) {
           pool.recordActivity?.(sandboxId)
         },
         () => {
-          void pool.turnCompleted(sandboxId).catch(() => console.error('TURN_SYNC_FAILED', sandboxId))
+          void pool.turnCompleted(sandboxId).catch((err) => logError('TURN_SYNC_FAILED', { sandboxId }, err))
         },
       ) : undefined,
       onWsCountChange: (key, delta) => {

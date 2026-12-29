@@ -16,6 +16,7 @@ import { DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
 import type { WebGrant } from '../auth/web-oauth.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 import { GovernanceObserver } from './governance-observer.js'
+import { logError } from '../server/log.js'
 import { pauseExpired, PoolGovernanceLoop, REDIS_ACTIVITY_GRACE_MS } from './governance-loop.js'
 import { SandboxRouteCoordinator } from './route-cache.js'
 import { SandboxManager } from './sandbox-manager.js'
@@ -185,7 +186,7 @@ export class AccountSandboxPool {
   startTicker(intervalMs = 5_000): void {
     if (this.timer) return
     this.timer = setInterval(() => {
-      void this.tick().catch(() => console.error('POOL_SCAN_FAILED'))
+      void this.tick().catch((err) => logError('POOL_SCAN_FAILED', undefined, err))
     }, intervalMs)
     this.timer.unref()
   }

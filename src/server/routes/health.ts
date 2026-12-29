@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { FastifyInstance } from 'fastify'
 import type { ServerContext } from '../context.js'
+import type { GatewayMetrics } from '../metrics.js'
+import { verifyAdminToken } from './admin.js'
 
 const STATIC_ASSETS: ReadonlyArray<{ route: string; file: string; contentType: string }> = [
   { route: '/_ac/portal.css', file: 'portal.css', contentType: 'text/css; charset=utf-8' },
@@ -10,16 +12,36 @@ const STATIC_ASSETS: ReadonlyArray<{ route: string; file: string; contentType: s
   { route: '/_ac/http-compat.js', file: 'http-compat.js', contentType: 'text/javascript; charset=utf-8' },
 ]
 
-/** Public liveness/readiness probes and unauthenticated portal static assets. */
-export async function healthRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
-  const { config } = ctx.deps
+/** Public liveness/readiness probes, Prometheus metrics, and unauthenticated portal static assets. */
+export async function healthRoutes(app: FastifyInstance, ctx: ServerContext, metrics: GatewayMetrics): Promise<void> {
+  const { config, pool, lifecycle, cache, checkReady, adminToken } = ctx.deps
 
   app.get('/_ac/health', async (_req, reply) => {
     return reply.code(200).send({ ok: true, mode: config.mode, storage: config.storageMode })
   })
 
   app.get('/_ac/ready', async (_req, reply) => {
+    if (checkReady) {
+      const ok = await checkReady().catch(() => false)
+      if (!ok) return reply.code(503).send({ ok: false, reason: 'database-unavailable' })
+    }
     return reply.code(200).send({ ok: true })
+  })
+
+  app.get('/_ac/metrics', async (req, reply) => {
+    if (adminToken && !verifyAdminToken(req.headers.authorization, adminToken)) {
+      return reply.code(401).send({ error: 'metrics-auth-required' })
+    }
+    const active = typeof pool.listActiveSnapshots === 'function' ? pool.listActiveSnapshots() : []
+    const wsConnectionsLocal = active.reduce((sum, item) => sum + item.wsConnections, 0)
+    const body = metrics.render({
+      activeSandboxesLocal: active.length,
+      wsConnectionsLocal,
+      draining: lifecycle ? !lifecycle.ready : false,
+      redisCircuitOpen: cache?.isCircuitOpen?.() ?? false,
+      redisErrorsTotal: cache?.errorTotal?.() ?? 0,
+    })
+    return reply.code(200).header('content-type', 'text/plain; version=0.0.4; charset=utf-8').send(body)
   })
 
   for (const asset of STATIC_ASSETS) {

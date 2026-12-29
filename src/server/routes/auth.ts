@@ -4,6 +4,7 @@ import type { IncomingMessage } from 'node:http'
 import { TaskBusy } from '../../agent/native.js'
 import { OAuthStateUnavailable } from '../../auth/sessions.js'
 import { PORTAL_CSP, renderLoginHtml, type ServerContext } from '../context.js'
+import { logError } from '../log.js'
 import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
 
 /** Only page loads redirect. API calls must report expiration to the current tab. */
@@ -155,7 +156,7 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
     if (remaining === 0) {
       void pool.sleep(user, 'logout').catch((err) => {
         if (err instanceof TaskBusy) return
-        console.error('LOGOUT_SLEEP_ERROR', user, err instanceof Error ? err.message : String(err))
+        logError('LOGOUT_SLEEP_ERROR', { user }, err)
       })
     }
     return reply

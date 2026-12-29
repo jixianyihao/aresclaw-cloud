@@ -14,6 +14,7 @@ export async function startMockOidc() {
     clientId: 'local-test-client',
     clientSecret: randomUUID(),
     subject: 'demo1',
+    claims: {} as Record<string, unknown>,
     nextSubject: undefined as string | undefined,
     nextNonce: undefined as string | undefined,
     expiresIn: 3600,
@@ -76,7 +77,7 @@ export async function startMockOidc() {
       const nonce = idp.nextNonce ?? auth.get('nonce')
       const sub = idp.nextSubject ?? idp.subject
       idp.nextNonce = idp.nextSubject = undefined
-      id_token = await new SignJWT({ nonce, sub })
+      id_token = await new SignJWT({ ...idp.claims, nonce, sub })
         .setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
         .setIssuer(issuer).setAudience(clientId).setIssuedAt().setExpirationTime('5m').sign(privateKey)
     } else if (form.get('grant_type') === 'refresh_token') {
