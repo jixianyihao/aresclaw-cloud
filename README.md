@@ -36,4 +36,4 @@ npm.cmd run dev
 
 访问 [本机门户](http://127.0.0.1:4318/_ac/)。仅在 `local` 模式且没有配置账号来源时，默认开发账号为 `demo1`，密码为 `dev-demo1`，可用 `ARES_DEV_PASS_DEMO1` 覆盖。上述命令关闭读取宿主机 DSH 凭据，真实推理需要另行配置。
 
-`local` 模式直接使用开发机资源，数据默认写入 `.data/`。微虚机部署见 [K8s + CubeSandbox](deploy/cubesandbox/README.md)，多副本网关与 Restic 备份见[生产部署](deploy/intranet/production/README.md)，阿里云 E2B 配置见[运行模式](docs/implementation.md)。
+`local` 模式直接使用开发机资源，数据默认写入 `.data/`。微虚机部署见 [K8s + CubeSandbox](deploy/cubesandbox/README.md)，多副本网关与 Restic 备份见[生产部署](deploy/intranet/production/README.md)。

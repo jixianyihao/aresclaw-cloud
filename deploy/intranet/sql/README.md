@@ -29,6 +29,7 @@
 - [实例绑定迁移](migrations/008_instance_bindings.sql) 升级实例凭据和恢复记录。活动实例的原生 ID 缺失或归属冲突时应核对原绑定，修复后重跑迁移。保留原 `ARES_STATE_KEY` 和 Restic 密码。
 - [009](migrations/009_session_creates.sql) 保存会话创建的幂等记录。仅准备阶段的占位可超时接管。创建请求发出后，结果未知时不得重复创建。
 - [010](migrations/010_retained_archives.sql) 记录后续删除沙盒时仍保留的归档。用 `owner_sub` 和 `sandbox_id` 查询 `ac_retained_archives`，核对最后确认的快照和用量。历史删除记录无法自动补齐。现有 GC 不处理已删除沙盒的归档。
+- [011](migrations/011_sandbox_pins.sql) 记录跨网关副本的沙盒活跃操作引用（`ac_sandbox_pins`），在 `pool.use()` 执行后台命令或 SDK 操作期间阻止其他副本暂停或 LRU 驱逐该沙盒，Pod 异常退出后自动按 TTL 过期并由治理主节点清理。
 - 确认迁移和授权后，先发布新版备份代理，再发布网关。调用方同步更新 SDK，将原来用于续聊的长期 ID 原值传给 `sandbox_id`。核对同一账号下的多个沙盒、原会话及其文件，再恢复业务流量和 GC。旧版应用回退需要同步恢复匹配版本的业务库。
 
 ## 业务库表速查
@@ -36,7 +37,7 @@
 | 用途 | 表与关键字段 | 定义 |
 | --- | --- | --- |
 | 沙盒与模板 | `sandboxes` 每个沙盒一行，保存归属、`profile_code`、`cluster_id`、当前 `cube_sandbox_id`、状态、快照和用量。`business_templates` 保存模板绑定和策略 | [沙盒](migrations/007_sandboxes.sql) · [模板](migrations/001_gateway.sql) · [策略字段](migrations/005_sandbox_profiles.sql) |
-| 实例接管与并发 | `ac_paused_sandboxes` 保存运行和暂停实例的加密绑定。`ac_environments` 管理状态变更租约，`ac_sandbox_keys` 保存沙盒凭据 | [实例绑定](migrations/008_instance_bindings.sql) · [租约](migrations/001_gateway.sql) |
+| 实例接管与并发 | `ac_paused_sandboxes` 保存运行和暂停实例的加密绑定。`ac_environments` 管理状态变更租约，`ac_sandbox_pins` 记录跨副本活跃引用，`ac_sandbox_keys` 保存沙盒凭据 | [实例绑定](migrations/008_instance_bindings.sql) · [活跃引用](migrations/011_sandbox_pins.sql) · [租约](migrations/001_gateway.sql) |
 | 运行配额 | `sandbox_runs` 记录资源占用，`tenant_quotas` 限制账号或应用的并发和资源总量 | [配额](migrations/003_workspaces.sql) · [运行记录](migrations/007_sandboxes.sql) |
 | 登录 | `ac_web_sessions` 保存密码登录状态，`ac_oauth_state` 管理 OAuth 刷新和撤销 | [密码登录](migrations/002_gateway_state.sql) · [OAuth](migrations/004_stateless_gateway.sql) |
 | SDK 任务 | `ac_runs` 保存执行结果，`ac_schedules` 保存计划，`ac_sandbox_jobs` 保存沙盒异步操作状态 | [任务与计划](migrations/001_gateway.sql) · [沙盒操作](migrations/004_stateless_gateway.sql) |
@@ -70,7 +71,7 @@ ON CONFLICT (code) DO NOTHING;
 
 示例保留已有绑定，执行后重新查询核对。`workspace_backup=true` 的模板需要来宾备份助手、Restic 代理及其网络和凭据。SQL 策略无法给旧镜像安装助手，也无法把可写目录改为受管只读。生产站点可将 `businessTemplateCode` 指向已登记的 `standard`，这样未绑定的默认沙盒也会使用受管镜像。
 
-- 门户 `GET /_ac/api/profiles` 按 `enabled` 和 `visible` 展示。查询结果为空时界面仍可能列出内置选项。显式编码必须能命中启用的业务行。`POST /_ac/api/sandboxes` 的 `profileCode` 缺省为 `standard`。隐藏的非标准模板不能通过这个入口自选。
+- 门户 `GET /_ac/api/profiles` 按 `enabled` 和 `visible` 展示（仅在表尚未创建时回退内置选项）。表为空且未设默认编码时，隐式默认 `standard` 沙盒仍可跨副本恢复；一旦表中存在记录，显式编码必须命中启用的业务行。`POST /_ac/api/sandboxes` 的 `profileCode` 缺省为 `standard`。隐藏的非标准模板不能通过这个入口自选。
 - 已有沙盒依照 `sandboxes.profile_code` 解析。未绑定的默认沙盒先读账号映射，再读站点默认编码，均缺省时使用 `CUBE_TEMPLATE` 和内置标准策略。用户治理策略还可指定默认编码。开发部署的映射来自 `account-templates.json` 和 `BUSINESS_TEMPLATE_CODE`，生产来自 `accountTemplates` 和 `businessTemplateCode`。
 - `enabled=false` 会阻止该编码后续解析。只想停止展示时可先关 `visible`，同时核查已有绑定。`default_model` 和 `config` 不会自动配置模型。内网模型接入由 DSH 插件负责。
 - 更换模板绑定不会主动重建运行中或暂停的虚机，也不会批量改写已有记录的 `backup_enabled`、`session_persist` 等策略。切换前验证旧快照与新模板兼容。

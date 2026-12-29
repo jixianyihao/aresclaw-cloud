@@ -2,14 +2,10 @@ import { timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { IdlePolicy, SandboxState, UserGovernanceStore } from '../../agent/governance.js'
 import { InvalidBusinessTemplate, type BusinessTemplates } from '../../agent/templates.js'
-import type { ClusterRuntimeRegistry } from '../../runtime/factory.js'
-import type { AccountSandboxPool } from '../../runtime/pool.js'
 
 export interface AdminPluginOpts {
   governance?: UserGovernanceStore
   templates?: BusinessTemplates
-  pool?: AccountSandboxPool
-  clusters?: ClusterRuntimeRegistry
   adminToken?: string
 }
 

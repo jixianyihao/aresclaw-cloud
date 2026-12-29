@@ -36,11 +36,12 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 - `workspaceDomain` 留空时，其他沙盒使用 `/w/{sandbox_id}/`。启用独立子域名时，准备 `*.workspaceDomain` 的 DNS 和覆盖该通配域及 `publicHost` 的证书。将 `cookieDomain` 设为门户和沙盒共同使用的受控父域。检查所有可接收该 Cookie 的子域都属于受信服务。
 - PostgreSQL 15 预建两个逻辑库，业务库 `aresclaw` 归 `aresclaw` 所有，控制库 `aresclaw_cube` 归 `cube` 所有。使用稳定的读写主地址，预留连接，确认备份可恢复。Cube 自行迁移控制库，业务库重放 [迁移目录](../sql/migrations)，含 business_templates、sandboxes、sandbox_runs、tenant_quotas。详见 [SQL 说明](../sql/README.md)。
 - 配置至少三个不同的 Sentinel 地址。Cube 和网关都读取 `redisMaster` 和 `sentinels`，默认使用 DB 0。分别为控制面和网关提供数据面及 Sentinel 的认证信息。S3 预建四个独立桶并启用路径寻址。计算节点也要能访问 S3 和 `resticHost`。确认桶访问策略、证书链及备份恢复可用，验证 Ops、Master 所用镜像对内网 CA 的信任。
-- 按 [构建说明](../FROM-GIT.md) 导入镜像并用 `bash gateway/build.sh` 构建发布。构建的 `REGISTRY`、`GATEWAY_TAG` 与本站点的 `registry`、`gatewayTag` 一致，标签不可复用。确认镜像包含 `dist/index.js` 和 `dist/backup-proxy/index.js`。生产清单启用 DSH 插件模式，模型配置由插件维护。按现场配置 `allowOut` 的 DNS、镜像源及插件所需出站目标。程序自动加入 `resticHost:443` 和预签名地址所在的 S3 入口，未指定预签名地址时使用 `s3Endpoint`。
+- 按 [构建说明](../FROM-GIT.md) 导入镜像并用 `bash gateway/build.sh` 构建发布。构建的 `REGISTRY`、`GATEWAY_TAG` 与本站点的 `registry`、`gatewayTag` 一致，标签不可复用。确认镜像包含 `dist/index.js` 和 `dist/backup-proxy/index.js`。生产清单启用 DSH 插件模式，模型配置由插件维护。按现场配置 `allowOut` 的 DNS、镜像源及插件所需出站目标。程序自动加入 `resticHost:443`；当 `s3Presign: true`（默认）时自动加入预签名地址所在的 S3 入口（未指定 `s3PresignEndpoint` 时使用 `s3Endpoint`），设为 `s3Presign: false` 时关闭直传且不放行沙盒出向 S3。
+- 对接华为 OceanStor Pacific 8.2 等对象存储前，先运行 `npx tsx scripts/verify-s3-compat.ts` 探测 S3 条件写、Flexible Checksums 与预签名支持情况，再按推荐结果在站点配置中设置 `s3Compat`（`standard` 或 `basic`）、`s3Checksums`、`s3ConditionalPut` 和 `s3Presign`。
 
 ### 门户通过预签名 URL 直传 S3
 
-`s3Endpoint` 映射为服务端 `S3_ENDPOINT`。如果浏览器不能直连该地址，填写可从用户网络访问、指向同一归档桶的 `s3PresignEndpoint`。仅网关接收 `ARES_S3_PRESIGN_ENDPOINT`，省略或留空时默认使用 `S3_ENDPOINT`。两个地址都填 HTTPS 源地址，不含桶名、路径、凭据或查询。转发层保留签名的 Host、路径、查询和请求头，放行 OPTIONS 预检，避免把带签名的 URL 写入访问日志。
+`s3Endpoint` 映射为服务端 `S3_ENDPOINT`。当 `s3Presign: false` 时，网关设置 `ARES_S3_PRESIGN=0` 并跳过客户端直传；开启直传时，如果浏览器不能直连 `s3Endpoint`，填写可从用户网络访问、指向同一归档桶的 `s3PresignEndpoint`。仅网关接收 `ARES_S3_PRESIGN_ENDPOINT`，省略或留空时默认使用 `S3_ENDPOINT`。两个地址都填 HTTPS 源地址，不含桶名、路径、凭据或查询。转发层保留签名的 Host、路径、查询和请求头，放行 OPTIONS 预检，避免把带签名的 URL 写入访问日志。
 
 `cors` 仅生成 S3 API 格式的 JSON。由桶管理员核对后将规则合并到 `buckets.archives`，保留原有业务规则。生成规则仅允许门户源 `https://<publicHost>` 的 GET、PUT，以及 Content-Type、If-Match、If-None-Match、x-amz-checksum-sha256、x-amz-meta-filename 和 x-amz-meta-sha256 六个请求头。Content-Length 由浏览器根据文件生成。独立子域名发起直传时，还需按实际浏览器 Origin 核对授权范围。不要为 restic、工件和 Ops 桶添加此规则。核对门户 CSP 的 connect-src 包含预签名源，在浏览器验证门户可上传、下载，其他来源预检不获准。
 
@@ -56,8 +57,9 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 | Secret `ac-pg-migrator` | `password` 为业务表所有者 aresclaw 的密码，迁移 Job 使用 |
 | Secret `ac-gateway-db`、`ac-restic-db` | 各自的 `url` 为 PostgreSQL URI，主机和端口与站点一致，路径 `/aresclaw?sslmode=verify-full`。密码需 URL 编码。网关启动时检查并创建所需表和索引，使用业务表所有者。代理使用独立受限角色 |
 | Secret `ac-gateway-state` | `key` 为三副本共用的随机 32 字节，64 位十六进制，保留原值并备份。已有加密状态时严禁临时重建 |
-| Secret `ac-web-users` | `accounts` 沿用现有 ARES_ACCOUNTS 格式和账号，使用 scrypt 校验值 |
-| Secret `ac-web-oauth` | `oauth: true` 时需要 `issuer`、`client-id`、`client-secret`、`users`，可选 `scope` 含 openid。`users` 为含 issuer、sub、user 的 JSON 对象数组，显式映射到已有账号。回调路径 `/_ac/oauth/callback`。网关在建立 DSH 登录态时把 access_token 作为 `w3-sso` Cookie 交给插件。密码登录不提供该 Cookie |
+| Secret `ac-web-users` | `accounts` 沿用现有 ARES_ACCOUNTS 格式和账号，使用 scrypt 校验值。当启用 `oauth: true` 且配置了 `oauthUserClaim` 时该 Secret 变为可选 |
+| Secret `ac-web-oauth` | `oauth: true` 时需要 `issuer`、`client-id`、`client-secret`，以及静态 `users`（配置 `oauthUserClaim` 后变为可选），可选 `scope` 含 openid。回调路径 `/_ac/oauth/callback`。网关优先匹配静态 `users`，未命中且设置 `oauthUserClaim` 时按已验签 ID Token 声明动态映射企业账号，并在建立 DSH 登录态时把 access_token 作为 `w3-sso` Cookie 交给插件 |
+| Secret `ac-admin-token` | `token` 映射为 `ARES_ADMIN_TOKEN`，用于保护 `/_ac/admin/*` 与 `/_ac/metrics`。在站点配置设 `adminToken: true` 时发布前强制检查该 Secret 存在 |
 | Secret `ac-sdk-clients` | `sdkClients: true` 时需要 `clients`，沿用 ARES_AGENT_CLIENTS 的 JSON 数组。启用 SDK OAuth 时同时提供 `issuer`、`audience`、`jwks-url`。API 访问令牌仅保存 SHA-256 摘要。与网页 OAuth 分开 |
 | Secret `ac-archives`、`ac-restic-store` | 各自的 `access-key`、`secret-key`。网关仅访问 archives 桶 `aresclaw/v1/`，代理仅访问 restic 桶 `restic/v1/`，仅可删除仓库内的 `locks/*`。离线 GC 使用另配身份 |
 | Secret `ac-restic-signing` | `key` 为另一个独立随机 32 字节，64 位十六进制，由网关和代理共享 |
@@ -112,13 +114,13 @@ python3 production/deploy.py status --site "$site"
 
 需要定期清理备份时单独部署 [GC CronJob](../backup-proxy/gc-cronjob.yaml)。按现场填写镜像、S3 和 CA，准备独立的 `ac-restic-gc` Secret，含 `database-url`、`access-key`、`secret-key`，复用 `ac-restic-repository` 的仓库密码。默认仅预览。确认保留策略和恢复演练后再启用清理。
 
-`status` 只读显示副本、镜像、LB 分配、Service、PDB、Ingress 和策略状态。网关的健康与就绪端点分别为 `/_ac/health` 和 `/_ac/ready`。计算节点通过 `https://<resticHost>/healthz` 访问备份代理的健康端点。
+`status` 只读显示副本、镜像、LB 分配、Service、PDB、Ingress 和策略状态。网关的健康、就绪和指标端点分别为 `/_ac/health`、`/_ac/ready` 和 `/_ac/metrics`（配置 `ARES_ADMIN_TOKEN` 时需携带管理员 Bearer 令牌）。日志级别由站点 `logLevel`（映射 `ARES_LOG_LEVEL`）控制。计算节点通过 `https://<resticHost>/healthz` 访问备份代理的健康端点。
 
-站点示例默认关闭 SDK 客户端（`sdkClients: false`）。启用后，`runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。治理管理接口需单独配置 `ARES_ADMIN_TOKEN`。
+站点示例默认关闭 SDK 客户端（`sdkClients: false`）。启用后，`runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。开启治理接口与指标保护请设置 `adminToken: true` 并预置 `ac-admin-token`。
 
 ## 五、升级与回退
 
-**切换快照确认协议时，升级和回退都需要维护窗口，已运行 008 的站点也适用。** 先按[备份代理切换说明](../backup-proxy/README.md#快照确认协议切换)处理旧实例，核对代理对 `last_snapshot_id` 的读取权限。新网关启动前执行 `migrate`，核对[迁移 009 至 010](../sql/README.md) 已生效。全部代理和来宾模板切换完成、验证新建实例能备份和恢复后，再恢复流量。
+**切换快照确认协议时，升级和回退都需要维护窗口，已运行 008 的站点也适用。** 先按[备份代理切换说明](../backup-proxy/README.md#快照确认协议切换)处理旧实例，核对代理对 `last_snapshot_id` 的读取权限。新网关启动前执行 `migrate`，核对[迁移 009 至 011](../sql/README.md) 已生效。全部代理和来宾模板切换完成、验证新建实例能备份和恢复后，再恢复流量。
 
 **从 006 及更早版本升级时不能混跑新旧网关。** 按[业务库迁移说明](../sql/README.md#保留已有沙盒和会话)排空业务，停旧网关、备份代理和 GC 后执行 `migrate`，再核对上面的代理授权。使用同版本的网关、备份代理和 SDK，GC 及导出工具也要同步更新。迁移提交后如需回到旧表结构，先恢复对应的业务库恢复点，再发布旧程序。
 

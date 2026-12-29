@@ -142,15 +142,8 @@ export function proxyHttpToSandbox(
     delete outHeaders['access-control-allow-origin']
     delete outHeaders['access-control-allow-credentials']
     delete outHeaders['access-control-expose-headers']
-    delete outHeaders['x-fc-request-id']
     delete outHeaders['e2b-traffic-access-token']
     delete outHeaders['x-access-token']
-    // Alibaba Cloud FC injects bare `content-disposition: attachment` on *.aliyuncs.com
-    // sandbox responses; preserve explicit filename downloads while letting browsers render UI.
-    const disp = outHeaders['content-disposition']
-    if (typeof disp === 'string' && /^attachment\s*$/i.test(disp.trim())) {
-      delete outHeaders['content-disposition']
-    }
     if (typeof outHeaders.location === 'string') {
       if (!/^\/(?!\/)/.test(outHeaders.location)) {
         delete outHeaders.location

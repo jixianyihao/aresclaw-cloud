@@ -77,8 +77,6 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
     prefix: '/_ac/admin',
     governance: deps.governance,
     templates: deps.templates,
-    pool: deps.pool,
-    clusters: deps.clusters,
     adminToken: deps.adminToken,
   })
   void app.register(async (scoped) => { await portalRoutes(scoped, ctx) })

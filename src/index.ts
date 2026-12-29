@@ -24,7 +24,6 @@ import { S3Storage } from './storage/s3.js'
 import type { StorageBackend } from './storage/types.js'
 import { LocalRuntime } from './runtime/local.js'
 import { CubeSandboxRuntime } from './runtime/cubesandbox.js'
-import { ClusterRuntimeRegistry } from './runtime/factory.js'
 import type { SandboxRuntime } from './runtime/types.js'
 import { AccountSandboxPool } from './runtime/pool.js'
 import { ModelProxy, type UpstreamProviderConfig } from './proxy/model-proxy.js'
@@ -160,13 +159,9 @@ async function main(): Promise<void> {
   const clients = Clients.fromEnvironment(enabled)
   // Short transition lock (30s): acquired only during state transitions, released immediately after commit.
   const environments = new Environments(database, positive('ARES_TRANSITION_LOCK_MS', 30_000))
-  const poolTemplates = config.cube
-    ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
-        process.env.ARES_ACCOUNT_TEMPLATES)
-    : undefined
   const pool = new AccountSandboxPool({
     sandboxes,
-    templates: poolTemplates,
+    templates,
     governance,
     cache,
     sealBox: box,
@@ -215,11 +210,6 @@ async function main(): Promise<void> {
     pool, sandboxes, db: database, cache, sandbox: handle => cube.userSandbox(handle),
   } : undefined, worker)
   worker.start()
-  const clusters = new ClusterRuntimeRegistry()
-  clusters.register('default', runtime, {
-    label: config.cube ? 'Primary CubeSandbox Cluster' : 'Local Runtime',
-    isDefault: true,
-  })
   let lastReadyCheck = { at: 0, ok: true }
   const checkReady = async (): Promise<boolean> => {
     const now = Date.now()
@@ -246,7 +236,7 @@ async function main(): Promise<void> {
   }
   const server = createAresClawServer({
     config, accounts, sessions, storage, pool, agent, oauth, lifecycle, cache, checkReady, getQueueMetrics,
-    governance, templates: poolTemplates, clusters, adminToken: process.env.ARES_ADMIN_TOKEN,
+    governance, templates, adminToken: process.env.ARES_ADMIN_TOKEN,
   })
   await new Promise<void>((resolve) => {
     server.listen(config.port, config.host, () => resolve())

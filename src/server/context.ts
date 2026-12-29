@@ -8,7 +8,6 @@ import { OAuthStateUnavailable, type SessionStore, type UserSession } from '../a
 import type { GatewayCache } from '../storage/redis.js'
 import type { StorageBackend } from '../storage/types.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
-import type { ClusterRuntimeRegistry } from '../runtime/factory.js'
 import { OwnerBusy } from '../agent/db.js'
 import type { AgentApi } from '../agent/http.js'
 import { TaskBusy } from '../agent/native.js'
@@ -77,7 +76,6 @@ export interface AppServerDeps {
   agent?: AgentApi
   lifecycle?: GatewayLifecycle
   pool: AccountSandboxPool
-  clusters?: ClusterRuntimeRegistry
   governance?: UserGovernanceStore
   templates?: BusinessTemplates
   adminToken?: string

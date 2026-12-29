@@ -61,7 +61,7 @@ test('serves only exact versioned guest assets and rejects changed release files
     manifest('/api/session/list')
     assert.throws(() => loadWebAssets(dir, 'test'), /Invalid Web asset/)
     manifest(url)
-    assert.throws(() => loadWebAssets(dir, 'other'), /different E2B template/)
+    assert.throws(() => loadWebAssets(dir, 'other'), /different sandbox template/)
     writeFileSync(join(dir, hash), 'changed')
     assert.throws(() => loadWebAssets(dir, 'test'), /checksum/)
     writeFileSync(join(dir, hash), bytes)

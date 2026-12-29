@@ -100,7 +100,7 @@ kubectl --context "$CONTEXT" -n "$NS" port-forward --address 127.0.0.1 svc/ac-ga
 默认使用站点账号密码。开发清单已连接 PostgreSQL。启用共享 OIDC 登录前先设置 HTTPS 入口和 `PUBLIC_ORIGIN`，确保 `ac-gateway-state` 已持久保存。默认 HTTP 端口转发仅适合密码登录。
 
 1. 在认证中心登记 `<PUBLIC_ORIGIN>/_ac/oauth/callback`。网关使用授权码和 PKCE。
-2. 同一命名空间的 `ac-web-oauth` 需要 `issuer`、`client-id`、`client-secret`、`users` 四个键。可选 `scope` 默认 `openid`。`users` 为 JSON 数组，按 `issuer` 和 `sub` 显式映射到已有站点账号 `user`。
+2. 同一命名空间的 `ac-web-oauth` 需要 `issuer`、`client-id`、`client-secret` 三个必填键，以及静态 `users`（JSON 数组，按 `issuer` 和 `sub` 显式映射到已有站点账号）或环境变量 `ARES_WEB_OAUTH_USER_CLAIM`（按已验签 ID Token 声明如 `preferred_username`/`email` 动态映射企业员工）。可选 `scope` 默认 `openid`。
 3. 在 DSH 模板安装接收 `w3-sso` 的认证插件。网关建立或重建 DSH 登录态时通过 `Cookie: w3-sso=<access_token>` 传入令牌，之后使用 DSH 会话 Cookie。更新 Secret 后滚动重启网关。
 
 网页 OAuth 与业务系统 `/v1` 认证分开配置。单节点开发清单未配置 SDK 客户端。多沙盒、三副本接管和来宾增量备份的配置见[生产部署](production/README.md)。

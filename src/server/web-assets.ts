@@ -14,7 +14,7 @@ export function loadWebAssets(directory?: string, template?: string) {
   const files = new Map<string, { data: Buffer; type: string }>()
   if (directory && template) {
     const manifest = JSON.parse(readFileSync(path.join(directory, 'assets.json'), 'utf8')) as { template: string; entries: Entry[] }
-    if (manifest.template !== template) throw Error('Web assets belong to a different E2B template')
+    if (manifest.template !== template) throw Error('Web assets belong to a different sandbox template')
     for (const { url, hash, type } of manifest.entries) {
       const asset = /^\/assets\/index-[\w-]+\.(css|js)$/.test(url)
       const plugin = /^\/plugins\/(\?\?@deepseek-ai\/[\w@.,/-]+&|@deepseek-ai\/[\w.-]+\/[\w.-]+\.js\?)rev=[0-9a-f]{12}$/.test(url)

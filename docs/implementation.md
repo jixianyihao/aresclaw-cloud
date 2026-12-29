@@ -29,7 +29,7 @@ flowchart TB
     R -->|成功后可产出多个| F["任务产物 · id"]
 ```
 
-- **选择模板**　门户列出启用且可见的模板，结果为空时显示内置的 `standard` 和 `developer`。使用业务模板表时，按编码创建仍需对应的启用记录。`profile_code` 引用业务编码，`cube_template_id` 决定新实例使用的 Cube 模板。切换模板别名不会替换运行中或已暂停的实例。
+- **选择模板**　门户列出 `business_templates` 中启用且可见的模板（仅当该表尚未创建时回退显示内置的 `standard` 和 `developer`）。若业务模板表为空且未配置默认编码，默认 `standard` 沙盒仍可跨副本恢复；一旦表中配置了模板记录，按编码创建与恢复均需对应的启用记录。`profile_code` 引用业务编码，`cube_template_id` 决定新实例使用的 Cube 模板。切换模板别名不会替换运行中或已暂停的实例。
 - **识别实例**　默认沙盒的 `sandbox_id` 与账号同名。网关在同一行通过 `cube_sandbox_id` 记录当前 CubeSandbox 实例。原生唤醒沿用原实例。确认销毁后清空该字段，重建时写入新实例 ID，`sandbox_id` 不变。
 - **区分数据**　DSH 管理对话和模型选择。个人任务可复用对话，批任务使用独立的临时实例。SDK 按客户端、沙盒和会话查询成功任务的产物，下载无需唤醒沙盒。
 
@@ -61,7 +61,7 @@ flowchart TB
 | 位置 | 职责 | 代码入口 |
 | --- | --- | --- |
 | 网关 | Fastify 注册门户、认证、管理和 SDK 路由，底层 Node.js 服务处理 WebSocket 升级 | [服务入口](../src/server/app.ts) · [鉴权与上下文](../src/server/context.ts) |
-| 沙盒调度 | 核对归属与配额，决定是否复用、暂停或重建。管理操作也经过同一套生命周期逻辑 | [沙盒池](../src/runtime/pool.ts) · [沙盒管理](../src/runtime/sandbox-manager.ts) · [后台治理](../src/runtime/governance-loop.ts) |
+| 沙盒调度 | 核对归属与配额，决定是否复用、暂停或重建。管理操作也经过同一套生命周期逻辑 | [沙盒池](../src/runtime/pool.ts) · [沙盒管理](../src/runtime/sandbox-manager.ts) · [休眠与归档协调](../src/runtime/sleep-coordinator.ts) · [后台治理](../src/runtime/governance-loop.ts) |
 | CubeSandbox | 提供实例的创建、连接、暂停、续期、销毁和原生状态查询。envd 负责来宾中的受控启动和文件操作 | [Cube 适配器](../src/runtime/cubesandbox.ts) · [来宾控制](../src/runtime/envd-control.ts) |
 | 来宾 DSH | 原版 Web、对话上下文、模型选择、工具、Skill 和插件在同一台 VM 中运行。内网模板通过 `ARES_DSH_PLUGIN_MODE=1` 让企业插件接管模型配置 | [模板](../deploy/intranet/template/README.md) · [DSH 调用](../src/proxy/dsh-client.ts) |
 | SDK 任务 | 校验客户端、任务排队与去重、执行、计划调度、会话和产物查询 | [入口](../src/agent/http.ts) · [执行器](../src/agent/worker.ts) · [任务存储](../src/agent/tasks.ts) |
@@ -72,7 +72,7 @@ flowchart TB
 
 ### 管理面与内部接口
 
-[服务入口](../src/server/app.ts)向[管理路由](../src/server/routes/admin.ts)注入 `governance`、`templates`、`pool` 和 `clusters`。`/_ac/admin/*` 通过 Bearer 令牌鉴权，提供用量、策略与审计查询等能力。下表区分管理路由使用的服务和仅供进程内调用的方法。
+[服务入口](../src/server/app.ts)向[管理路由](../src/server/routes/admin.ts)注入 `governance` 和 `templates`。`/_ac/admin/*` 通过 Bearer 令牌鉴权，提供用量、策略与审计查询等能力。下表区分管理路由使用的服务和仅供进程内调用的方法。
 
 | 入口 | 作用与边界 |
 | --- | --- |
@@ -80,9 +80,8 @@ flowchart TB
 | [沙盒池](../src/runtime/pool.ts)的 `inspectSandbox(user, sandboxId)` | 返回共享状态和账号治理信息。`localAttached`、连接数与事件只反映当前网关副本 |
 | `pool.forcePause`、`pool.forceStop` | 接收账号和沙盒 ID，默认操作该账号的默认沙盒。前者暂停运行实例，后者销毁计算实例。两者都走沙盒池的状态和同步检查，保留沙盒 |
 | `pool.addObserver(observer)` | 注册本进程的生命周期监听器，返回注销函数。事件类型见 [PoolLifecycleObserver](../src/runtime/pool-types.ts) |
-| [ClusterRuntimeRegistry](../src/runtime/factory.ts) | `register` 注册运行时，`get` 按 ID 查找，`list` 列出注册项。入口仅注册 `default`，不执行跨集群调度 |
 
-`pool` 和 `clusters` 的方法没有直接暴露为管理 HTTP 接口。外部调用以[接口手册](api/README.md#s4-1)为准。
+`pool` 的管理方法没有直接暴露为 HTTP 接口。外部调用以[接口手册](api/README.md#s4-1)为准。
 
 <a id="process"></a>
 ## 3. 进程视图
@@ -109,12 +108,12 @@ flowchart LR
 | 路径 | 并发与故障边界 |
 | --- | --- |
 | 访问运行中的 DSH | 校验登录与沙盒归属，核对本地句柄和共享状态。Redis 路由加密缓存 30 秒，未命中时从 PG 的 `sandboxes` 和 `ac_paused_sandboxes` 解析运行绑定。正常转发无需获取状态变更租约 |
-| 显式唤醒和个人 SDK 调用 | `wake` 和 `pool.use` 复用已校验的本地实例。缺少可用句柄时按 `sandbox_id` 申请 PG 租约，优先挂接原实例，再根据绑定决定连接或创建 |
+| 显式唤醒和个人 SDK 调用 | `wake` 和 `pool.use` 复用已校验的本地实例。缺少可用句柄时按 `sandbox_id` 申请 PG 租约，优先挂接原实例，再根据绑定决定连接或创建；`pool.use` 期间在共享表 `ac_sandbox_pins` 维护带 TTL 的活跃引用，防止其他副本暂停或 LRU 驱逐正在执行后台命令/SDK 操作的沙盒 |
 | 暂停、归档和销毁 | 同一沙盒的状态变更互斥。`ARES_TRANSITION_LOCK_MS` 默认 30 秒，执行期间续期，正常结束即释放。持有者异常退出时，冲突操作可能需要等待租约失效 |
-| 后台治理 | 每个副本为本地实例续期。生产清单通过 Redis 选主并用 PG 租约保护全局扫描，Redis 不可达时可降级到 PG。主副本核对 Cube 列表、分页续期、唤醒到期计划并清理过期暂停实例 |
-| 定时任务 | DSH 原生计划由网关按最近到期时间提前唤醒，DSH 在原会话执行。SDK 计划从 `ac_schedules` 生成 `ac_runs`，普通任务可由任一副本领取 |
+| 后台治理 | 每个副本为本地实例续期。多副本通过 Redis 选主并用 PG `:governance` 租约保护全局扫描；即使未配置 Redis 或 Redis 不可达，仍由 PG `:governance` 租约保证单主，避免多副本重复扫描。主副本核对 Cube 列表、分页续期、唤醒到期计划并清理过期暂停实例、过期命令、过期 OAuth 状态和过期活跃引用 |
+| 定时任务 | DSH 原生计划由网关按最近到期时间提前唤醒，DSH 在原会话执行。SDK 计划从 `ac_schedules` 生成 `ac_runs`（单条异常计划隔离标记 `error`，不阻塞其他租户），普通任务可由任一副本领取 |
 
-[治理循环](../src/runtime/governance-loop.ts)与请求处理独立。未配置 Redis 时各副本都可能扫描。`listActiveSnapshots()` 只列出本进程持有的句柄，全局状态以业务库和 Cube 原生实例列表交叉核对。路由与归档总览见[可编辑图第 2 页](sandbox-lifecycle-fsm.drawio)。
+[治理循环](../src/runtime/governance-loop.ts)与请求处理独立。`listActiveSnapshots()` 只列出本进程持有的句柄，全局状态以业务库和 Cube 原生实例列表交叉核对。路由与归档总览见[可编辑图第 2 页](sandbox-lifecycle-fsm.drawio)。
 
 <a id="physical"></a>
 ## 4. 物理视图
@@ -193,7 +192,7 @@ sequenceDiagram
     B->>G: GET /_ac/oauth/callback
     G->>I: 授权码与 PKCE 换取令牌
     I-->>G: ID Token 和 access_token
-    G->>G: 校验 ID Token<br/>按 issuer 和 sub 映射账号
+    G->>G: 校验 ID Token<br/>静态映射或 USER_CLAIM 动态映射账号
     G-->>B: 设置站点登录 Cookie
     B->>G: 打开指定沙盒
     opt 目标 DSH 已就绪且需要建立或更新登录态
@@ -203,7 +202,7 @@ sequenceDiagram
     G-->>B: 返回沙盒入口
 ```
 
-[网页 OAuth](../src/auth/web-oauth.ts)启用时，网关在[建立 DSH 登录态](../src/proxy/dsh-client.ts)时以 `Cookie: w3-sso=<access_token>` 传递令牌，过滤返回的 `w3-sso`，后续请求使用 DSH 会话 Cookie。密码登录没有 OAuth 令牌。多副本共享 `ARES_STATE_KEY`，密码会话可从 PG 恢复，OAuth 使用加密 Cookie 和共享的刷新、撤销状态。
+[网页 OAuth](../src/auth/web-oauth.ts)启用时，网关支持静态 `ARES_WEB_OAUTH_USERS` 映射，或通过 `ARES_WEB_OAUTH_USER_CLAIM` 从已验签 ID Token 声明（如 `preferred_username`、`email`、`employee_id`）动态映射企业用户（无需维护静态账号表），并可通过 `ARES_WEB_OAUTH_AUTH_METHOD=basic|post` 适配不同企业 IdP。网关在[建立 DSH 登录态](../src/proxy/dsh-client.ts)时以 `Cookie: w3-sso=<access_token>` 传递令牌，过滤返回的 `w3-sso`，后续请求使用 DSH 会话 Cookie。密码登录没有 OAuth 令牌。多副本共享 `ARES_STATE_KEY`，密码会话可从 PG 恢复，OAuth 使用加密 Cookie 和共享的刷新、撤销状态。
 
 业务系统的 `/v1/agent/*`、`/v1/artifacts/*` 使用独立客户端授权。管理接口 `/_ac/admin/*` 使用 `ARES_ADMIN_TOKEN` 对应的 Bearer 凭据，未配置时返回 404。
 
@@ -404,18 +403,21 @@ sequenceDiagram
 | --- | --- | --- |
 | `local`（默认） | 开发机进程，使用本地 Bridge | 门户、DSH 和任务 API 在本机运行，默认使用 SQLite 和本地文件，无微虚机隔离 |
 | `cubesandbox` | 网关通过 Cube API 分配 VM，经 CubeProxy 访问 envd 和 DSH | [内网部署](../deploy/intranet/FROM-GIT.md)。多沙盒策略需要 `ARES_WORKSPACE_POLICIES=1` 和 `ARES_STATE_KEY` |
-| `aliyun-e2b` | 阿里云 E2B 适配器 | 使用独立的云端模板、凭据和出网配置 |
 
-只有本机开发模式可回退到内置开发账号，其他模式需配置账号来源。`ARES_DATABASE_URL` 选择 PostgreSQL，`ARES_STORAGE_MODE=s3` 选择对象存储。启动入口将所选运行时注册为 `default`，不提供跨集群调度。具体默认值由 [config.ts](../src/config.ts) 和 [启动入口](../src/index.ts) 决定。
+只有本机开发模式可回退到内置开发账号，其他模式需配置账号来源或 `ARES_WEB_OAUTH_USER_CLAIM`。`ARES_DATABASE_URL` 选择 PostgreSQL，`ARES_STORAGE_MODE=s3` 选择对象存储。具体默认值由 [config.ts](../src/config.ts) 和 [启动入口](../src/index.ts) 决定。
 
-### Restic 备份
+### Restic 备份与内网 S3 兼容
 
-| 启用条件 | 备份方式 |
-| --- | --- |
-| 开启沙盒策略，配置 `ARES_RESTIC_PROXY_URL` | 来宾的 `ac-backupd` 备份项目与 DSH 目录，代理核验账号、沙盒 ID 和写入代次并发布快照 ID |
-| 关闭沙盒策略，配置 `ARES_RESTIC_BIN` | 网关执行 Restic 归档 |
+开启沙盒策略并配置 `ARES_RESTIC_PROXY_URL` 时，来宾的 `ac-backupd` 通过独立备份代理将项目与 DSH 目录写入 Restic 仓库，代理核验账号、沙盒 ID 和写入代次并发布快照 ID。网关单独保存会话索引、配置分片和 SDK 产物。目录、权限、导出和恢复要求见[备份手册](../deploy/intranet/backup-proxy/README.md)。
 
-网关单独保存会话索引、配置分片和 SDK 产物。目录、权限、导出和恢复要求见[备份手册](../deploy/intranet/backup-proxy/README.md)。
+对接华为 OceanStor Pacific 8.2 等企业对象存储前，先运行 `npx tsx scripts/verify-s3-compat.ts` 探测实际 S3 能力。网关与备份代理支持预设 `ARES_S3_COMPAT=basic`（同时关闭 AWS 2022+ Flexible Checksums 和 2024+ 条件 PutObject），也支持通过 `ARES_S3_CHECKSUMS=0|1`、`ARES_S3_CONDITIONAL_PUT=0|1` 单独覆盖；若浏览器或沙盒无法直连 S3，设置 `ARES_S3_PRESIGN=0` 回退网关代理传输。
+
+### 可观测性与探针
+
+- `GET /_ac/health`：存活探针，返回运行模式和存储模式。
+- `GET /_ac/ready`：就绪探针，检查网关排空状态并执行 `SELECT 1` 数据库探活（2 秒超时与缓存），失败返回 `503 database-unavailable`。
+- `GET /_ac/metrics`：Prometheus 文本指标，包含 HTTP 请求、沙盒生命周期事件、冷启动/唤醒耗时直方图、备份成败、配额拒绝、任务队列深度与最长等待时间、排空状态、Redis 熔断器与进程内存；配置 `ARES_ADMIN_TOKEN` 时要求携带管理员 Bearer 令牌，排空期间仍放行抓取。
+- 日志使用 `pino` 输出 JSON 到 `stderr`，通过 `ARES_LOG_LEVEL`（默认 `info`）控制级别，自动脱敏凭据与令牌。
 
 ### 常见故障
 
@@ -438,7 +440,3 @@ sequenceDiagram
 - **门户预加载**　概览返回 `webAssets: true` 时，门户在启动沙盒的同时请求 `GET /_ac/api/web-assets`。[门户路由](../src/server/routes/portal.ts)对未登录请求返回 401。登录后，网关已加载非空资源清单时返回 200 和路径列表，清单本身使用 `no-store`。没有可用清单时返回 404，浏览器仍可按页面引用加载文件。
 - **静态文件缓存**　[代理路由](../src/server/routes/proxy.ts)单独处理实际资源请求。路径精确匹配、接受 gzip 且不带 Range 的 GET 请求可由[网关缓存](../src/server/web-assets.ts)响应。浏览器可私有缓存这些带版本标识的文件。
 - **浏览器计时**　门户记录唤醒请求耗时，对话页记录浮层加载、发送、首字和完整回复时间。浮层加载时 DSH 可能还在初始化。未关联到本轮消息时最多观察 5 分钟，关联后最多观察 30 分钟。计时中断不代表任务已停止。
-
-### 阿里云 E2B 配置
-
-先运行 `node template/aliyun.mjs --check` 检查构建输入。创建模板需要阿里云 CLI 和 `SANDBOX_TEAM_ID`，命令为 `node template/aliyun.mjs`。在运行环境设置 `ARES_MODE=aliyun-e2b`、`E2B_API_KEY`、`E2B_TEMPLATE` 及账号、模型配置。Cube 的沙盒策略和来宾备份代理不适用于此模式。

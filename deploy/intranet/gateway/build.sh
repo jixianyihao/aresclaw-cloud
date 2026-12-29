@@ -10,7 +10,7 @@ files=(gateway/Dockerfile gateway/app.tgz assets/gateway-deps.tgz)
 for file in "${files[@]}"; do
   [[ -s "$file" ]] || { echo "Missing $file" >&2; exit 1; }
 done
-# Only these four files enter the Docker build context. Keep site.env on the host.
+# Only these three files enter the Docker build context. Keep site.env on the host.
 tar -cf - "${files[@]}" | docker build --network=none --platform=linux/amd64 \
   --build-arg "REGISTRY=$REGISTRY" --file gateway/Dockerfile --tag "$image" -
 docker push "$image"

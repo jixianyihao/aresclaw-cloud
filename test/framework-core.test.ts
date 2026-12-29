@@ -7,7 +7,6 @@ import { describe, it } from 'node:test'
 import { openDatabase } from '../src/agent/db.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
 import { envdRelay } from '../src/runtime/cube-relay.js'
-import { ClusterRuntimeRegistry } from '../src/runtime/factory.js'
 import { AccountSandboxPool, type PoolLifecycleObserver } from '../src/runtime/pool.js'
 import { StandbySandboxPool } from '../src/runtime/standby-pool.js'
 import type { SandboxHandle } from '../src/runtime/types.js'
@@ -15,31 +14,6 @@ import { makeFakeRuntime, mockDshServer } from './fixtures/mock-sandbox.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 
 describe('Core sandbox allocation & connection framework', () => {
-  it('ClusterRuntimeRegistry manages named clusters, default switching, and ID validation', () => {
-    const registry = new ClusterRuntimeRegistry()
-    const clock = () => Date.now()
-    const r1 = makeFakeRuntime('http://127.0.0.1:1', clock, 'cubesandbox').runtime
-    const r2 = makeFakeRuntime('http://127.0.0.1:2', clock, 'local').runtime
-
-    assert.throws(() => registry.register('Invalid_Upper', r1), /Invalid clusterId/)
-    assert.throws(() => registry.register('../escape', r1), /Invalid clusterId/)
-    assert.throws(() => registry.get(), /Unknown sandbox cluster/)
-
-    registry.register('zone-a', r1, { label: 'Primary Cluster' })
-    assert.equal(registry.get(), r1)
-    assert.equal(registry.get('zone-a'), r1)
-    assert.equal(registry.has('zone-a'), true)
-
-    registry.register('zone-b', r2, { label: 'GPU Cluster', isDefault: true })
-    assert.equal(registry.get(), r2)
-    assert.equal(registry.get('zone-a'), r1)
-    const listed = registry.list()
-    assert.equal(listed.length, 2)
-    assert.equal(listed.find((c) => c.clusterId === 'zone-a')?.defaultCluster, false)
-    assert.equal(listed.find((c) => c.clusterId === 'zone-b')?.defaultCluster, true)
-    assert.equal(listed.find((c) => c.clusterId === 'zone-b')?.provider, 'local')
-  })
-
   it('StandbySandboxPool scales to N, skips dead spares cleanly, and drains on stop', async () => {
     let seq = 0
     const aliveSet = new Set<string>()

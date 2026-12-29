@@ -39,7 +39,7 @@
 | --- | --- |
 | 网关和代理 | 共用 `ARES_RESTIC_SIGNING_KEY`，32 个随机字节编码为 64 位十六进制。网关开启 `ARES_WORKSPACE_POLICIES=1` |
 | 网关 | `ARES_RESTIC_PROXY_URL=https://restic.example.internal`，不带子路径。`ARES_RESTIC_TOKEN_TTL_SECONDS` 默认 900 秒，最大 3600 秒。`RESTIC_PASSWORD` 通过受控进程传给来宾，需长期安全保管 |
-| 代理 | `ARES_DATABASE_URL` 指向 `aresclaw`。`ARES_TLS_CERT`、`ARES_TLS_KEY` 为证书、私钥路径。`ARES_RESTIC_PROXY_PORT` 默认 8443。仅可信前置服务终止 TLS 时设 `ARES_RESTIC_TLS_TERMINATED=1` |
+| 代理 | `ARES_DATABASE_URL` 指向 `aresclaw`。`ARES_TLS_CERT`、`ARES_TLS_KEY` 为证书、私钥路径。`ARES_RESTIC_PROXY_PORT` 默认 8443。仅可信前置服务终止 TLS 时设 `ARES_RESTIC_TLS_TERMINATED=1`。若对象存储不支持 2024+ `PutObject If-None-Match: *`（如 OceanStor Pacific 8.2），设置 `ARES_S3_COMPAT=basic` 或 `ARES_S3_CONDITIONAL_PUT=0`（改用 `HeadObject` 判重） |
 | 代理、GC 和导出 | `S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_PREFIX`、`S3_FORCE_PATH_STYLE` 指向同一备份桶和前缀，默认区域 `us-east-1`，默认按路径访问。GC 和导出直接走 S3，须配置 `RESTIC_PASSWORD`，代理无需仓库密码 |
 | 代理身份 | `S3_ACCESS_KEY`、`S3_SECRET_KEY`。授予仓库前缀的 List/Get/Put，允许条件写 `If-None-Match: *`。仅允许删除 `<前缀>users/*/workspaces/*/locks/*` |
 | GC 身份 | `GC_DATABASE_URL`、`GC_S3_ACCESS_KEY`、`GC_S3_SECRET_KEY`。允许维护仓库和删除旧对象 |

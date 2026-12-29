@@ -10,7 +10,7 @@
 
 | 标识 | 由谁使用 | 何时变化 |
 | --- | --- | --- |
-| `owner_sub` | 网关认定的本地账号，用于检查沙盒归属 | OAuth 登录时按 `issuer`、`sub` 映射已有账号 |
+| `owner_sub` | 网关认定的本地账号，用于检查沙盒归属 | OAuth 登录时按静态 `issuer`/`sub` 映射或 `ARES_WEB_OAUTH_USER_CLAIM` 动态声明解析 |
 | `sandbox_id` | 业务系统和 SDK 保存的沙盒标识。默认沙盒使用账号名，新建沙盒由网关分配 `sb-` 开头的 ID。已有 `ws-` 开头的 ID 也直接使用原值 | 暂停、续聊和重建均沿用 |
 | `profile_code` | 引用 `business_templates.code`，决定业务模板 | 创建沙盒时确定 |
 | `cube_sandbox_id` | Cube 原生 API 使用的完整实例 ID | 原生暂停再唤醒沿用，销毁重建后更换 |
@@ -27,7 +27,7 @@
 
 `business_templates.cube_template_id` 指向实际 Cube 模板。网关按业务代码选模板，`enabled` 控制能否解析，`visible` 控制门户列表。显式绑定可以使用隐藏模板。
 
-门户没有可展示的模板时，列表显示以下[内置选项](../src/agent/templates.ts)。使用业务模板表时，按编码创建沙盒需要对应的启用记录。
+`business_templates` 表尚未创建（如本地开发库）时，门户列出以下[内置选项](../src/agent/templates.ts)。若表已创建但为空且未配置默认编码，隐式默认 `standard` 沙盒仍可跨副本恢复；一旦表中登记了模板，按编码创建或恢复均需要对应的启用记录。
 
 | 默认行为 | `standard` 标准受管 | `developer` 研发自定义 |
 | --- | --- | --- |
@@ -66,7 +66,7 @@
 
 | 组件 | 负责内容 |
 | --- | --- |
-| 网关 PG 库 `aresclaw` | `sandboxes` 保存每个沙盒的归属、策略、当前实例、快照指针和用量。加密的 `ac_paused_sandboxes` 保存恢复连接所需的凭据，`revision=0` 表示运行，正数需匹配暂停时的归档版本 |
+| 网关 PG 库 `aresclaw` | `sandboxes` 保存每个沙盒的归属、策略、当前实例、快照指针和用量。加密的 `ac_paused_sandboxes` 保存恢复连接所需的凭据，`revision=0` 表示运行，正数需匹配暂停时的归档版本。`ac_sandbox_pins` 记录跨副本活跃操作引用，保护运行中的后台命令和 SDK 调用不被其他副本暂停或驱逐 |
 | 治理与任务 | 按 `owner_sub` 查询 `sandboxes` 获取该账号的沙盒清单并汇总用量。管理概览中的 `byState` 统计沙盒数，`totalUsers` 统计不同的所属账号数。SDK 执行与计划分别查 `ac_runs`、`ac_schedules` |
 | Redis | 缓存加密路由（30 秒）、活跃时间及治理选主信息。路由失效时可从 PG 重新解析。原生多副本模式的后台治理另有 PG 租约保护 |
 | Cube 控制面及其 PG 库 `aresclaw_cube` | 管理计算节点、模板及原生实例。核实实例是否存活时使用 `cube_sandbox_id` 查询 Cube API |
