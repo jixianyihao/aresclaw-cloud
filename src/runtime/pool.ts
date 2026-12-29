@@ -535,7 +535,6 @@ export class AccountSandboxPool {
   ): Promise<T> {
     this.pins.set(sandboxId, (this.pins.get(sandboxId) ?? 0) + 1)
     try {
-      this.recordActivity(sandboxId)
       const active = await this.wake(user, undefined, sandboxId)
       await this.touchSharedActivity(sandboxId)
       const beatMs = Math.min(30_000, Math.max(1_000, Math.floor(this.idleTimeoutMs / 3)))
@@ -549,7 +548,7 @@ export class AccountSandboxPool {
         if (keepWarm && entry?.handle === active.handle && !this.getUserSessionState(user).activeCount) {
           entry.protectUntil = Math.max(entry.protectUntil, this.clock() + this.idleTimeoutMs)
         }
-        await this.touchSharedActivity(sandboxId)
+        this.recordActivity(sandboxId)
       }
     } finally {
       const count = (this.pins.get(sandboxId) ?? 1) - 1
@@ -646,11 +645,8 @@ export class AccountSandboxPool {
       ? this.router.seal(entry.dshCookie, 'dsh:' + sandboxId + ':' + entry.handle.id)
       : null
     const secrets = (trafficTokenEnc !== null || dshCookieEnc !== null) ? { trafficTokenEnc, dshCookieEnc } : undefined
-    const ttlMs = this.governance && entry.run
-      ? (await this.effectiveTiming(entry.handle.user, entry.run.row)).timeoutSeconds * 1000
-      : undefined
     await entry.run?.running(entry.handle, this.runtime, {
-      clock: this.clock, restartingDsh: entry.state === 'syncing', ttlMs, ...secrets,
+      clock: this.clock, restartingDsh: entry.state === 'syncing', ...secrets,
     })
     if ((!entry.liveHandoff || pausedRevision !== undefined) && owner && this.runtime.saveRunning && this.runtime.detach) {
       await owner.check()

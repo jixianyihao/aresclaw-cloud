@@ -1184,16 +1184,17 @@ it('publishes cross-gateway activity in pool.use() and avoids dual-attach leak o
   const leader = makePool()
   const row = (await sandboxes.get(user))!
   const beforeAttach = attached
+  const beforeDetach = detached
   await assert.rejects(
     leader.sleep(user, 'idle', { action: 'idle', id: row.cubeSandboxId!, epoch: row.leaseEpoch }),
     /background-task-active/,
   )
   assert.equal(attached, beforeAttach)
+  assert.equal(detached, beforeDetach)
   assert.equal(leader.getStatus(user).state, 'sleeping')
-  assert.equal(detached >= 0, true)
 })
 
-it('reconcile releases dangling quota once Cube confirms an unconfirmed rollback is paused', async t => {
+it('reconcile probes live VM state before releasing dangling quota and allows subsequent wake on the original gateway', async t => {
   const { pool, change, runtime, guestBackup, state, activeRuns } = await fixture(t)
   runtime.savePaused = runtime.saveRunning = async () => true
   runtime.detach = () => {}
@@ -1207,10 +1208,35 @@ it('reconcile releases dangling quota once Cube confirms an unconfirmed rollback
   start.mock.restore()
   assert.equal((await activeRuns()).length, 1)
 
-  runtime.reconcile = async () => ({ lost: new Set(), running: new Map(), paused: new Set([handle.id]) })
+  // If live probe still sees running, do not release quota prematurely.
+  let probed: 'running' | 'paused' = 'running'
+  runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+  runtime.probeState = async () => probed
+  state.now += 35_000
+  await pool.tick()
+  assert.equal((await activeRuns()).length, 1)
+
+  // Once live probe confirms paused, release quota and verify the original gateway can wake again cleanly.
+  probed = 'paused'
   state.now += 35_000
   await pool.tick()
   assert.equal((await activeRuns()).length, 0)
+
+  const resumed = await pool.wake(user)
+  assert.equal(resumed.handle.id, handle.id)
+  assert.equal((await activeRuns()).length, 1)
+})
+
+it('boots a default sandbox when business_templates exists without a standard row and default template is unset', async t => {
+  const { db, makePool, sandboxes, state } = await fixture(t)
+  await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
+  const templates = new BusinessTemplates(db, 'dsh-fallback')
+  const governance = new UserGovernanceStore(db)
+  const pool = makePool(templates, governance)
+  const { handle } = await pool.wake(user)
+  assert.equal(pool.getStatus(user).state, 'running')
+  assert.equal((await sandboxes.get(user))?.cubeSandboxId, handle.id)
+  assert.equal(state.destroys, 0)
 })
 
 it('evicts a standalone sandbox when admin governance overrides it to pause and preserves relay cleanup on attach errors', async t => {
@@ -1251,37 +1277,14 @@ it('evicts a standalone sandbox when admin governance overrides it to pause and 
   void state
 })
 
-it('self-heals guest backup daemon after failed policy rollback and reports skippedLargeFiles from /_ac/api/sync', async t => {
-  const { pool, change, serviceUrl, state, guestBackup, sandboxes, events } = await fixture(t)
+it('reports skippedLargeFiles from /_ac/api/sync for partial saves', async t => {
+  const { pool, change, serviceUrl, state } = await fixture(t)
   await change('pause')
   await pool.wake(user)
-  const current = (await sandboxes.get(user))!
-
-  // Simulate disabling backup where stop succeeds, extend fails, and rollback start also fails once.
-  state.failExtendOnce = true
-  let failStartOnce = true
-  const origStart = guestBackup.start.bind(guestBackup)
-  t.mock.method(guestBackup, 'start', async (...args: Parameters<typeof origStart>) => {
-    if (failStartOnce) {
-      failStartOnce = false
-      throw Error('proxy-temporarily-down')
-    }
-    return origStart(...args)
-  })
-  await assert.rejects(
-    pool.setSandboxPolicy(user, { ...policyForMode('pause'), backupEnabled: false }, current.version),
-    /extend-failed/,
-  )
-  assert.equal((await sandboxes.get(user))!.backupEnabled, true)
-
-  // Next manual sync automatically restarts backup daemon and surfaces skippedLargeFiles to the portal.
-  events.length = 0
   state.skippedLargeFiles = 2
   const res = await fetch(serviceUrl + '/_ac/api/sync', { method: 'POST' })
   assert.equal(res.status, 200)
   const body = await res.json() as { skippedLargeFiles: number; revision: number }
   assert.equal(body.skippedLargeFiles, 2)
   assert.ok(body.revision >= 1)
-  assert.equal(events.includes('start'), true)
-  assert.equal(events.includes('snapshot'), true)
 })

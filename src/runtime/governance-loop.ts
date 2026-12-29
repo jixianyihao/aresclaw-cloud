@@ -305,9 +305,16 @@ export class PoolGovernanceLoop {
   }
 
   private async reconcile(): Promise<void> {
-    const { lost, paused } = await this.host.runtime.reconcile!()
+    const { lost } = await this.host.runtime.reconcile!()
     await this.host.sandboxes?.lost(lost)
-    if (paused?.size) await this.host.sandboxes?.reconcilePaused(paused)
+    if (this.host.sandboxes && this.host.runtime.probeState) {
+      const dangling = await this.host.sandboxes.danglingPausedRuns()
+      for (const run of dangling) {
+        if (await this.host.runtime.probeState(run.cubeSandboxId) === 'paused') {
+          await this.host.sandboxes.releaseRunIfPaused(run.runId, run.sandboxId, run.cubeSandboxId)
+        }
+      }
+    }
     for (const [sandboxId, entry] of this.host.entries) {
       if (!lost.has(entry.handle.id)) continue
       await this.host.withUserLock(sandboxId, async () => {

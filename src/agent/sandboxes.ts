@@ -219,11 +219,11 @@ export class Sandboxes {
     })
   }
 
-  /** Oldest running sandboxes owned by the same user, eligible for LRU pause eviction on quota overflow. */
+  /** Oldest running persistent sandboxes owned by the same user, eligible for LRU pause eviction on quota overflow. */
   async findEvictableRunning(ownerSub: string, excludeSandboxId: string): Promise<SandboxRecord[]> {
     const rows = await this.db.rows(
       `SELECT * FROM sandboxes
-        WHERE owner_sub=? AND sandbox_id<>? AND sandbox_state='running'
+        WHERE owner_sub=? AND sandbox_id<>? AND sandbox_state='running' AND NOT ephemeral
         ORDER BY last_active_at ASC LIMIT 16`,
       ownerSub,
       excludeSandboxId,
@@ -357,22 +357,30 @@ export class Sandboxes {
     return rows.map(row => row.sandbox_id)
   }
 
-  /** Release dangling quota runs when Cube confirms a paused sandbox is actually paused and unleased. */
-  async reconcilePaused(ids: ReadonlySet<string>): Promise<void> {
-    const all = [...ids]
-    for (let i = 0; i < all.length; i += 100) {
-      const batch = all.slice(i, i + 100)
-      await this.db.write('aresclaw.reconcile-paused', async rows => {
-        await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason='reconciled-paused'
-          WHERE ended_at IS NULL AND sandbox_id IS NOT NULL AND cube_sandbox_id IN (${batch.map(() => '?').join(',')})
-          AND EXISTS (
-            SELECT 1 FROM sandboxes s LEFT JOIN ac_environments e ON e.account=s.sandbox_id
-            WHERE s.sandbox_id=sandbox_runs.sandbox_id AND s.sandbox_state='paused'
-              AND s.cube_sandbox_id=sandbox_runs.cube_sandbox_id
-              AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
-          )`, ...batch)
-      })
-    }
+  /** Find the rare unleased paused sandboxes that still hold an open quota run after an unconfirmed rollback. */
+  async danglingPausedRuns(limit = 32): Promise<Array<{ runId: string; sandboxId: string; cubeSandboxId: string }>> {
+    const rows = await this.db.rows(`SELECT r.run_id, s.sandbox_id, s.cube_sandbox_id
+      FROM sandbox_runs r
+      JOIN sandboxes s ON s.sandbox_id=r.sandbox_id AND s.cube_sandbox_id=r.cube_sandbox_id
+      LEFT JOIN ac_environments e ON e.account=s.sandbox_id
+      WHERE r.ended_at IS NULL AND s.sandbox_state='paused' AND s.cube_sandbox_id IS NOT NULL
+        AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
+      LIMIT ?`, limit)
+    return rows.map(row => ({
+      runId: String(row.run_id), sandboxId: String(row.sandbox_id), cubeSandboxId: String(row.cube_sandbox_id),
+    }))
+  }
+
+  /** Close one specific dangling quota run after a fresh provider probe confirms the VM is paused. */
+  async releaseRunIfPaused(runId: string, sandboxId: string, cubeSandboxId: string): Promise<void> {
+    await this.db.rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason='reconciled-paused'
+      WHERE run_id=? AND sandbox_id=? AND cube_sandbox_id=? AND ended_at IS NULL
+      AND EXISTS (
+        SELECT 1 FROM sandboxes s LEFT JOIN ac_environments e ON e.account=s.sandbox_id
+        WHERE s.sandbox_id=sandbox_runs.sandbox_id AND s.sandbox_state='paused'
+          AND s.cube_sandbox_id=sandbox_runs.cube_sandbox_id
+          AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
+      )`, runId, sandboxId, cubeSandboxId)
   }
 
   /** Only for confirmed provider 404s. A list omission is not evidence that the VM disappeared. */

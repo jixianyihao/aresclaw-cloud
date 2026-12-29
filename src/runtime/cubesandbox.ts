@@ -362,19 +362,21 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     }
   }
 
-  async reconcile(): Promise<{ lost: Set<string>; running: Map<string, string>; paused: Set<string> }> {
+  probeState(cubeSandboxId: string): Promise<'missing' | 'paused' | 'running' | 'unknown'> {
+    return this.api.probeState(cubeSandboxId)
+  }
+
+  async reconcile(): Promise<{ lost: Set<string>; running: Map<string, string> }> {
     const lost = new Set<string>()
     const running = new Map<string, string>()
-    const paused = new Set<string>()
-    if (!this.keys) return { lost, running, paused }
+    if (!this.keys) return { lost, running }
     const bindings = await this.keys.activeCubeBindings()
-    if (!bindings.length) return { lost, running, paused }
+    if (!bindings.length) return { lost, running }
     const states = await this.api.listSandboxes()
     for (const binding of bindings) {
       const { sandbox_id: sandboxId, cube_sandbox_id: id } = binding
       const state = states.get(id)
       if (state === 'running' && this.resumeStore && sandboxId && !sandboxId.startsWith('_')) running.set(sandboxId, id)
-      if (state === 'paused') paused.add(id)
       if (state === 'running' || state === 'paused' || state === 'pausing') continue
       if (await this.api.getStatus(id).catch(() => 0) !== 404) continue
       await this.resumeStore?.clear(sandboxId, id)
@@ -382,7 +384,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       this.standbyPool.dropLost(id)
       lost.add(id)
     }
-    return { lost, running, paused }
+    return { lost, running }
   }
 
   async discardPaused(bindingKey: string, manifest: UserManifest, requireRecord = false, ownerSub = bindingKey): Promise<void> {

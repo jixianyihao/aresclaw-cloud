@@ -99,8 +99,10 @@ export interface SandboxRuntime {
   recoverPaused?(bindingKey: string, manifest: UserManifest | null, ownerSub?: string,
     rollback?: (handle: SandboxHandle) => Promise<void>): Promise<SandboxHandle | null>
   discardPaused?(bindingKey: string, manifest: UserManifest, requireRecord?: boolean, ownerSub?: string): Promise<void>
-  /** Provider-confirmed losses, pauses, and running account bindings, using local handle IDs. */
-  reconcile?(): Promise<{ lost: Set<string>; running: Map<string, string>; paused?: Set<string> }>
+  /** Provider-confirmed losses and running account bindings, using local handle IDs. */
+  reconcile?(): Promise<{ lost: Set<string>; running: Map<string, string> }>
+  /** Live single-VM state probe for rare dangling quota reconciliation. */
+  probeState?(cubeSandboxId: string): Promise<'missing' | 'paused' | 'running' | 'unknown'>
   /** Drop only this process's references. Preserve the VM and its durable credentials. */
   detach?(handle: SandboxHandle): void
   extend(handle: SandboxHandle): Promise<boolean>

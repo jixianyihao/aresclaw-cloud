@@ -10,7 +10,6 @@ export type BackupControl = Pick<GuestBackup, 'start' | 'stop' | 'refresh' | 'sn
 export class SandboxRun {
   private reservation?: Reservation
   private slot?: { release(): Promise<void> }
-  private backupUnconfirmed = false
   skippedLargeFiles = 0
 
   constructor(
@@ -35,7 +34,8 @@ export class SandboxRun {
   async reserve() {
     if (this.row.backupEnabled) this.requireBackup()
     const { sandboxId, ownerSub, leaseEpoch, poolLabel } = this.row
-    this.reservation ??= await this.store.reserve({
+    // Re-check DB idempotently so a reconciled/released reservation is never reused stale from memory.
+    this.reservation = await this.store.reserve({
       principalType: 'human',
       principalId: ownerSub,
       sandboxId,
@@ -84,32 +84,18 @@ export class SandboxRun {
   async running(
     handle: SandboxHandle,
     runtime: SandboxRuntime,
-    options: { clock: () => number; restartingDsh: boolean; ttlMs?: number; trafficTokenEnc?: string | null; dshCookieEnc?: string | null },
+    options: { clock: () => number; restartingDsh: boolean; trafficTokenEnc?: string | null; dshCookieEnc?: string | null },
   ) {
-    const { clock, restartingDsh, ttlMs, ...secrets } = options
-    const desiredTtlMs = ttlMs ?? this.ttlMs
-    if (handle.ttlMs !== desiredTtlMs) {
-      handle.ttlMs = desiredTtlMs
+    const { clock, restartingDsh, ...secrets } = options
+    if (handle.ttlMs !== this.ttlMs) {
+      handle.ttlMs = this.ttlMs
       if (!await runtime.extend(handle)) throw Error('sandbox-lost')
     }
     await this.bind(handle)
     const cubeSandboxId = handle.cubeSandboxId ?? handle.id
-    // After a failed stop checkpoint, keep DSH recoverable even if backup-proxy is down.
-    // Re-start backup whenever this is a new run or a previous rollback left backup unconfirmed.
+    // A failed stop checkpoint only stopped DSH. The same VM's backup helper is still running.
     const sameRun = restartingDsh && this.row.state === 'running' && this.row.cubeSandboxId === cubeSandboxId
-    if (this.row.backupEnabled && (!sameRun || this.backupUnconfirmed)) {
-      if (sameRun) {
-        try {
-          await this.startBackup(handle)
-          this.backupUnconfirmed = false
-        } catch {
-          this.backupUnconfirmed = true
-        }
-      } else {
-        await this.startBackup(handle)
-        this.backupUnconfirmed = false
-      }
-    }
+    if (this.row.backupEnabled && !sameRun) await this.startBackup(handle)
     this.row = await this.store.update(this.row.sandboxId, this.row.leaseEpoch, {
       state: 'running',
       activatedAt: this.row.state === 'running' ? undefined : clock(),
@@ -121,21 +107,12 @@ export class SandboxRun {
   }
 
   async refresh(handle: SandboxHandle) {
-    if (!this.row.backupEnabled) return
-    if (this.backupUnconfirmed) {
-      await this.startBackup(handle)
-      this.backupUnconfirmed = false
-      return
-    }
-    await this.requireBackup().refresh(handle, this.row.leaseEpoch, this.row.sessionPersist, this.profilePersist)
+    if (this.row.backupEnabled)
+      await this.requireBackup().refresh(handle, this.row.leaseEpoch, this.row.sessionPersist, this.profilePersist)
   }
 
   async snapshot(handle: SandboxHandle, periodic: boolean) {
     if (!this.row.backupEnabled) return
-    if (this.backupUnconfirmed) {
-      await this.startBackup(handle)
-      this.backupUnconfirmed = false
-    }
     const { sandboxId, leaseEpoch, sessionPersist } = this.row
     // The guest daemon debounces normal writes. Only force a snapshot at explicit barriers.
     if (periodic) {
@@ -170,16 +147,8 @@ export class SandboxRun {
       // Revert only the policy generation that failed. Never overwrite a later edit.
       this.row = await this.store.setPolicy(previous.sandboxId, previous, this.row.version, previous.leaseEpoch)
       handle.ttlMs = this.ttlMs
-      if (previous.backupEnabled) {
-        try {
-          await this.startBackup(handle)
-          this.backupUnconfirmed = false
-        } catch {
-          this.backupUnconfirmed = true
-        }
-      } else if (policy.backupEnabled) {
-        await this.requireBackup().stop(handle, previous.leaseEpoch).catch(() => {})
-      }
+      if (previous.backupEnabled) await this.startBackup(handle)
+      else if (policy.backupEnabled) await this.requireBackup().stop(handle, previous.leaseEpoch)
       await runtime.extend(handle)
       throw error
     }
