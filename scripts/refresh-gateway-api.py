@@ -82,6 +82,12 @@ def gateway_item(core, verb, path, op, item):
     request = item['request']
     item['name'] = op['summary']
     request['description'] = op['description']
+    if {'$ref': '#/components/parameters/IdempotencyKey'} in op.get('parameters', []):
+        key = core['components']['parameters']['IdempotencyKey']
+        headers = request.setdefault('header', [])
+        if not any(h['key'] == key['name'] for h in headers):
+            headers.insert(0, {'key': key['name'], 'value': '{{idempotencyKey}}',
+                               'disabled': True, 'description': key['description']})
     # An empty sandbox_id is invalid. Keep optional selectors off in new examples.
     if {'$ref': '#/components/parameters/WebSandbox'} in op.get('parameters', []):
         selector = core['components']['parameters']['WebSandbox']

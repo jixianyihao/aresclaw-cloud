@@ -424,6 +424,19 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "暂时无法确认共享登录状态，请稍后重试退出。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "oauth-state-unavailable"
+                }
+              }
+            }
           }
         },
         "x-apifox-folder": "网站功能/登录与沙盒/登录与退出",
@@ -508,6 +521,10 @@
                       "items": {
                         "$ref": "#/components/schemas/SandboxEntry"
                       }
+                    },
+                    "supportsSandboxCreation": {
+                      "type": "boolean",
+                      "description": "网关是否支持创建沙盒。实际创建仍需通过权限和额度检查。"
                     }
                   },
                   "required": [
@@ -946,6 +963,10 @@
                           "required": [
                             "state"
                           ]
+                        },
+                        "supportsSandboxCreation": {
+                          "type": "boolean",
+                          "description": "网关是否支持创建沙盒。实际创建仍需通过权限和额度检查。"
                         }
                       },
                       "required": [
@@ -24665,14 +24686,7 @@
         ],
         "parameters": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "pattern": "^[\\w.:-]{1,128}$"
-            },
-            "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -25654,14 +25668,7 @@
         ],
         "parameters": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "pattern": "^[\\w.:-]{1,128}$"
-            },
-            "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -26153,14 +26160,7 @@
             "description": "计划 schedule_id"
           },
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "pattern": "^[\\w.:-]{1,128}$"
-            },
-            "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -26593,7 +26593,7 @@
         ],
         "operationId": "createAgentSession",
         "summary": "在指定沙盒创建 DSH 会话",
-        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 sandbox_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。",
+        "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 sandbox_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。 同一客户端和账号重试同一次创建时，沿用同一 Idempotency-Key 和 sandbox_id。结果未确认时不要换键重试，以免重复创建。",
         "security": [
           {
             "AgentToken": []
@@ -26638,6 +26638,19 @@
           "405": {
             "$ref": "#/components/responses/AgentSessionError405"
           },
+          "409": {
+            "description": "idempotency-key-conflict 表示同一键已用于其他沙盒。session-create-unconfirmed 表示创建正在进行或结果尚未确认。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "session-create-unconfirmed"
+                }
+              }
+            }
+          },
           "413": {
             "$ref": "#/components/responses/AgentSessionError413"
           },
@@ -26655,7 +26668,12 @@
           }
         },
         "x-apifox-folder": "外部系统接入/DSH 会话与历史/会话管理",
-        "x-use-case": "会话管理"
+        "x-use-case": "会话管理",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       },
       "get": {
         "tags": [
@@ -60809,6 +60827,16 @@
           "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"
         },
         "description": "AresClaw 沙盒 ID。省略时按站点路由选择沙盒。指定的 ID 必须与沙盒子域名一致。"
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[\\w.:-]{1,128}$"
+        },
+        "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
       }
     },
     "responses": {

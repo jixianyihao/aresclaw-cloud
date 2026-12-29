@@ -18,9 +18,9 @@
     </div>
     <div class="top-actions">
       <span class="status-pill" id="sandboxPill">状态读取中</span>
-      <button type="button" class="btn btn-primary" id="wakeBtn">进入云沙盒 (完整 DSH)</button>
+      <button type="button" class="btn btn-primary" id="wakeBtn">进入沙盒</button>
       <button type="button" class="btn btn-secondary" id="syncBtn">立即保存</button>
-      <button type="button" class="btn btn-secondary" id="sleepBtn">保存并休眠</button>
+      <button type="button" class="btn btn-secondary" id="sleepBtn">休眠</button>
       <form method="post" action="/_ac/logout" class="inline-form">
         <button type="submit" class="btn btn-ghost">退出</button>
       </form>
@@ -32,7 +32,7 @@
       <div class="sandbox-bar-head">
         <div class="sandbox-list" id="sandboxList" role="tablist" aria-label="切换沙盒"></div>
         <div class="sandbox-actions">
-          <button type="button" class="btn btn-secondary" id="newSandboxToggle">+ 新建沙盒</button>
+          <button type="button" class="btn btn-primary" id="newSandboxToggle" aria-expanded="false" aria-controls="createSandboxForm">+ 新建沙盒</button>
           <button type="button" class="btn btn-ghost btn-danger hidden" id="deleteSandboxBtn">删除当前沙盒</button>
         </div>
       </div>
@@ -40,16 +40,17 @@
         <div class="create-sandbox-grid">
           <label class="field">
             <span>沙盒名称</span>
-            <input type="text" id="newSandboxName" maxlength="64" placeholder="例如：月度财务报表 / 数据分析实验" required>
+            <input type="text" id="newSandboxName" maxlength="64" pattern=".*\S.*" title="请输入沙盒名称" placeholder="例如 数据分析实验" required>
           </label>
           <label class="field">
-            <span>业务模板</span>
-            <select id="newSandboxProfile"></select>
+            <span>沙盒类型</span>
+            <select id="newSandboxProfile" required></select>
           </label>
         </div>
         <div class="profile-summary muted" id="profileSummary"></div>
         <div class="create-sandbox-actions">
-          <button type="submit" class="btn btn-primary" id="createSandboxSubmit">创建沙盒</button>
+          <button type="submit" class="btn btn-primary" id="createSandboxSubmit" value="launch">创建并进入</button>
+          <button type="submit" class="btn btn-secondary" value="sandbox">仅创建沙盒</button>
           <button type="button" class="btn btn-ghost" id="createSandboxCancel">取消</button>
         </div>
       </form>
@@ -62,19 +63,19 @@
         <span class="metric-note" id="metricIdle">—</span>
       </article>
       <article class="metric-card">
-        <span class="metric-label">存档版本</span>
+        <span class="metric-label">保存版本</span>
         <strong class="metric-value" id="metricRevision">—</strong>
         <span class="metric-note" id="metricSynced">—</span>
       </article>
       <article class="metric-card">
         <span class="metric-label">历史会话</span>
         <strong class="metric-value" id="metricSessions">0</strong>
-        <span class="metric-note">离线可读 · 零算力消耗</span>
+        <span class="metric-note">查看历史无需启动沙盒</span>
       </article>
       <article class="metric-card">
-        <span class="metric-label">沙盒文件</span>
+        <span class="metric-label">已保存文件</span>
         <strong class="metric-value" id="metricFiles">0</strong>
-        <span class="metric-note">含隐藏文件</span>
+        <span class="metric-note">仅统计可下载的文件</span>
       </article>
     </section>
 
@@ -83,16 +84,15 @@
     <div id="largeFileWarning" class="alert error-bar hidden" role="status"></div>
 
     <nav class="tabs" role="tablist" aria-label="门户视图">
-      <button type="button" class="tab active" role="tab" data-tab="sessions">历史会话（离线只读）</button>
-      <button type="button" class="tab" role="tab" data-tab="files">沙盒文件（下载）</button>
-      <button type="button" class="tab" role="tab" data-tab="events">运行与存档记录</button>
-      <button type="button" class="tab hidden" role="tab" data-tab="policy" id="policyTab">沙盒设置</button>
+      <button type="button" class="tab active" role="tab" data-tab="sessions">历史会话（只读）</button>
+      <button type="button" class="tab" role="tab" data-tab="files">已保存文件</button>
+      <button type="button" class="tab" role="tab" data-tab="events">操作记录</button>
     </nav>
 
     <section class="panel" id="tab-sessions">
       <div class="split">
         <aside class="session-list" id="sessionList">
-          <div class="empty">暂无已存档会话。点击右上角「进入云沙盒」开始。</div>
+          <div class="empty">暂无已保存会话。点击右上角「进入沙盒」开始。</div>
         </aside>
         <article class="transcript" id="transcriptView">
           <div class="empty">在左侧选择一条历史会话查看对话内容。</div>
@@ -118,7 +118,7 @@
             </tr>
           </thead>
           <tbody id="fileRows">
-            <tr><td colspan="3" class="empty">暂无已存档文件。</td></tr>
+            <tr><td colspan="3" class="empty">暂无已保存文件。</td></tr>
           </tbody>
         </table>
       </div>
@@ -130,24 +130,17 @@
       </ul>
     </section>
 
-    <section class="panel hidden" id="tab-policy">
-      <div id="policyLockedNotice" class="alert hidden" role="status"></div>
-      <form id="policyForm" class="policy-form">
-        <label for="policyMode">沙盒模式</label>
-        <select id="policyMode">
-          <option value="ephemeral">临时使用 · 每轮结束后销毁</option>
-          <option value="standalone">常驻运行 · 空闲时保持运行</option>
-          <option value="pause">自动暂停 · 空闲 15 分钟后暂停</option>
-          <option value="kill">自动销毁 · 空闲 30 分钟后销毁</option>
-        </select>
-        <label class="toggle"><input type="checkbox" id="policyBackup">备份沙盒文件</label>
-        <label class="toggle"><input type="checkbox" id="policySessions">单独保存会话原文</label>
-        <div id="policyHint" class="muted" role="status"></div>
-        <button type="submit" id="policySave" class="btn btn-primary">应用设置</button>
-      </form>
-    </section>
+    <!-- Keep the previous portal script functional during a rolling gateway upgrade. -->
+    <div hidden inert id="tab-policy">
+      <span id="policyTab"></span><span id="policyForm"></span><span id="policyMode"></span>
+      <span id="policyBackup"></span><span id="policySessions"></span><span id="policyHint"></span><span id="policySave"></span>
+    </div>
   </main>
 
+  <aside id="launchTimer" class="launch-timer hidden" aria-label="沙盒启动耗时">
+    <span id="launchPhase"></span>
+    <strong id="launchElapsed" role="timer"></strong>
+  </aside>
   <script type="module" src="/_ac/portal.js"></script>
 </body>
 </html>

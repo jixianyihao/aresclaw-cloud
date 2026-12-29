@@ -4110,6 +4110,12 @@
                     "method": "POST",
                     "header": [
                       {
+                        "key": "Idempotency-Key",
+                        "value": "{{idempotencyKey}}",
+                        "disabled": true,
+                        "description": "同一请求重试复用此值。相同键对应不同参数会返回 409。"
+                      },
+                      {
                         "key": "Content-Type",
                         "value": "application/json"
                       }
@@ -4144,7 +4150,7 @@
                         }
                       ]
                     },
-                    "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 sandbox_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。"
+                    "description": "仅限绑定账号的客户端。按需唤醒目标沙盒。不发送消息。保存返回的 sandbox_id 和 session_id，续聊时一并传入 POST /v1/agent/runs。 同一客户端和账号重试同一次创建时，沿用同一 Idempotency-Key 和 sandbox_id。结果未确认时不要换键重试，以免重复创建。"
                   },
                   "event": [
                     {

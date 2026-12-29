@@ -34,12 +34,13 @@
 | 沙盒文件与 DSH 会话 | 两者都保留 | 两者都保留 |
 | DSH 的 `profiles/` | 使用模板自带配置，恢复时保护该目录 | 保留本沙盒的个人配置及插件 |
 | 个人 Skill 目录 | 不开放安装，不归档个人 Skill | 允许安装，随本沙盒恢复 |
-| 用户修改生命周期策略（`/_ac/api/sandbox/policy`） | 关闭 | 开放，更新需要 `expectedVersion` |
+| 兼容接口 `/_ac/api/sandbox/policy` 写入权限 | 关闭 | 开放，更新需要 `expectedVersion` |
 | 空闲后暂停 / 暂停保留 | 1,800 秒 / 86,400 秒 | 900 秒 / 86,400 秒 |
 
 - `workspace_backup` 和 `session_persist` 在创建时写入 `sandboxes.backup_enabled` 与 `session_persist`。查看存量沙盒先查该行。修改模板不会批量改写已有策略，也不会自动替换运行中或暂停的实例。需要新建实例时会重新解析绑定的业务代码。
 - `profile_persist` 和 `allow_skill_install` 分别控制个人配置与个人 Skill 的归档和恢复。受管镜像的只读目录见 [Standard.Dockerfile](../deploy/intranet/template/Standard.Dockerfile)。沙盒内的 `/workspace/project` 仍可写，该目录中的 Skill 和脚本随文件一起备份。
-- 启用治理后，空闲时间、暂停保留期等按用户覆盖、策略档位、业务模板的顺序取值。实际回收动作还要看沙盒的 `idle_policy` 与 `ephemeral`。详见[策略解析](../src/agent/policy-store.ts)和[生命周期策略](../src/runtime/lifecycle-policy.ts)。
+- 门户展示沙盒类型和保存范围。空闲动作、暂停保留期和备份由平台管理，门户不提供生命周期设置。兼容接口读取的是沙盒保存的策略。
+- 治理按管理员对账号的单独设置、策略档位、业务模板的顺序取值。非临时沙盒未开启文件备份时，治理不能将已保存的暂停或常驻动作改为自动销毁。此类沙盒手动休眠时保留原实例。详见[策略解析](../src/agent/policy-store.ts)和[生命周期策略](../src/runtime/lifecycle-policy.ts)。
 
 ## 打开、暂停与销毁
 
@@ -51,13 +52,13 @@
 | 销毁运行中的实例 | 停止 DSH 以写完会话，按策略做最后一次同步，确认销毁后清空 `cube_sandbox_id`，将沙盒置为 `terminated`。同步失败时中止销毁 |
 | 暂停到期 | 只有启用了文件备份、有 `last_snapshot_id` 且达到有效保留期，才自动清理暂停实例。缺少文件备份且暂停实例丢失时，网关保留记录并返回错误 |
 | 新建或重建 | 占用恢复名额，进入 `restoring`。按模板分配实例，恢复已有归档，启动 DSH，确认运行后写回 `running`。首次启动跳过归档恢复 |
-| 删除沙盒 | 只允许删除本人已终止的非默认沙盒。历史 `sandbox_runs` 的外键可能阻止删除。该接口不会清空 S3 归档 |
+| 删除沙盒 | 只允许删除本人已终止且无在途操作和运行预占的非默认沙盒。已结束的运行记录会归档到 `ac_migration_archive`（来源 `deleted-sandbox-run`），同时移除该沙盒的定时唤醒记录。该接口不会清空 S3 归档 |
 
 `sandboxes.sandbox_state` 还允许 `pausing`。常规暂停路径会在 Cube 侧等待确认，再把数据库状态更新为 `paused`。网关内部的临时状态还包括 `waking` 和 `syncing`。
 
 ### 数量与并发是两个限制
 
-- [沙盒管理](../src/runtime/sandbox-manager.ts)创建时按治理策略检查 `maxSandboxes`，默认上限为 20。暂停或销毁实例后，保留的沙盒仍计入数量。
+- [沙盒管理](../src/runtime/sandbox-manager.ts)创建时按治理策略检查 `maxSandboxes`，默认上限为 20。账号的默认沙盒始终占用一个名额，首次启动前也计入。暂停或销毁实例后，保留的沙盒仍计入数量。
 - [运行预占](../src/agent/sandboxes.ts)按 `tenant_quotas` 检查并发数、CPU 和内存总额，首次自动建立的配额默认为 2 个实例、4,000 毫核和 4,096 MB。启动前写 `sandbox_runs`，已有预占也计入。同一沙盒最多一条未结束的预占。
 - 运行额度不足时，网关可以按最近活跃时间尝试暂停同一账号下其他允许暂停的实例，再重试一次。仍超限返回 429。新建或重建还受 `ARES_RESTORE_CONCURRENCY` 限制，默认 12。
 
@@ -71,7 +72,7 @@
 | Cube 控制面及其 PG 库 `aresclaw_cube` | 管理计算节点、模板及原生实例。核实实例是否存活时使用 `cube_sandbox_id` 查询 Cube API |
 | S3 | 保存 Restic 仓库、网关会话分片与索引、配置归档和产物对象。应区分网关和备份代理各自的桶、前缀与凭据 |
 
-管理汇总会计入 `ac_migration_archive` 中仅能归属到账号的历史产物用量，不把这部分用量分摊给沙盒。来宾通过 Restic 备份时，网关归档的文件数和字节数不能代表 Restic 仓库的实际占用。
+账号和集群按同一口径汇总用量，包括现有沙盒、`ac_retained_archives` 中已删除沙盒最后记录的归档用量，以及 `ac_migration_archive` 中归属到账号的历史产物。已删除的沙盒不占沙盒名额。统计值是网关记录的逻辑字节数，不能用来推算 Restic 仓库的实际占用。
 
 运行中请求可以直接访问原实例。创建、暂停、强制同步和销毁等状态变更由 `ac_environments` 按沙盒短期互斥。备份代理核对账号、沙盒 ID 和 `lease_epoch`，拒绝旧代写入。复用运行中的绑定时可以保留原代次。[路由解析](../src/runtime/route-cache.ts)与[沙盒生命周期](../src/runtime/pool.ts)分别负责这两条路径。
 

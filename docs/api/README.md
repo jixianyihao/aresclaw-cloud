@@ -3,6 +3,8 @@
 
 **[打开可搜索的离线目录](index.html)**　·　[Excel 可筛选清单](gateway-api.csv)　·　[Apifox 导入文件](aresclaw-all.openapi.json)　·　[Postman 集合](aresclaw-gateway.postman_collection.json)
 
+**DSH 接口的可用范围**　目录列出默认 Linux Web 模板的方法。仓库的[来宾补丁](../../guest/web.patch.yml)和[内网镜像补丁](../../deploy/intranet/template/overlay/aresclaw/web.patch.yml)均禁用 `message-feedback` 和 `session-log-download`。使用这些补丁时，不能依赖 `/api/messageFeedback/*` 和 `/api/session.export`。SDK 任务产物的[查询和下载](#s2-2)由网关处理，不依赖这两个插件。
+
 ## 先选你要做的事
 
 | 入口 | 常用功能 | 如何调用 |
@@ -334,7 +336,7 @@
 
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
-| 在指定沙盒创建 DSH 会话 | `POST /v1/agent/sessions` | JSON 对象，sandbox_id 可选 |
+| 在指定沙盒创建 DSH 会话 | `POST /v1/agent/sessions` | 请求头 Idempotency-Key（可选），JSON 对象，sandbox_id 可选 |
 | 查询指定沙盒的会话列表 | `GET /v1/agent/sessions` | 查询 sandbox_id（可选） |
 | 查询 DSH 会话状态 | `GET /v1/agent/sessions/{sessionId}` | 路径 sessionId，查询 sandbox_id（可选） |
 | 分页读取 DSH 历史消息 | `GET /v1/agent/sessions/{sessionId}/messages` | 路径 sessionId，查询 sandbox_id（可选），查询 before_seq（可选），查询 through_seq（可选），查询 max_messages（可选） |
@@ -797,7 +799,7 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 - `personal` 仅限绑定账号的客户端。用 `sandbox_id` 指定 AresClaw 沙盒，省略时进入账号默认沙盒。新建会话只传 `sandbox_id`，续聊时再带上该沙盒的 `session_id`。
 - `batch` 使用独立的临时实例，支持 `input_artifact_ids`，不接收 `sandbox_id` 和 `session_id`。输入文件总计最多 16 MiB，文件名去重时忽略大小写。输入和输出列表各最多 20 项。
 - `POST /v1/artifacts?name=example.txt` 直接发送文件字节。下载使用返回的 `id`。集合会保存新建的 `runId`、`scheduleId` 和 `artifactId`。归档下载使用 `archivePath`，归档会话详情使用 `archiveSessionId`。
-- 创建任务、创建计划、立即执行计划可启用 `Idempotency-Key` 请求头。同一次重试使用相同的键，新业务请求生成新键。任务和计划按服务端配置分配沙盒。当前接口不接受 `code`、`template` 或 `model` 参数。
+- 创建会话、创建任务、创建计划、立即执行计划可启用 `Idempotency-Key` 请求头。同一次重试使用相同的键，新业务请求生成新键。任务和计划按服务端配置分配沙盒。当前接口不接受 `code`、`template` 或 `model` 参数。
 
 提交批处理任务时使用 `POST /v1/agent/runs` 和 `application/json`。
 
@@ -809,6 +811,8 @@ HTTP 200 时也要检查 `result.ok`。失败详情在 `result.error`。若返�
 ```
 
 ### 会话恢复和流式输出
+
+会话接口的 SDK 默认超时为 180 秒。TypeScript 用构造函数第三个参数（毫秒），Python 用 `session_timeout`（秒）。创建会话时可传 `createSession(sandboxId, key)` 或 `create_session(sandbox_id, key=key)`。同一客户端和账号重试时沿用原键。已完成的创建返回原会话，换沙盒复用同一键会返回 409。遇到 `session-create-unconfirmed` 请稍后用原键查询，持续未确认时核对会话列表，避免换键重复创建。
 
 先用 `POST /v1/agent/sessions` 创建会话，默认沙盒提交 `{}`，其他沙盒提交 `{"sandbox_id":"sb-0123456789ab"}`。将响应中的两个 ID 用于个人任务，例如
 

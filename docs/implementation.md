@@ -70,6 +70,20 @@ flowchart TB
 
 [网页代理](../src/server/routes/proxy.ts)通过[路由协调器](../src/runtime/route-cache.ts)取得目标实例和 DSH Cookie，再由 [reverse-proxy](../src/proxy/reverse-proxy.ts)转发。SDK 的[会话接口](../src/agent/sessions.ts)与任务执行器通过 [DSH 客户端](../src/proxy/dsh-client.ts)调用原生方法。[备份代理](../src/backup-proxy/index.ts)有独立启动入口，接收来宾通过 HTTPS 发起的 Restic 请求。
 
+### 管理面与内部接口
+
+[服务入口](../src/server/app.ts)向[管理路由](../src/server/routes/admin.ts)注入 `governance`、`templates`、`pool` 和 `clusters`。`/_ac/admin/*` 通过 Bearer 令牌鉴权，提供用量、策略与审计查询等能力。下表区分管理路由使用的服务和仅供进程内调用的方法。
+
+| 入口 | 作用与边界 |
+| --- | --- |
+| `governance`、`templates` | 管理路由读写治理策略，查询用户汇总时结合业务模板计算生效值。`/_ac/admin/sandboxes` 每个沙盒一行，`/_ac/admin/overview` 按沙盒统计状态，按不同的所属账号统计用户数 |
+| [沙盒池](../src/runtime/pool.ts)的 `inspectSandbox(user, sandboxId)` | 返回共享状态和账号治理信息。`localAttached`、连接数与事件只反映当前网关副本 |
+| `pool.forcePause`、`pool.forceStop` | 接收账号和沙盒 ID，默认操作该账号的默认沙盒。前者暂停运行实例，后者销毁计算实例。两者都走沙盒池的状态和同步检查，保留沙盒 |
+| `pool.addObserver(observer)` | 注册本进程的生命周期监听器，返回注销函数。事件类型见 [PoolLifecycleObserver](../src/runtime/pool-types.ts) |
+| [ClusterRuntimeRegistry](../src/runtime/factory.ts) | `register` 注册运行时，`get` 按 ID 查找，`list` 列出注册项。入口仅注册 `default`，不执行跨集群调度 |
+
+`pool` 和 `clusters` 的方法没有直接暴露为管理 HTTP 接口。外部调用以[接口手册](api/README.md#s4-1)为准。
+
 <a id="process"></a>
 ## 3. 进程视图
 
@@ -105,31 +119,40 @@ flowchart LR
 <a id="physical"></a>
 ## 4. 物理视图
 
-以下副本数来自[内网生产清单](../deploy/intranet/production/manifests.py)。网关和 Cube 控制面运行在 Kubernetes 内。独立 Linux x86_64 主机用 KVM 运行微虚机，交互沙盒和 SDK 批任务分池调度。
+下图按系统归属分组，副本数取自[内网生产清单](../deploy/intranet/production/manifests.py)。**AresClaw** 提供业务网关和备份代理。**CubeSandbox** 包含集群内的控制面和集群外的计算节点。CubeProxy 是 CubeSandbox 的流量代理，负责把请求送到目标微虚机的端口。
 
 ```mermaid
 flowchart TB
-    Clients["浏览器 / SDK"] -->|HTTPS、WSS| Ingress
-    subgraph K["Kubernetes"]
-        Ingress["内网 Ingress"] -->|HTTPS 4318| G["网关 ×3"]
-        G -->|HTTP 3000| API["CubeAPI ×2"]
-        G -->|HTTP、WS 80| PX["CubeProxy ×2"]
-        API --> Master["CubeMaster ×2"]
-        Ops["CubeOps ×2"]
+    Clients["浏览器 / SDK"] -->|HTTPS、WSS| Ingress["内网 Ingress"]
+    subgraph AC["AresClaw · Kubernetes"]
+        G["业务网关 ×3"]
         BP["备份代理 ×2"]
     end
-    subgraph Linux["集群外 Linux 计算节点"]
-        Node["Cubelet / ops-agent"]
-        VM["KVM 微虚机 · envd、DSH、ac-backupd"]
-        Node -->|管理| VM
+    subgraph Cube["CubeSandbox"]
+        subgraph Control["控制面 · Kubernetes"]
+            API["CubeAPI ×2"] --> Master["CubeMaster ×2"]
+            PX["CubeProxy ×2"]
+            Ops["CubeOps ×2"]
+        end
+        subgraph Linux["计算节点 · 集群外 Linux x86_64"]
+            Node["Cubelet / ops-agent"]
+            VM["KVM 微虚机 · envd、DSH、ac-backupd"]
+            Node -->|管理| VM
+            VM --> Egress["CubeEgress"]
+        end
+        Master -->|9999| Node
+        Ops -->|8890| Node
+        PX -->|映射端口| VM
     end
-    Master -->|9999| Node
-    Ops -->|8890| Node
-    PX -->|映射端口| VM
-    VM -->|CubeEgress · HTTPS 443| BP
+    Ingress -->|HTTPS 4318| G
+    G -->|HTTP 3000| API
+    G -->|HTTP、WS 80| PX
+    Egress -->|HTTPS 443| BP
 ```
 
-计算节点通过内网负载均衡器访问 Master 的 `8089` 和 Ops 的 `3010` 端口。CubeProxy 通过节点端口 `20000–29999` 访问来宾 envd（`49983`）和 DSH（`3081`）。备份入口 `443` 转发至代理 `8443`。TemplateCenter 和 WebUI 各 2 个副本，分别负责模板构建和运维界面。模型与授权由模板中的企业 DSH 插件接入。
+- **控制面**　计算节点通过内网负载均衡器访问 Master 的 `8089` 和 Ops 的 `3010` 端口。图中省略的 TemplateCenter 和 WebUI 各有 2 个副本，分别负责模板构建和运维界面。
+- **沙盒访问**　交互沙盒和 SDK 批任务分池调度。CubeProxy 通过节点端口 `20000–29999` 访问来宾 envd（`49983`）和 DSH（`3081`）。模板中的企业 DSH 插件负责模型与授权。
+- **数据备份**　来宾中的 AresClaw 备份助手 `ac-backupd` 经 CubeEgress 访问备份入口，负载均衡器将 `443` 转发至备份代理的 `8443`。
 
 ### 共享数据服务
 
@@ -343,9 +366,12 @@ sequenceDiagram
     participant S as S3
     participant P as 业务 PG
     G->>V: 确认空闲，停止 DSH 并请求最终快照
+    V->>A: 查询上次确认的恢复点
     V->>A: 上传 Restic 仓库对象
     A->>S: 写入沙盒的 Restic 仓库
-    A->>P: 发布 last_snapshot_id
+    V->>A: Restic 成功退出后提交快照 ID 和上次恢复点
+    A->>S: 确认快照对象存在
+    A->>P: 核对写入代次和上次恢复点，再更新 last_snapshot_id
     G->>P: 核对快照 ID 与写入代次
     G->>S: 按策略保存 DSH 分片、索引和清单
     G->>C: 清除路由缓存后销毁原实例
@@ -396,6 +422,7 @@ sequenceDiagram
 | 现象 | 先查什么 |
 | --- | --- |
 | 登录成功但打不开沙盒 | 核对 `sandbox_id` 归属、子域名与 `ARES_PUBLIC_ORIGIN`，再查 `business_templates` 的启用记录和实际 Cube 模板。核对插件收到令牌的时机，日志不要输出令牌 |
+| OAuth 令牌到期后刷新变慢 | [登录会话](../src/auth/sessions.ts)先复用已轮换的凭据。启用 Redis 时先尝试 Redis 锁，配置共享数据库时还要取得数据库锁。Redis 不可用时可单独用数据库锁。锁被占用时最多等待 8 秒复用结果。等待超时或无法取得所需锁时返回 503 和 `Retry-After: 1`，请稍后重试 |
 | 另一副本返回 503 | 区分 `gateway-draining`、状态变更租约冲突、PG 连接和密封绑定解析故障。对照 `sandboxes` 记录与 Cube 原生状态。控制面超时不足以确认旧实例已丢失 |
 | 返回 429 | 区分运行配额和并发恢复上限，查看响应错误码和 `Retry-After`。创建数量上限与同时运行数量分开计算 |
 | 备份很慢，或有目录却没有文件 | 核对代理能删除 `locks/*`，并在目标镜像检查普通文件的实际内容。Cube 的 OverlayFS 上目录和文件可能有不同设备号，不能依赖 `--one-file-system` 过滤挂载点 |
@@ -406,7 +433,11 @@ sequenceDiagram
 
 `GET /_ac/api/state?sandbox_id=<sandbox_id>` 返回当前副本记录的事件。`dsh-ready` 用于新建，`sandbox-resumed` 用于恢复。`elapsedMs` 各字段均为毫秒，按实际路径出现。`create` 或 `standby` 表示分配，`import` 表示导入或快照恢复，`dshWait` 表示等待 DSH 就绪，`connect` 和 `dshProbe` 常见于唤醒。`total` 仅表示网关处理耗时，不含浏览器渲染和模型回复耗时。
 
-`ARES_WEB_ASSETS` 可指向由 [prepare-web-assets.mjs](../scripts/prepare-web-assets.mjs) 采集的同模板静态资源。该脚本需要编译产物和已配置的云环境，会创建临时实例。切换默认模板后重新采集，核对 `assets.json` 中的模板标识与每个文件的 SHA-256。网关能直接响应路径匹配的已缓存资源。`GET /_ac/api/web-assets` 由门户路由处理，返回 404。缓存命中情况以实际静态资源请求为准。
+`ARES_WEB_ASSETS` 可指向由 [prepare-web-assets.mjs](../scripts/prepare-web-assets.mjs) 采集的同模板静态资源。该脚本需要编译产物和已配置的云环境，会创建临时实例。切换默认模板后重新采集，核对 `assets.json` 中的模板标识与每个文件的 SHA-256。
+
+- **门户预加载**　概览返回 `webAssets: true` 时，门户在启动沙盒的同时请求 `GET /_ac/api/web-assets`。[门户路由](../src/server/routes/portal.ts)对未登录请求返回 401。登录后，网关已加载非空资源清单时返回 200 和路径列表，清单本身使用 `no-store`。没有可用清单时返回 404，浏览器仍可按页面引用加载文件。
+- **静态文件缓存**　[代理路由](../src/server/routes/proxy.ts)单独处理实际资源请求。路径精确匹配、接受 gzip 且不带 Range 的 GET 请求可由[网关缓存](../src/server/web-assets.ts)响应。浏览器可私有缓存这些带版本标识的文件。
+- **浏览器计时**　门户记录唤醒请求耗时，对话页记录浮层加载、发送、首字和完整回复时间。浮层加载时 DSH 可能还在初始化。未关联到本轮消息时最多观察 5 分钟，关联后最多观察 30 分钟。计时中断不代表任务已停止。
 
 ### 阿里云 E2B 配置
 
