@@ -70,20 +70,6 @@ export class S3Storage extends StorageBackend {
     return URL.canParse(this.presignEndpoint) && allowedTransferEndpoint(new URL(this.presignEndpoint))
   }
 
-  /** An ETag is useful for later HEAD checks only after the initial read-back passed SHA-256. */
-  async verifyUpload(ref: BlobRef) {
-    const obj = await this.client.send(new GetObjectCommand({
-      Bucket: this.bucket, Key: this.fullKey(ref.key),
-    }))
-    if (!obj.Body || obj.ContentLength !== ref.bytes) {
-      if (obj.Body && 'destroy' in obj.Body) obj.Body.destroy()
-      throw new Error('Unexpected uploaded archive length')
-    }
-    const data = Buffer.from(await obj.Body.transformToByteArray())
-    if (data.length !== ref.bytes || hash('sha256', data) !== ref.sha256) throw new Error('Uploaded archive checksum mismatch')
-    return { data, ref: { ...ref, etag: obj.ETag } }
-  }
-
   async uploadedArtifact(key: string) {
     try {
       const obj = await this.client.send(new HeadObjectCommand({

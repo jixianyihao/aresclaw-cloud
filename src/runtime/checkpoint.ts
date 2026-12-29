@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { inspectWorkspaceTarZst, parseDshStateTarZst } from '../storage/archive.js'
+import { inspectWorkspaceTarZst } from '../storage/archive.js'
 import { reusableArchives, type ArchiveCheckpoint } from '../storage/reuse.js'
 import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
 import { emptyWorkspaceRef, saveUserState, userArchiveRoot } from '../storage/user-state.js'
@@ -17,7 +17,7 @@ interface CheckpointInput {
   prevManifest: UserManifest | null
   nextWakeAt?: number | null
   updatedAt: number
-  policy?: SandboxPolicy
+  policy: SandboxPolicy
   profilePersist?: boolean
   guestSnapshot?: string
 }
@@ -29,10 +29,10 @@ export async function buildCheckpoint(input: CheckpointInput) {
   const sandboxId = handle.sandboxId ?? user
   const profilePersist = input.profilePersist ?? handle.profilePersist ?? true
   if (prevManifest && prevManifest.user !== user) throw new Error('Unexpected archive owner')
-  const guestSnapshot = policy?.backupEnabled === false ? undefined : input.guestSnapshot
-  const saveWorkspace = !guestSnapshot && policy?.backupEnabled !== false
+  const guestSnapshot = policy.backupEnabled ? input.guestSnapshot : undefined
+  const saveWorkspace = !guestSnapshot && policy.backupEnabled
   const reuse = prevManifest ? await reusableArchives(storage, prevManifest, checkpoint, fp, {
-    sessionPersist: policy?.sessionPersist,
+    sessionPersist: policy.sessionPersist,
     backupEnabled: saveWorkspace,
     periodicUnchangedAlarm: reason === 'periodic' && prevManifest.nextWakeAt === nextWakeAt &&
       prevManifest.guestSnapshot === guestSnapshot,
@@ -53,17 +53,7 @@ export async function buildCheckpoint(input: CheckpointInput) {
   }
   const state = async () => {
     if (reuse.dsh) return reuse.dsh
-    if (!policy) {
-      const data = await control.exportArchive(handle, 'dsh-state')
-      const sessions = parseDshStateTarZst(data)
-      const ref = await storage.put(`${revPrefix}/dsh-state.tar.zst`, data)
-      return { ref, sessions, sessionBlobs: [] }
-    }
-    // Direct uploads contain the whole profile. Filter managed paths before publishing.
-    const direct = profilePersist && handle.allowSkillInstall !== false
-      ? await control.uploadUserState?.(handle, storage, revPrefix, policy.sessionPersist, prevManifest, profilePersist)
-      : undefined
-    const saved = direct ?? await saveUserState(
+    const saved = await saveUserState(
       storage, user, revPrefix, await control.exportArchive(handle, 'dsh-state'), policy.sessionPersist,
       prevManifest, { sandboxId, profilePersist, allowSkillInstall: handle.allowSkillInstall },
     )
@@ -79,7 +69,8 @@ export async function buildCheckpoint(input: CheckpointInput) {
     sandboxId, cubeSandboxId: handle.cubeSandboxId ?? handle.id,
     workspaceBlob: ws.ref, dshStateBlob: dsh.ref,
     ...(guestSnapshot ? { guestSnapshot } : {}),
-    ...(policy ? { sessionPersist: policy.sessionPersist, sessionBlobs: dsh.sessionBlobs } : {}),
+    sessionPersist: policy.sessionPersist,
+    sessionBlobs: dsh.sessionBlobs,
     indexBlob: await storage.putJson(`${revPrefix}/index.json`, index),
   }
   const workspaceStatus = guestSnapshot ? 'guest' : !saveWorkspace ? 'disabled' : reuse.workspace ? 'reused' : 'saved'

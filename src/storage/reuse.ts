@@ -26,10 +26,10 @@ export async function reusableArchives(
   const disabled = options.backupEnabled === false
   // Fingerprints describe files, not policies. On a policy change publish a new
   // index even when the guest did not touch a single file.
-  if ((options.sessionPersist !== undefined) !== (manifest.sessionBlobs !== undefined) ||
+  if (manifest.sessionBlobs === undefined ||
       persist !== (manifest.sessionPersist !== false) || disabled !== isEmptyWorkspace(manifest.workspaceBlob) ||
-      (!persist && manifest.sessionBlobs?.length)) return {}
-  const sessionBlobs = manifest.sessionBlobs ?? []
+      (!persist && manifest.sessionBlobs.length)) return {}
+  const sessionBlobs = manifest.sessionBlobs
   const previous = checkpoint.fp
   if (!fp.workspaceFingerprint && !fp.dshFingerprint) {
     return options.periodicUnchangedAlarm && fp.fingerprint === previous.fingerprint ? null : {}

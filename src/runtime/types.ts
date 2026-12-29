@@ -1,5 +1,4 @@
-import type { SavedUserState } from '../storage/user-state.js'
-import type { StorageBackend, UserManifest } from '../storage/types.js'
+import type { UserManifest } from '../storage/types.js'
 
 export type SandboxProvider = 'local' | 'cubesandbox'
 
@@ -60,8 +59,6 @@ export interface ArchiveFingerprint {
 }
 
 export interface GuestControl {
-  uploadUserState?(handle: SandboxHandle, storage: StorageBackend, version: string, sessionPersist: boolean,
-    previous?: UserManifest | null, profilePersist?: boolean): Promise<SavedUserState | undefined>
   startDshAndWait(handle: SandboxHandle, timeoutMs?: number): Promise<{dshPid: number | null; launchPath: string | null}>
   stopDsh(handle: SandboxHandle): Promise<void>
   fingerprint(handle: SandboxHandle): Promise<ArchiveFingerprint>

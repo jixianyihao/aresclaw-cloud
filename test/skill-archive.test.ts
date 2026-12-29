@@ -7,11 +7,12 @@ import { dirname, join } from 'node:path'
 import { it } from 'node:test'
 import { promisify } from 'node:util'
 import type { Sandbox } from 'e2b'
-import { exportStateParts, exportTarZstd, fingerprint, importTarZstd } from '../guest/archive.mjs'
+import { exportTarZstd, fingerprint, importTarZstd } from '../guest/archive.mjs'
 import { EnvdControl } from '../src/runtime/envd-control.js'
 import type { SandboxHandle } from '../src/runtime/types.js'
 import { inspectWorkspaceTarZst, parseDshStateTarZst } from '../src/storage/archive.js'
-import { parseStatePart } from '../src/storage/user-state.js'
+import { LocalFsStorage } from '../src/storage/local-fs.js'
+import { saveUserState } from '../src/storage/user-state.js'
 
 const limit = 1024 * 1024
 
@@ -37,11 +38,14 @@ it('archives Skill dependencies and examples without splitting them into DSH ses
   const workFile = join(root, 'work.zst')
   await exportTarZstd(createWriteStream(workFile), work, true)
   assert.deepEqual(inspectWorkspaceTarZst(await readFile(workFile)).map(f => f.path), project)
-  const parts = await exportStateParts(root, dsh, true, limit)
-  assert.equal(parts.length, 1)
-  const profile = await readFile(join(root, 'profile.tar.zst'))
+  const dshFile = join(root, 'dsh.zst')
+  await exportTarZstd(createWriteStream(dshFile), dsh, false)
+  const storage = new LocalFsStorage(join(root, 'store'))
+  const saved = await saveUserState(storage, 'demo', 'v1', await readFile(dshFile), true)
+  assert.deepEqual(saved.sessionBlobs, [])
+  assert.deepEqual(saved.sessions, [])
+  const profile = (await storage.get(saved.dshStateBlob.key))!
   assert.deepEqual(inspectWorkspaceTarZst(profile).map(f => f.path), personal)
-  assert.deepEqual(parseStatePart(profile), [])
   assert.deepEqual(parseDshStateTarZst(profile), [])
 })
 

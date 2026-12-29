@@ -46,7 +46,6 @@ export function userStateKey(user: string, version: string, sessionId?: string, 
   const root = userArchiveRoot(user, sandboxId)
   const revisionPrefix = root + '/revs/'
   if (version.startsWith(revisionPrefix)) version = version.slice(revisionPrefix.length)
-  else if (version.startsWith(`users/${user}/revs/`)) version = version.slice(`users/${user}/revs/`.length)
   if (!segment.test(version) || (sessionId !== undefined && !segment.test(sessionId))) {
     throw new Error('Invalid user state object path')
   }
@@ -135,14 +134,6 @@ function sessionIndex(entries: TarEntry[], id: string): SessionSummary[] {
   return sessions
 }
 
-/** Check the guest's signed upload before publishing its ref in the manifest. */
-export function parseStatePart(archive: Buffer, sessionId?: string): SessionSummary[] {
-  const entries = parseTarEntries(decompressZstdAllFrames(archive), !!sessionId, entry => {
-    if (partFor(entry.path) !== sessionId) throw new Error('Unexpected DSH state archive entry')
-  })
-  return sessionId ? sessionIndex(entries, sessionId) : []
-}
-
 function pack(records: Buffer[]) {
   return zstdCompressSync(Buffer.concat([...records, Buffer.alloc(1024)]))
 }
@@ -197,29 +188,11 @@ export async function loadUserState(
 ): Promise<Buffer> {
   const { sandboxId } = scope
   const { user, dshStateBlob, sessionBlobs } = manifest
-  const records: Buffer[] = []
+  if (!sessionBlobs) throw new Error('Missing split DSH session manifests')
   const persist = sessionPersist && manifest.sessionPersist !== false
-  if (sessionBlobs === undefined) {
-    if (dshStateBlob.key.startsWith('users/') && !dshStateBlob.key.startsWith(`users/${user}/`)) {
-      throw new Error('Unexpected DSH state archive owner')
-    }
-    const legacy = await verified(storage, dshStateBlob)
-    if (persist && scope.profilePersist !== false && scope.allowSkillInstall !== false) return legacy
-    parseTarEntries(decompressZstdAllFrames(legacy), false, (entry, record) => {
-      const id = partFor(entry.path)
-      if (id === undefined) {
-        if (keepPersonalPath(entry.path, scope)) records.push(record)
-      } else if (persist && id !== null) {
-        records.push(record)
-      }
-    })
-    return pack(records)
-  }
 
   const read = async (ref: BlobRef, id?: string) => {
-    // Existing manifests may point to an immutable profile under the original per-user prefix.
-    const legacyProfile = !id && sandboxId && sandboxId !== user && ownsPart(user, ref)
-    if (!legacyProfile && !ownsPart(user, ref, id, sandboxId)) throw new Error('Unexpected DSH state archive owner or path')
+    if (!ownsPart(user, ref, id, sandboxId)) throw new Error('Unexpected DSH state archive owner or path')
     const archive = await verified(storage, ref)
     const part: Buffer[] = []
     parseTarEntries(decompressZstdAllFrames(archive), false, (entry, record) => {

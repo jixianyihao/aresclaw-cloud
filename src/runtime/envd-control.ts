@@ -2,8 +2,6 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Sandbox } from 'e2b'
-import { tryUploadUserState } from '../storage/presign-envd.js'
-import type { StorageBackend, UserManifest } from '../storage/types.js'
 import type { ArchiveTarget, GuestControl, SandboxHandle } from './types.js'
 
 export const DSH_PORT = 3081
@@ -240,15 +238,6 @@ ARES_ARCHIVE`
     if (size > this.maxArchiveBytes) {
       throw new Error(`${target} archive ${size} bytes exceeds ARES_MAX_ARCHIVE_BYTES=${this.maxArchiveBytes}`)
     }
-  }
-
-  uploadUserState(handle: SandboxHandle, storage: StorageBackend, version: string, sessionPersist: boolean,
-    previous?: UserManifest | null, profilePersist = true) {
-    return tryUploadUserState(
-      this.instance(handle).sandbox, action => this.execute(handle, action), handle.dshHome,
-      this.maxArchiveBytes, storage, handle.user, version, sessionPersist, previous,
-      profilePersist, handle.sandboxId,
-    )
   }
 
   async exportArchive(handle: SandboxHandle, target: ArchiveTarget): Promise<Buffer> {

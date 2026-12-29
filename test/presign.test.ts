@@ -1,25 +1,18 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { promisify } from 'node:util'
-import { zstdCompressSync } from 'node:zlib'
-import type { Sandbox } from 'e2b'
 import { Files, MAX_FILE } from '../src/agent/files.js'
 import { buildCheckpoint } from '../src/runtime/checkpoint.js'
-import { EnvdControl } from '../src/runtime/envd-control.js'
 import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 import { userManifestKey } from '../src/runtime/pool.js'
 import type { GuestControl, SandboxHandle } from '../src/runtime/types.js'
 import { handlePresign } from '../src/server/presign.js'
 import { extractFileFromTarZst, packDirToTarZst } from '../src/storage/archive.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
-import { presignArchive } from '../src/storage/presign.js'
-import { tryUploadUserState } from '../src/storage/presign-envd.js'
 import { S3Storage } from '../src/storage/s3.js'
 import type { UserManifest } from '../src/storage/types.js'
 import { loadUserState, saveUserState } from '../src/storage/user-state.js'
@@ -199,105 +192,7 @@ test('a rebuilt sandbox reads pre-migration S3 files, skills and sessions withou
   assert.deepEqual(await storage.get(prevManifest.workspaceBlob.key), files)
   assert.deepEqual(await loadUserState(storage, current, true, handle), state)
   assert.equal(await storage.get('users/alice/manifest.json'), null)
-})
-
-test('only a scoped profile or session archive can receive a grant', async () => {
-  const storage = new S3Storage({ ...config, endpoint: 'https://s3.example.test', forcePathStyle: false })
-  const ref = { key: 'users/alice/profile/rev-1.tar.zst', bytes: data.length, sha256: digest(data) }
-  const grant = await presignArchive(storage, 'alice', ref, 'GET')
-  assert.equal(new URL(grant!.url).hostname, 'test-bucket.s3.example.test')
-  await assert.rejects(presignArchive(storage, 'bob', ref, 'PUT'), /scope/)
-  await assert.rejects(presignArchive(storage, 'alice', { ...ref, key: 'users/alice/manifest.json' }, 'PUT'), /scope/)
-  await assert.rejects(presignArchive(storage, 'alice', ref, 'PUT', 1), /scope/)
-  // Sandbox archive keys require matching sandboxId scope.
-  const wsRef = { key: 'users/alice/workspaces/ws-proj1/sessions/s1/rev-1.tar.zst', bytes: data.length, sha256: digest(data) }
-  const wsGrant = await presignArchive(storage, 'alice', wsRef, 'PUT', 1024 * 1024, 'ws-proj1')
-  assert.ok(wsGrant?.url.includes('/users/alice/workspaces/ws-proj1/sessions/s1/rev-1.tar.zst'))
-  await assert.rejects(presignArchive(storage, 'alice', wsRef, 'PUT'), /scope/)
-  await assert.rejects(presignArchive(storage, 'alice', wsRef, 'PUT', 1024 * 1024, 'ws-other'), /scope/)
-  await assert.rejects(presignArchive(storage, 'bob', wsRef, 'PUT', 1024 * 1024, 'ws-proj1'), /scope/)
-  const fs = new LocalFsStorage('.')
-  assert.equal(await presignArchive(fs, 'alice', ref, 'PUT'), undefined)
-  await assert.rejects(new Files(fs).presign('client:', input), /presign-unavailable/)
-  const http = new S3Storage({ ...config, endpoint: 'http://s3.example.test' })
-  assert.equal(await presignArchive(http, 'alice', ref, 'PUT'), undefined)
-})
-
-test('envd receives grants in a temporary file, verifies uploaded bytes and rejects transient sessions', async t => {
-  const storage = await store(t)
-  const body = zstdCompressSync(Buffer.alloc(1024))
-  const profile = { name: 'profile.tar.zst', bytes: body.length, sha256: digest(body) }
-  const parts = [profile, { ...profile, name: 's-a.tar.zst', sessionId: 'a' }]
-  let grants: { grant: { url: string; headers: Record<string, string> } }[] = []
-  let cleaned = 0
-  const sandbox = { files: {
-    write: async (_path: string, json: string) => { grants = JSON.parse(json) },
-    remove: async () => { cleaned++ },
-  } } as unknown as Sandbox
-  const execute = async (cmd: string) => {
-    assert.doesNotMatch(cmd, /X-Amz-Signature|offline-test-secret/)
-    if (cmd.includes('exportStateParts')) return JSON.stringify(parts)
-    for (const { grant } of grants) {
-      const response = await fetch(grant.url, { method: 'PUT', headers: grant.headers, body })
-      assert.equal(response.status, 200)
-    }
-    return ''
-  }
-  const send = (persist: boolean) => tryUploadUserState(sandbox, execute, '/home/user/.dsh', 4096,
-    storage, 'alice', 'v1', persist)
-  const result = await send(true)
-  assert.equal(result?.dshStateBlob.key, 'users/alice/profile/v1.tar.zst')
-  assert.equal(result?.sessionBlobs[0]?.key, 'users/alice/sessions/a/v1.tar.zst')
-  assert.equal(result?.sessionBlobs[0]?.etag, '"object"')
-  await assert.rejects(send(false), /descriptor/)
-  assert.equal(cleaned, 2)
-  assert.equal(await tryUploadUserState(sandbox, async cmd => {
-    if (cmd.includes('exportStateParts')) return JSON.stringify([profile])
-    throw new Error('unreachable')
-  }, '/home/user/.dsh', 4096, storage, 'alice', 'v2', false), undefined)
-  assert.equal(cleaned, 3)
-})
-
-test('guest archive program uploads profile and session from a private temp directory', async t => {
-  const storage = await store(t)
-  const root = await mkdtemp(join(tmpdir(), 'ac-direct-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const home = join(root, 'dsh')
-  const session = join(home, 'sessions', 'p', 'session1')
-  await mkdir(session, { recursive: true })
-  await writeFile(join(home, 'settings.json'), '{}')
-  await writeFile(join(session, 'meta.json'), '{}')
-  // Rebase the guest temp path into the test directory and run the actual envd program in Node.
-  const local = (value: string) => value.replaceAll('/tmp/ares-state-', './ares-state-')
-  const box = {
-    commands: { run: async (cmd: string) => {
-      const program = cmd.split("<<'ARES_ARCHIVE'\n")[1]!.split('\nARES_ARCHIVE')[0]!
-      assert.doesNotMatch(program, /X-Amz-Signature|offline-test-secret/)
-      return promisify(execFile)(process.execPath, ['--input-type=module', '-e', local(program)], { cwd: root })
-    } },
-    files: {
-      write: (file: string, value: string) => writeFile(join(root, local(file)), value),
-      remove: (dir: string) => rm(join(root, local(dir)), { recursive: true }),
-    },
-  }
-  const control = new EnvdControl('guest')
-  const handle = { user: 'alice', dshHome: home } as SandboxHandle
-  control.attach(handle, box as unknown as Sandbox, {})
-  const result = await control.uploadUserState(handle, storage, 'rev-1', true)
-  assert.equal(result?.dshStateBlob.key, 'users/alice/profile/rev-1.tar.zst')
-  assert.deepEqual(result?.sessionBlobs.map(blob => blob.key), ['users/alice/sessions/session1/rev-1.tar.zst'])
-  assert(result)
-  const indexBlob = await storage.putJson('users/alice/revs/rev-1/index.json',
-    { revision: 1, sessions: result.sessions, files: [], updatedAt: 123 })
-  const previous: UserManifest = {
-    schemaVersion: 1, user: 'alice', revision: 1, updatedAt: 123, reason: 'periodic',
-    indexBlob, workspaceBlob: { key: 'workspace:disabled', sha256: '', bytes: 0 }, sessionPersist: true,
-    dshStateBlob: result.dshStateBlob, sessionBlobs: result.sessionBlobs,
-  }
-  await writeFile(join(session, 'meta.json'), '{"changed":true}')
-  const next = await control.uploadUserState(handle, storage, 'rev-2', true, previous)
-  assert.deepEqual(next?.dshStateBlob, previous.dshStateBlob)
-  assert.equal(next?.sessionBlobs[0]?.key, 'users/alice/sessions/session1/rev-2.tar.zst')
+  await assert.rejects(new Files(new LocalFsStorage('.')).presign('client:', input), /presign-unavailable/)
 })
 
 test('basic S3 compat mode omits PutObject conditional writes and Flexible Checksums for OceanStor Pacific 8.2', async t => {

@@ -6,14 +6,14 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'n
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
-import { exportStateParts, exportTarZstd, fingerprint, importTarZstd } from '../guest/archive.mjs'
+import { exportTarZstd, fingerprint, importTarZstd } from '../guest/archive.mjs'
 import { buildCheckpoint } from '../src/runtime/checkpoint.js'
 import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 import type { GuestControl, SandboxHandle } from '../src/runtime/types.js'
 import { extractFileFromTarZst, inspectWorkspaceTarZst, packDirToTarZst, parseDshStateTarZst } from '../src/storage/archive.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import { reusableArchives } from '../src/storage/reuse.js'
-import { emptyWorkspaceRef, isEmptyWorkspace, loadUserState, parseStatePart, saveUserState, userStateKey } from '../src/storage/user-state.js'
+import { emptyWorkspaceRef, isEmptyWorkspace, loadUserState, saveUserState, userStateKey } from '../src/storage/user-state.js'
 import type { UserIndex, UserManifest } from '../src/storage/types.js'
 
 const plugin = 'profiles/web/node_modules/tmp/cache/dependency.pid'
@@ -51,10 +51,9 @@ it('separates profile, attachments and individual session archives and verifies 
   assert.deepEqual(sessionBlobs.map(ref => ref.key).sort(), ['_attachments', 's1', 's2'].map(id => userStateKey('u', '1-x', id)))
   assert.equal(sessions.find(s => s.sessionId === 's1')?.preview, 'private message')
   const profile = (await storage.get(dshStateBlob.key))!
-  assert.deepEqual(parseStatePart(profile), [])
   assert.equal(extractFileFromTarZst(profile, journal), null)
   const manifest: UserManifest = {
-    schemaVersion: 1, revision: 1, reason: 'logout', updatedAt: 1, user: 'u',
+    schemaVersion: 1, revision: 1, reason: 'sleep', updatedAt: 1, user: 'u',
     dshStateBlob, sessionBlobs, workspaceBlob: emptyWorkspaceRef(), indexBlob: dshStateBlob,
   }
   const restored = await loadUserState(storage, manifest, true)
@@ -64,7 +63,6 @@ it('separates profile, attachments and individual session archives and verifies 
   for (const file of [plugin, journal, attachment]) {
     assert.deepEqual(await readFile(join(dir, file)), extractFileFromTarZst(archive, file))
   }
-  assert.throws(() => parseStatePart(archive), /Unexpected/)
   assert.throws(() => userStateKey('u', '1', '../elsewhere'), /Invalid/)
   await assert.rejects(loadUserState(storage, { ...manifest, user: 'v' }, true), /owner/)
   await storage.put(sessionBlobs[0]!.key, Buffer.from('corrupt'))
@@ -72,7 +70,7 @@ it('separates profile, attachments and individual session archives and verifies 
   assert.deepEqual(await loadUserState(storage, manifest, false), profile)
 })
 
-it('keeps disabled sessions out of storage, summaries and legacy restores, and fences policy switches', async t => {
+it('keeps disabled sessions out of storage and summaries, and fences policy switches', async t => {
   const { storage, archive, work, home } = await fixture(t)
   const { dshStateBlob, sessionBlobs, sessions } = await saveUserState(storage, 'u', '2', archive, false)
   assert.deepEqual(sessions, [])
@@ -93,12 +91,9 @@ it('keeps disabled sessions out of storage, summaries and legacy restores, and f
   for (const change of [{ sessionPersist: true }, { backupEnabled: true }]) {
     assert.deepEqual(await reusableArchives(storage, manifest, checkpoint, fp, { ...opts, ...change }), {})
   }
-  const legacy = { ...manifest, sessionPersist: undefined, sessionBlobs: undefined, dshStateBlob: await storage.put('old', archive) }
-  assert.deepEqual(await loadUserState(storage, legacy, true), archive)
-  assert.deepEqual(await loadUserState(storage, legacy, false), profile)
 })
 
-it('isolates personal settings and Skills by sandbox, including restores from the old profile prefix', async t => {
+it('isolates personal settings and Skills by sandbox and enforces strict sandbox prefix ownership', async t => {
   const { storage, home } = await fixture(t)
   const skills = ['skills/a/SKILL.md', 'agent-skills/b/SKILL.md']
   for (const file of [...skills, 'cordis.patch.yml']) {
@@ -112,7 +107,7 @@ it('isolates personal settings and Skills by sandbox, including restores from th
   assert.equal(saved.dshStateBlob.key, 'users/u/workspaces/ws-dev/profile/one.tar.zst')
   const manifest: UserManifest = {
     ...saved, schemaVersion: 1, user: 'u', revision: 1, updatedAt: 1, reason: 'manual',
-    workspaceBlob: emptyWorkspaceRef(), indexBlob: saved.dshStateBlob, sandboxId: '0123456789ab',
+    workspaceBlob: emptyWorkspaceRef(), indexBlob: saved.dshStateBlob, sandboxId: 'ws-dev',
   }
   const restored = await loadUserState(storage, manifest, true, developer)
   assert.deepEqual(parseDshStateTarZst(restored).map(s => s.sessionId).sort(), ['s1', 's2'])
@@ -121,7 +116,7 @@ it('isolates personal settings and Skills by sandbox, including restores from th
   for (const file of skills) assert.equal(extractFileFromTarZst(restored, file)?.toString(), file)
   await assert.rejects(loadUserState(storage, manifest, true, { sandboxId: 'ws-other' }), /owner or path/)
   const prior = await storage.put('users/u/profile/one.tar.zst', (await storage.get(saved.dshStateBlob.key))!)
-  assert.deepEqual(await loadUserState(storage, { ...manifest, dshStateBlob: prior }, true, developer), restored)
+  await assert.rejects(loadUserState(storage, { ...manifest, dshStateBlob: prior }, true, developer), /owner or path/)
   const limited = await saveUserState(storage, 'u', 'two', archive, true, null, managed)
   const filtered = await loadUserState(storage, manifest, true, managed)
   for (const data of [filtered, (await storage.get(limited.dshStateBlob.key))!]) {
@@ -131,22 +126,8 @@ it('isolates personal settings and Skills by sandbox, including restores from th
   assert.ok(extractFileFromTarZst(filtered, journal))
 })
 
-it('guest export produces the same part boundaries and excludes large workspace files and caches', async t => {
+it('excludes large workspace files and caches during guest fingerprint and export', async t => {
   const { root, home, work } = await fixture(t)
-  for (const enabled of [false, true]) {
-    const output = join(root, String(enabled))
-    await mkdir(output)
-    const parts = await exportStateParts(output, home, enabled, limit)
-    assert.equal(parts.length, enabled ? 4 : 1)
-    for (const part of parts) {
-      const bytes = await readFile(join(output, part.name))
-      assert.equal(createHash('sha256').update(bytes).digest('hex'), part.sha256)
-      assert.equal(bytes.length, part.bytes)
-      const sessions = parseStatePart(bytes, part.sessionId)
-      if (!part.sessionId) assert.equal(extractFileFromTarZst(bytes, plugin)?.toString(), 'dependency')
-      if (part.sessionId === 's1') assert.equal(sessions[0]?.preview, 'private message')
-    }
-  }
   for (const dir of ['.npm', '.cache', '.local/share/uv', 'src/dist', 'app/target', 'lib/node_modules', '.venv', '__pycache__']) {
     await mkdir(join(work, dir), { recursive: true })
     await writeFile(join(work, dir, 'ignored'), 'skip')
@@ -168,11 +149,10 @@ it('publishes guest snapshots without staging workspace bytes and skips identica
   const handle = { id: 'vm', user: 'u' } as SandboxHandle
   const calls: string[] = []
   const control = {
-    async exportArchive() { throw Error('guest state must not transit gateway') },
-    async uploadUserState(h, backend, prefix, persist) {
-      calls.push('upload')
-      assert.equal(h, handle)
-      return saveUserState(backend, h.user, prefix, archive, persist)
+    async exportArchive(_h, target) {
+      calls.push(target)
+      assert.equal(target, 'dsh-state')
+      return archive
     },
   } as GuestControl
   const input = {
@@ -191,19 +171,19 @@ it('publishes guest snapshots without staging workspace bytes and skips identica
   const rotated = (await buildCheckpoint({ ...next, guestSnapshot: 'b'.repeat(64) }))!
   assert.equal(rotated.manifest.guestSnapshot, 'b'.repeat(64))
   assert.equal(rotated.expectedRevision, 1)
-  assert.deepEqual(calls, ['upload'])
+  assert.deepEqual(calls, ['dsh-state'])
   const off = (await buildCheckpoint({ ...next, policy: { ...policy, backupEnabled: false, sessionPersist: false } }))!
   assert.equal(off.manifest.guestSnapshot, undefined)
   assert.deepEqual(off.manifest.sessionBlobs, [])
   assert.deepEqual((await storage.getJson<UserIndex>(off.manifest.indexBlob.key))!.sessions, [])
-  assert.deepEqual(calls, ['upload', 'upload'])
+  assert.deepEqual(calls, ['dsh-state', 'dsh-state'])
   await storage.delete(prevManifest.sessionBlobs![0]!.key)
   const repaired = (await buildCheckpoint(next))!
   assert.equal(repaired.manifest.sessionBlobs!.length, 3)
-  assert.deepEqual(calls, ['upload', 'upload', 'upload'])
+  assert.deepEqual(calls, ['dsh-state', 'dsh-state', 'dsh-state'])
 })
 
-it('falls back when direct uploads are unavailable and preserves combined archives for legacy deployments', async t => {
+it('archives split DSH state through gateway and strips sessions when sessionPersist is disabled', async t => {
   const { storage, archive, work, home } = await fixture(t)
   const fp = await fingerprint(work, home)
   const calls: string[] = []
@@ -212,18 +192,16 @@ it('falls back when direct uploads are unavailable and preserves combined archiv
     handle: { id: 'vm', user: 'u' } as SandboxHandle,
     control: {
       async exportArchive(_, target) { calls.push(target); return target === 'workspace' ? packDirToTarZst(work) : archive },
-      async uploadUserState() { calls.push('attempt'); return undefined },
     } as GuestControl,
   }
-  const legacy = (await buildCheckpoint(input))!
+  const initial = (await buildCheckpoint({ ...input, policy: policyForMode('kill') }))!
   assert.deepEqual(calls.splice(0), ['workspace', 'dsh-state'])
-  assert.equal(legacy.manifest.sessionBlobs, undefined)
-  assert.deepEqual(await storage.get(legacy.manifest.dshStateBlob.key), archive)
+  assert.equal(initial.manifest.sessionBlobs?.length, 3)
   const off = (await buildCheckpoint({
-    ...input, prevManifest: legacy.manifest,
+    ...input, prevManifest: initial.manifest,
     policy: { ...policyForMode('ephemeral'), sessionPersist: false },
   }))!
-  assert.deepEqual(calls, ['attempt', 'dsh-state'])
+  assert.deepEqual(calls, ['dsh-state'])
   assert.equal(off.manifest.revision, 2)
   assert.ok(isEmptyWorkspace(off.manifest.workspaceBlob))
   assert.deepEqual(await storage.getJson(off.manifest.indexBlob.key), { revision: 2, updatedAt: 123, files: [], sessions: [] })

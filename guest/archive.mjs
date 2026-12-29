@@ -80,12 +80,11 @@ async function walkFingerprint(rootDir, isWorkspace, hasher, label, oversizedFil
   return { entries, digest: target.digest('hex') }
 }
 
-async function* tarEntries(rootDir, isWorkspace, rel = '', sessionPersist = true) {
+async function* tarEntries(rootDir, isWorkspace, rel = '') {
   const items = await fsp.readdir(path.join(rootDir, rel), { withFileTypes: true })
   for (const item of items) {
     const child = path.posix.join(rel, item.name)
     if (shouldExclude(child, isWorkspace)) continue
-    if (!sessionPersist && (child === 'sessions' || child === 'attachments')) continue
     if (item.isSymbolicLink()) {
       const target = await fsp.readlink(path.join(rootDir, child))
       const resolved = path.posix.normalize(path.posix.join(rel, target.replaceAll('\\','/')))
@@ -96,7 +95,7 @@ async function* tarEntries(rootDir, isWorkspace, rel = '', sessionPersist = true
       continue
     }
     yield `./${child}\0`
-    if (item.isDirectory()) yield* tarEntries(rootDir, isWorkspace, child, sessionPersist)
+    if (item.isDirectory()) yield* tarEntries(rootDir, isWorkspace, child)
   }
 }
 
@@ -126,40 +125,6 @@ async function writeTarZstd(res, targetDir, names) {
     pipeline(tarProc.stdout, zstd, res),
     tarDone,
   ])
-}
-
-// Called by envd in a private temporary directory. Send only metadata to the
-// signer. Session directories keep their paths relative to DSH_HOME.
-export async function exportStateParts(dir, dshHome, sessionPersist, maxArchiveBytes) {
-  const groups = new Map([[undefined, []]])
-  for await (const name of tarEntries(dshHome, false, '', sessionPersist)) {
-    const rel = name.slice(2, -1)
-    let id
-    if (rel === 'attachments' || rel.startsWith('attachments/')) {
-      id = '_attachments'
-    } else if (!personalData.test(rel) && /(?:^|\/)sessions(?:\/|$)/.test(rel)) {
-      if (!sessionPersist) continue
-      id = rel.match(/(?:^|\/)sessions\/[^/]+\/([^/]+)\//)?.[1]
-      if (!id) continue
-      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id) || id === '_attachments') throw new Error('Invalid session directory')
-    }
-    if (!groups.has(id)) groups.set(id, [])
-    groups.get(id).push(name)
-  }
-  const parts = []
-  let total = 0
-  for (const [sessionId, names] of groups) {
-    const name = sessionId ? `s-${sessionId}.tar.zst` : 'profile.tar.zst'
-    const file = path.join(dir, name)
-    await writeTarZstd(fs.createWriteStream(file, { flags: 'wx', mode: 0o600 }), dshHome, names)
-    const bytes = (await fsp.stat(file)).size
-    total += bytes
-    if (total > maxArchiveBytes) throw new Error('DSH state exceeds maximum allowed size')
-    const hash = createHash('sha256')
-    for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
-    parts.push({ name, sessionId, bytes, sha256: hash.digest('hex') })
-  }
-  return parts
 }
 
 function readTarString(buf, offset, length) {
