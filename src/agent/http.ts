@@ -79,6 +79,11 @@ async function json(req: IncomingMessage, allowEmpty = false) {
   }
 }
 
+function requestToken(token: string | string[]) {
+  requireField(typeof token === 'string' && /^[\w.:-]{1,128}$/.test(token), 'invalid-idempotency-key')
+  return token
+}
+
 export class AgentApi {
   private readonly actions?: SandboxActions
 
@@ -111,7 +116,10 @@ export class AgentApi {
       if (pathname === '/v1/agent/sessions' || pathname.startsWith('/v1/agent/sessions/')) {
         const account = this.clients.account(owner)
         if (!account) throw new ApiError(403, 'personal-access-denied')
-        const reply = await sessionRequest({ pool, account, owner, tasks: this.tasks }, verb ?? '', url, () => json(req))
+        const key = req.headers['idempotency-key']
+        const ticket = key !== undefined && verb === 'POST' && pathname === '/v1/agent/sessions'
+          ? 'request:' + requestToken(key) : undefined
+        const reply = await sessionRequest({ pool, account, owner, tasks: this.tasks, ticket }, verb ?? '', url, () => json(req))
         if (reply.downloadId !== undefined) return await this.download(res, owner, reply.downloadId)
         return sendJson(res, reply.status, reply.result)
       }
@@ -122,8 +130,7 @@ export class AgentApi {
         return await this.actions.serve(route, owner, account, verb ?? '', url.searchParams, res,
           () => json(req, route.resource === 'wake'), () => body(req, MAX_WORKSPACE_FILE))
       }
-      const token = req.headers['idempotency-key'] ?? randomUUID()
-      requireField(typeof token === 'string' && /^[\w.:-]{1,128}$/.test(token), 'invalid-idempotency-key')
+      const token = requestToken(req.headers['idempotency-key'] ?? randomUUID())
       const ticket = 'request:' + token
       const { db } = this.tasks
       if (pathname === '/v1/artifacts/presign' && verb === 'POST')

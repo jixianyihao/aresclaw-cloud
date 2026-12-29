@@ -42,14 +42,14 @@ async function checkLease(db: SandboxDatabase, { account, sandboxId = account, e
   return Boolean(sandbox.repo_initialized)
 }
 
-async function publish(db: SandboxDatabase, { account, sandboxId = account, epoch }: ResticTicket, snapshot?: string) {
+async function publish(db: SandboxDatabase, { account, sandboxId = account, epoch }: ResticTicket, snapshot?: string, previous = '') {
   const { rows } = await db.query(
     `UPDATE sandboxes
         SET ${snapshot ? 'last_snapshot_id = $4' : 'repo_initialized = TRUE'}, updated_at = CURRENT_TIMESTAMP
       WHERE sandbox_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
-        AND repo_initialized = ${snapshot ? 'TRUE' : 'FALSE'}
+        AND repo_initialized = ${snapshot ? "TRUE AND (COALESCE(last_snapshot_id, '') = $5 OR last_snapshot_id = $4)" : 'FALSE'}
       RETURNING sandbox_id`,
-    snapshot ? [sandboxId, account, epoch, snapshot] : [sandboxId, account, epoch],
+    snapshot ? [sandboxId, account, epoch, snapshot, previous] : [sandboxId, account, epoch],
   )
   if (!rows.length) throw new RestError(409)
 }
@@ -182,6 +182,25 @@ async function handle(
   const path = req.url.slice(sandboxId.length + 2)
   const initialized = await checkLease(options.database, ticket)
   const root = sandboxPrefix(options.prefix, account, sandboxId)
+  // Restic may upload a partial snapshot before exiting with status 3. Only the
+  // supervising helper knows whether backup succeeded.
+  if (path === 'commit' && req.method === 'GET' && scope === 'backup') {
+    const { rows: [row] } = await options.database.query(
+      'SELECT last_snapshot_id FROM sandboxes WHERE sandbox_id=$1 AND owner_sub=$2 AND lease_epoch=$3',
+      [sandboxId, account, ticket.epoch],
+    )
+    if (!row) throw new RestError(409)
+    return res.end(String(row.last_snapshot_id ?? ''))
+  }
+  const commit = /^commit\/([0-9a-f]{64})$/.exec(path)
+  if (commit && req.method === 'POST' && scope === 'backup') {
+    const previous = req.headers['x-previous-snapshot'] ?? ''
+    if (typeof previous !== 'string' || (previous && !/^[0-9a-f]{64}$/.test(previous))) throw new RestError(400)
+    const id = commit[1]!
+    await options.s3.send(new HeadObjectCommand({ Bucket: options.bucket, Key: root + 'snapshots/' + id }), { abortSignal: signal })
+    await publish(options.database, ticket, id, previous)
+    return res.end()
+  }
   if (path === '?create=true' && req.method === 'POST') {
     if (scope !== 'init') throw new RestError(403)
     if (initialized || await hasConfig(options, root, signal)) throw new RestError(409)
@@ -214,7 +233,7 @@ async function handle(
   if (kind !== 'locks' && scope !== (initFile ? 'init' : 'backup')) throw new RestError(403)
   if (scope === 'init' && initialized) throw new RestError(409)
   await upload(options, ticket, key, id, req, abort)
-  if (kind === 'snapshots') await publish(options.database, ticket, id)
+  if (kind === 'snapshots') await checkLease(options.database, ticket)
   // restic versions differ in whether config or keys are uploaded first.
   if (initFile && await hasConfig(options, root, signal)) {
     for await (const _ of listing(options, root, 'keys', signal)) {

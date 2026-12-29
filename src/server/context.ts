@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { AppConfig } from '../config.js'
 import type { AccountStore } from '../auth/accounts.js'
 import type { WebOAuth } from '../auth/web-oauth.js'
-import type { SessionStore, UserSession } from '../auth/sessions.js'
+import { OAuthStateUnavailable, type SessionStore, type UserSession } from '../auth/sessions.js'
 import type { StorageBackend } from '../storage/types.js'
 import type { AccountSandboxPool } from '../runtime/pool.js'
 import type { ClusterRuntimeRegistry } from '../runtime/factory.js'
@@ -40,6 +40,11 @@ export function writeDomainError(res: ServerResponse, err: unknown): void {
     const statusCode = (err as { statusCode?: number }).statusCode
     if (statusCode && statusCode >= 400 && statusCode < 500) {
       sendJson(res, statusCode, { error: err.message })
+      return
+    }
+    if (err instanceof OAuthStateUnavailable || err.message === 'oauth-refresh-busy') {
+      res.setHeader('Retry-After', '1')
+      sendJson(res, 503, { error: err.message })
       return
     }
     if (err.message === 'sandbox-quota-exceeded' || err.message === 'sandbox-restore-limit') {
@@ -122,17 +127,19 @@ export function createServerContext(deps: AppServerDeps) {
   }
 
   const resolveActive = async (session: UserSession, sandboxId = session.user) => {
-    if (typeof pool.resolveActive === 'function') return pool.resolveActive(session.user, session.oauth, sandboxId)
-    return pool.getActive(session.user, session.oauth, sandboxId)
+    const grant = sessions.dshGrant(session)
+    if (typeof pool.resolveActive === 'function') return pool.resolveActive(session.user, grant, sandboxId)
+    return pool.getActive(session.user, grant, sandboxId)
   }
 
   const resolveStatus = async (user: string, sandboxId = user) => {
-    if (typeof pool.getSharedStatus === 'function') return pool.getSharedStatus(user, sandboxId)
+    if (typeof pool.getSharedStatus === 'function') return pool.getSharedStatus(user, sandboxId, 'summary')
     return pool.getStatus(sandboxId)
   }
 
   const reconnect = async (session: UserSession, sandboxId = session.user) => {
-    const { user, oauth: grant } = session
+    const { user } = session
+    const grant = sessions.dshGrant(session)
     if (typeof pool.rebindRunning === 'function') return pool.rebindRunning(user, grant, sandboxId)
     const status = await resolveStatus(user, sandboxId)
     if (status.state !== 'running') return null

@@ -99,7 +99,7 @@ async function execute(handle: SandboxHandle, token: string, input: string, time
     try {
       // A newline is sufficient, including on envd builds without CloseStdin.
       await proc.sendStdin(input + '\n', { requestTimeoutMs: 10_000 })
-      return JSON.parse((await proc.wait()).stdout) as { ok?: unknown; snapshotId?: unknown; skippedLargeFiles?: unknown }
+      return JSON.parse((await proc.wait()).stdout) as { ok?: unknown; commitVersion?: unknown; snapshotId?: unknown; skippedLargeFiles?: unknown }
     } finally {
       await proc.disconnect().catch(() => {})
     }
@@ -175,7 +175,8 @@ export class GuestBackup {
   }
 
   async start(handle: SandboxHandle, epoch: Epoch, sessionPersist = true, profilePersist?: boolean): Promise<void> {
-    await this.invoke('start', handle, epoch, sessionPersist, undefined, profilePersist)
+    const result = await this.invoke('start', handle, epoch, sessionPersist, undefined, profilePersist)
+    if (result.commitVersion !== 1) throw Error('sandbox-backup-unavailable')
   }
 
   async refresh(handle: SandboxHandle, epoch: Epoch, sessionPersist = true, profilePersist?: boolean): Promise<void> {

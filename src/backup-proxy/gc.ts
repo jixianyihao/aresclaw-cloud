@@ -5,24 +5,25 @@ import { Environments, OwnerBusy, postgresRows, type Database, type Ownership } 
 import { validUsername } from '../auth/accounts.js'
 import { nativeRepository, required, validSandboxId } from './config.js'
 
-type Candidate = { sandbox_id: string; owner_sub: string; epoch: string; last_snapshot_id: string }
+type Candidate = { sandbox_id: string; owner_sub: string; epoch: string; last_snapshot_id: string | null }
 type Run = (sandboxId: string, args: string[], signal: AbortSignal, ownerSub?: string) => Promise<string>
 
 const inactive = `SELECT w.sandbox_id, w.owner_sub, CAST(w.lease_epoch AS TEXT) AS epoch, w.last_snapshot_id
   FROM sandboxes w
   WHERE w.sandbox_state = 'terminated'
-    AND w.backup_enabled AND w.repo_initialized AND w.last_snapshot_id IS NOT NULL`
+    AND w.backup_enabled AND w.repo_initialized`
 const retention = ['forget', '--keep-last', '20', '--keep-hourly', '24', '--keep-daily', '7']
 
 // Use only complete IDs selected by restic. A new snapshot between the preview and prune can never enter this list.
 function removalPlan(json: string, current: string): string[] {
   const groups: { keep: { id: string }[] | null; remove: { id: string }[] | null }[] = JSON.parse(json)
   const remove = groups.flatMap(group => group.remove ?? []).map(snapshot => snapshot.id)
-  if (!groups.some(group => group.keep?.some(snapshot => snapshot.id === current)) ||
-      remove.some(id => !/^[0-9a-f]{64}$/.test(id) || id === current)) {
+  const found = remove.includes(current) || groups.some(group => group.keep?.some(snapshot => snapshot.id === current))
+  if (!found || remove.some(id => typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id))) {
     throw Error('Unsafe retention plan')
   }
-  return remove
+  // Incomplete uploads can push the last confirmed point outside Restic's retention window.
+  return remove.filter(id => id !== current)
 }
 
 export async function collectRepositories(rows: Database['rows'], run: Run, apply = false) {
@@ -33,6 +34,11 @@ export async function collectRepositories(rows: Database['rows'], run: Run, appl
     const abort = new AbortController()
     let lease: Ownership | undefined
     let renew: NodeJS.Timeout | undefined
+    if (!current) {
+      console.error('Restic GC missing confirmed snapshot for sandbox', sandboxId)
+      failed++
+      continue
+    }
     try {
       if (!validSandboxId(sandboxId) || !validUsername(ownerSub) || !/^[0-9a-f]{64}$/.test(current)) {
         throw Error('Invalid sandbox record')

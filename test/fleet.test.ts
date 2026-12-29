@@ -277,6 +277,20 @@ it('reads sessions and files under the original named sandbox object prefix on a
   assert.deepEqual(cubeApiCalls, [])
 })
 
+it('sweeps expired commands left by a previous gateway without deleting fresh results', async t => {
+  const { db, replicaB, nowRef } = await setup(t)
+  await db.rows(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<101)
+    INSERT INTO ac_sandbox_jobs(job_id,owner,account,state,expires_ms)
+    SELECT 'old-'||i,'sdk','alice','done',0 FROM n`)
+  await db.rows(`INSERT INTO ac_sandbox_jobs(job_id,owner,account,state,expires_ms)
+    VALUES('fresh','sdk','alice','running',db_now_ms()+600000)`)
+  await replicaB.pool.tick()
+  assert.equal((await db.rows('SELECT job_id FROM ac_sandbox_jobs')).length, 2)
+  nowRef.now += 60_001
+  await replicaB.pool.tick()
+  assert.deepEqual((await db.rows('SELECT job_id FROM ac_sandbox_jobs')).map(r => r.job_id), ['fresh'])
+})
+
 it('reuses an existing DSH login after migration and ignores cached routes with obsolete IDs', async t => {
   const { db, cache, sandboxId, cubeId, replicaB, sendTo, calls, cubeApiCalls } = await setup(t)
   const box = new SecretBox(key)

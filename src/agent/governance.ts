@@ -1,5 +1,5 @@
 import type { Database } from './db.js'
-import type { SandboxProfile } from './templates.js'
+import type { BusinessTemplates, SandboxProfile } from './templates.js'
 import {
   ensureGovernanceSchema,
   type ClusterOverview,
@@ -43,6 +43,13 @@ export class UserGovernanceStore {
     return this.policies.upsertTier(input, actor)
   }
   getUserPolicy(ownerSub: string): Promise<UserPolicyOverride | null> { return this.policies.getUserPolicy(ownerSub) }
+  async profilePolicy(ownerSub: string, templates?: BusinessTemplates, options?: { boundCode?: string; mode?: 'inspect' }) {
+    const override = await this.getUserPolicy(ownerSub)
+    const code = options?.boundCode ?? override?.profileCode ?? undefined
+    const profile = await templates?.profileForAccount(ownerSub, code, options?.mode)
+    const effective = await this.policies.resolveEffectivePolicy(ownerSub, profile ?? (code ? { code } : undefined), override)
+    return { profile, override, effective }
+  }
   upsertUserPolicy(
     ownerSub: string,
     patch: Partial<Omit<UserPolicyOverride, 'ownerSub' | 'updatedAt' | 'updatedBy'>>,
@@ -68,16 +75,14 @@ export class UserGovernanceStore {
   }
   clusterOverview(): Promise<ClusterOverview> { return this.catalog.clusterOverview() }
 
-  async getUserSandboxSummary(ownerSub: string, profile?: Partial<SandboxProfile>) {
-    const [records, policy, legacyBytes] = await Promise.all([
+  async getUserSandboxSummary(ownerSub: string, templates?: BusinessTemplates) {
+    const [records, { effective: policy }, usage] = await Promise.all([
       this.catalog.listForOwner(ownerSub),
-      this.policies.resolveEffectivePolicy(ownerSub, profile),
-      this.catalog.legacyArtifactBytes(ownerSub),
+      this.profilePolicy(ownerSub, templates, { mode: 'inspect' }),
+      this.catalog.storageUsage(ownerSub),
     ])
     const sandboxes = records.map(({ cube_sandbox_id: _private, ...sandbox }) => sandbox)
-    const filesBytes = sandboxes.reduce((total, s) => total + s.filesS3Bytes, 0)
-    const sessionsBytes = sandboxes.reduce((total, s) => total + s.sessionsS3Bytes, 0)
-    const artifactsBytes = sandboxes.reduce((total, s) => total + s.artifactsS3Bytes, legacyBytes)
+    const { filesBytes, sessionsBytes, artifactsBytes } = usage
     const totalBytes = filesBytes + sessionsBytes + artifactsBytes
     const quotaPct = policy.s3QuotaBytes > 0 ? +((totalBytes / policy.s3QuotaBytes) * 100).toFixed(1) : 0
     return {

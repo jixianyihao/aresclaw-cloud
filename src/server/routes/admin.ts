@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { IdlePolicy, SandboxState, UserGovernanceStore } from '../../agent/governance.js'
-import type { BusinessTemplates } from '../../agent/templates.js'
+import { InvalidBusinessTemplate, type BusinessTemplates } from '../../agent/templates.js'
 import type { ClusterRuntimeRegistry } from '../../runtime/factory.js'
 import type { AccountSandboxPool } from '../../runtime/pool.js'
 
@@ -153,20 +153,14 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
   })
 
   app.get<{ Params: { user: string } }>('/users/:user/summary', async (req) => {
-    const ownerSub = req.params.user
-    const profile = opts.templates ? await opts.templates.profileForAccount(ownerSub).catch(() => undefined) : undefined
-    return opts.governance!.getUserSandboxSummary(ownerSub, profile)
+    return opts.governance!.getUserSandboxSummary(req.params.user, opts.templates)
   })
 
-  app.get<{ Params: { user: string } }>('/users/:user/policy', async (req) => {
-    const ownerSub = req.params.user
-    const [override, profile] = await Promise.all([
-      opts.governance!.getUserPolicy(ownerSub),
-      opts.templates ? opts.templates.profileForAccount(ownerSub).catch(() => undefined) : Promise.resolve(undefined),
-    ])
-    const effective = await opts.governance!.resolveEffectivePolicy(ownerSub, profile)
+  async function accountPolicy(ownerSub: string) {
+    const { override, effective } = await opts.governance!.profilePolicy(ownerSub, opts.templates, { mode: 'inspect' })
     return { override, effective }
-  })
+  }
+  app.get<{ Params: { user: string } }>('/users/:user/policy', req => accountPolicy(req.params.user))
 
   app.put<{
     Params: { user: string }
@@ -210,24 +204,24 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminPluginOpts): 
   }, async (req) => {
     const ownerSub = req.params.user
     const b = req.body
-    const override = await opts.governance!.upsertUserPolicy(ownerSub, {
+    const profileCode = b.profileCode === undefined ? undefined : b.profileCode?.trim() || null
+    if (opts.templates) {
+      const code = profileCode === undefined ? (await opts.governance!.getUserPolicy(ownerSub))?.profileCode : profileCode
+      try {
+        await opts.templates.profileForAccount(ownerSub, code ?? undefined, profileCode === undefined ? 'inspect' : undefined)
+      } catch (error) {
+        if (error instanceof InvalidBusinessTemplate) throw Object.assign(Error('invalid-profile'), { statusCode: 400 })
+        throw error
+      }
+    }
+    await opts.governance!.upsertUserPolicy(ownerSub, {
+      ...b,
       department: b.department !== undefined ? (b.department?.trim() || null) : undefined,
       tierCode: b.tierCode !== undefined ? (b.tierCode?.trim() || null) : undefined,
-      profileCode: b.profileCode !== undefined ? (b.profileCode?.trim() || null) : undefined,
-      idlePolicy: b.idlePolicy,
-      idlePauseSec: b.idlePauseSec,
-      pauseRetentionSec: b.pauseRetentionSec,
-      cpuMcpu: b.cpuMcpu,
-      memMb: b.memMb,
-      s3QuotaBytes: b.s3QuotaBytes,
-      maxSandboxes: b.maxSandboxes,
-      scheduleEnabled: b.scheduleEnabled,
-      warmStandbyEnabled: b.warmStandbyEnabled,
+      profileCode,
       remark: b.remark !== undefined ? (b.remark?.trim() || null) : undefined,
     }, actorOf(req.headers['x-admin-actor']))
-    const profile = opts.templates ? await opts.templates.profileForAccount(ownerSub).catch(() => undefined) : undefined
-    const effective = await opts.governance!.resolveEffectivePolicy(ownerSub, profile)
-    return { override, effective }
+    return accountPolicy(ownerSub)
   })
 
   app.delete<{ Params: { user: string } }>('/users/:user/policy', async (req) => {

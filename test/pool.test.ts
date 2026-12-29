@@ -232,6 +232,16 @@ describe('AccountSandboxPool', () => {
       assert.equal(first.handle.id, second.handle.id)
       assert.equal(created, 1)
 
+      // Even without a managed SandboxRun the local directory is the only live copy.
+      const normal = control.fingerprint
+      control.fingerprint = async handle => ({
+        ...await normal(handle), oversizedFiles: [{ path: 'large', size: 100 * 1024 * 1024 + 1 }],
+      })
+      await assert.rejects(pool.sleep('demo1'), /sandbox-backup-incomplete-large-files/)
+      assert.equal(destroyed, 0)
+      assert.equal(pool.getStatus('demo1').state, 'running')
+      control.fingerprint = normal
+
       // Sync failure MUST abort destroy.
       failExport = true
       await assert.rejects(() => pool.sleep('demo1', 'sleep'), /storage-export-boom/)

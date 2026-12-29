@@ -73,19 +73,25 @@ export class RevisionConflictError extends Error {
   }
 }
 
-export interface StorageBackend {
-  get(key: string): Promise<Buffer | null>
+export function checkManifestRevision(key: string, current: number, expected: number, next: number) {
+  if (current !== expected) throw new RevisionConflictError(`Expected revision ${expected} for ${key}, found ${current}`)
+  if (next !== expected + 1) throw new RevisionConflictError(`Next manifest revision must be ${expected + 1}, got ${next}`)
+}
+
+export abstract class StorageBackend {
+  abstract get(key: string): Promise<Buffer | null>
   matchesBlob?(ref: BlobRef): Promise<boolean>
-  getJson<T>(key: string): Promise<T | null>
+  async getJson<T>(key: string): Promise<T | null> {
+    const data = await this.get(key)
+    return data ? JSON.parse(data.toString('utf8')) as T : null
+  }
   /** Write bytes and verify SHA-256 by reading back from the backend. */
-  put(key: string, data: Buffer): Promise<BlobRef>
-  putJson(key: string, value: unknown): Promise<BlobRef>
+  abstract put(key: string, data: Buffer): Promise<BlobRef>
+  putJson(key: string, value: unknown): Promise<BlobRef> {
+    return this.put(key, Buffer.from(JSON.stringify(value)))
+  }
   /** Atomically advance a manifest JSON only when current revision equals expectedRevision. */
-  putManifestIfRevision(
-    manifestKey: string,
-    manifest: UserManifest,
-    expectedRevision: number,
-  ): Promise<BlobRef>
-  delete(key: string): Promise<void>
-  list(prefix: string): Promise<string[]>
+  abstract putManifestIfRevision(manifestKey: string, manifest: UserManifest, expectedRevision: number): Promise<BlobRef>
+  abstract delete(key: string): Promise<void>
+  abstract list(prefix: string): Promise<string[]>
 }

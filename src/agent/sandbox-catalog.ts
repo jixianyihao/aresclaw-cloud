@@ -28,6 +28,14 @@ const selectSandboxes = `
          s.created_at, s.updated_at, u.department, u.tier_code
     FROM sandboxes s LEFT JOIN user_policies u ON u.owner_sub=s.owner_sub`
 
+// Only live catalog rows consume a sandbox slot. All retained bytes count towards storage.
+const usageRows = `
+  SELECT owner_sub, 1 AS boxes, session_count, artifact_count, s3_bytes, sessions_s3_bytes, artifacts_s3_bytes FROM sandboxes
+  UNION ALL
+  SELECT owner_sub, 0, session_count, artifact_count, s3_bytes, sessions_s3_bytes, artifacts_s3_bytes FROM ac_retained_archives
+  UNION ALL
+  SELECT record_key, 0, 0, artifact_count, 0, 0, artifacts_s3_bytes FROM ac_migration_archive WHERE source='account'`
+
 export class SandboxCatalog {
   constructor(
     private readonly db: Database,
@@ -138,12 +146,11 @@ export class SandboxCatalog {
     return records.map(mapUserSandbox)
   }
 
-  async legacyArtifactBytes(owner: string) {
+  async storageUsage(owner: string) {
     await this.ensureSchema()
-    const [row] = await this.db.rows(
-      "SELECT artifacts_s3_bytes FROM ac_migration_archive WHERE source='account' AND record_key=?", owner,
-    )
-    return asNum(row?.artifacts_s3_bytes)
+    const [row] = await this.db.rows(`SELECT SUM(s3_bytes) AS files, SUM(sessions_s3_bytes) AS sessions,
+      SUM(artifacts_s3_bytes) AS artifacts FROM (${usageRows}) usage_rows WHERE owner_sub=?`, owner)
+    return { filesBytes: asNum(row?.files), sessionsBytes: asNum(row?.sessions), artifactsBytes: asNum(row?.artifacts) }
   }
 
   async listSandboxes(filter: CatalogFilter = {}) {
@@ -168,15 +175,8 @@ export class SandboxCatalog {
     const byState: Record<string, number> = {}
     for (const row of stateRows) byState[String(row.sandbox_state)] = asNum(row.cnt)
 
-    // Pre-migration artifact counters have no sandbox attribution. Count them once per user.
     const [agg] = await this.db.rows(`
-      WITH usage_rows AS (
-        SELECT owner_sub, 1 AS boxes, session_count, artifact_count, s3_bytes,
-               sessions_s3_bytes, artifacts_s3_bytes FROM sandboxes
-        UNION ALL
-        SELECT record_key, 0, 0, artifact_count, 0, 0, artifacts_s3_bytes
-          FROM ac_migration_archive WHERE source='account'
-      ), totals AS (
+      WITH usage_rows AS (${usageRows}), totals AS (
         SELECT owner_sub, SUM(boxes) AS boxes, SUM(session_count) AS sessions, SUM(artifact_count) AS artifacts,
                SUM(s3_bytes) AS files_bytes, SUM(sessions_s3_bytes) AS sessions_bytes,
                SUM(artifacts_s3_bytes) AS artifacts_bytes

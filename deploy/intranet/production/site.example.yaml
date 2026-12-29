@@ -9,7 +9,7 @@ sandboxDomain: sandbox.example.invalid
 publicHost: aresclaw.example.invalid
 # 可选，各沙盒的独立子域名后缀（例如 ws.aresclaw.example.invalid）。留空时使用 /w/{sandbox_id}/ 路径路由。
 workspaceDomain: ""
-# 可选，跨子域共享会话的根域（例如 .aresclaw.example.invalid）；仅在开启 workspaceDomain 时填写。
+# 启用 workspaceDomain 时必填，需同时覆盖门户与沙盒（例如 .aresclaw.example.invalid）。
 cookieDomain: ""
 resticHost: restic.example.invalid
 ingressClass: nginx-internal

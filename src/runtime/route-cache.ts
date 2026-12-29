@@ -1,5 +1,5 @@
 import { openInstanceSecret } from './instance-compat.js'
-import { createHash } from 'node:crypto'
+import { hash } from 'node:crypto'
 import type { Sandboxes } from '../agent/sandboxes.js'
 import type { SecretBox } from '../auth/seal.js'
 import type { WebGrant } from '../auth/web-oauth.js'
@@ -7,10 +7,6 @@ import { authenticateDsh } from '../proxy/dsh-client.js'
 import type { GatewayCache } from '../storage/redis.js'
 import { routeToHandle, type ActiveEntry, type CachedRunningRoute } from './pool-types.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
-
-function sha256(buf: Buffer): string {
-  return createHash('sha256').update(buf).digest('hex')
-}
 
 export interface RouteCoordinatorDeps {
   entries: Map<string, ActiveEntry>
@@ -63,28 +59,31 @@ export class SandboxRouteCoordinator {
     return rec && rec.cubeSandboxId === cubeSandboxId ? rec.cookie : undefined
   }
 
+  private async cacheRoute(sandboxId: string, route: CachedRunningRoute) {
+    const { cache, sealBox } = this.deps
+    if (cache && sealBox) await cache.setRoute(sandboxId, sealBox.seal(JSON.stringify(route), 'route:v2:' + sandboxId), 30)
+    return route
+  }
+
+  private routeFields(sandboxId: string, handle: SandboxHandle, launchPath: string) {
+    const { id, user, provider, cubeSandboxId, serviceUrl, serviceToken, workDir, dshHome, createdAt } = handle
+    return {
+      id, user, provider, cubeSandboxId, serviceUrl, serviceToken, workDir, dshHome, createdAt, launchPath,
+      ...(sandboxId !== user ? { sandboxId } : {}),
+      ...(handle.meta?.cubeTemplate ? { template: String(handle.meta.cubeTemplate) } : {}),
+    }
+  }
+
   async publishRouteCache(sandboxId: string, entry: ActiveEntry, launchPath?: string): Promise<void> {
     const path = launchPath ?? entry.launchPath
     if (!this.deps.cache || !this.deps.sealBox || entry.state !== 'running' || !path) return
-    const route: CachedRunningRoute = {
-      id: entry.handle.id,
-      user: entry.handle.user,
-      ...(sandboxId !== entry.handle.user ? { sandboxId } : {}),
-      ...(entry.handle.profileCode ? { profileCode: entry.handle.profileCode } : {}),
-      ...(entry.handle.profilePersist !== undefined ? { profilePersist: entry.handle.profilePersist } : {}),
-      provider: entry.handle.provider,
-      ...(entry.handle.cubeSandboxId ? { cubeSandboxId: entry.handle.cubeSandboxId } : {}),
-      serviceUrl: entry.handle.serviceUrl,
-      serviceToken: entry.handle.serviceToken,
-      workDir: entry.handle.workDir,
-      dshHome: entry.handle.dshHome,
-      createdAt: entry.handle.createdAt,
-      ...(entry.handle.meta?.cubeTemplate ? { template: String(entry.handle.meta.cubeTemplate) } : {}),
-      launchPath: path,
-      ...(entry.run ? { leaseEpoch: entry.run.row.leaseEpoch } : {}),
+    await this.cacheRoute(sandboxId, {
+      ...this.routeFields(sandboxId, entry.handle, path),
+      profileCode: entry.handle.profileCode,
+      profilePersist: entry.handle.profilePersist,
+      leaseEpoch: entry.run?.row.leaseEpoch,
       ...(!entry.oauthOnly && entry.dshCookie ? { dshCookie: entry.dshCookie } : {}),
-    }
-    await this.deps.cache.setRoute(sandboxId, this.deps.sealBox.seal(JSON.stringify(route), 'route:v2:' + sandboxId), 30)
+    })
   }
 
   async readCachedRoute(sandboxId: string, expectedUser?: string): Promise<CachedRunningRoute | null> {
@@ -110,55 +109,15 @@ export class SandboxRouteCoordinator {
     const cached = await this.readCachedRoute(sandboxId, user)
     if (cached) return cached
 
-    if (this.deps.sandboxes) {
-      const row = await this.deps.sandboxes.get(sandboxId)
-      if (!row || row.ownerSub !== user || row.state !== 'running' || !row.cubeSandboxId) return null
-      const resolved = await this.deps.runtime.resolveRunning?.(sandboxId, user)
-      if (!resolved || resolved.handle.id !== row.cubeSandboxId) return null
-      const dshCookie = this.openCookie(row.dshCookieEnc, sandboxId, row.cubeSandboxId)
-      const route: CachedRunningRoute = {
-        id: resolved.handle.id,
-        user,
-        ...(sandboxId !== user ? { sandboxId } : {}),
-        profileCode: row.profileCode,
-        provider: resolved.handle.provider,
-        ...(resolved.handle.cubeSandboxId ? { cubeSandboxId: resolved.handle.cubeSandboxId } : {}),
-        serviceUrl: resolved.handle.serviceUrl,
-        serviceToken: resolved.handle.serviceToken,
-        workDir: resolved.handle.workDir,
-        dshHome: resolved.handle.dshHome,
-        createdAt: resolved.handle.createdAt,
-        ...(resolved.handle.meta?.cubeTemplate ? { template: String(resolved.handle.meta.cubeTemplate) } : {}),
-        launchPath: resolved.launchPath,
-        leaseEpoch: row.leaseEpoch,
-        ...(dshCookie ? { dshCookie } : {}),
-      }
-      if (this.deps.cache && this.deps.sealBox) {
-        await this.deps.cache.setRoute(sandboxId, this.deps.sealBox.seal(JSON.stringify(route), 'route:v2:' + sandboxId), 30)
-      }
-      return route
-    }
-
+    const row = await this.deps.sandboxes?.get(sandboxId)
+    if (this.deps.sandboxes && (!row || row.ownerSub !== user || row.state !== 'running' || !row.cubeSandboxId)) return null
     const resolved = await this.deps.runtime.resolveRunning?.(sandboxId, user)
-    if (!resolved) return null
-    const route: CachedRunningRoute = {
-      id: resolved.handle.id,
-      user,
-      ...(sandboxId !== user ? { sandboxId } : {}),
-      provider: resolved.handle.provider,
-      ...(resolved.handle.cubeSandboxId ? { cubeSandboxId: resolved.handle.cubeSandboxId } : {}),
-      serviceUrl: resolved.handle.serviceUrl,
-      serviceToken: resolved.handle.serviceToken,
-      workDir: resolved.handle.workDir,
-      dshHome: resolved.handle.dshHome,
-      createdAt: resolved.handle.createdAt,
-      ...(resolved.handle.meta?.cubeTemplate ? { template: String(resolved.handle.meta.cubeTemplate) } : {}),
-      launchPath: resolved.launchPath,
-    }
-    if (this.deps.cache && this.deps.sealBox) {
-      await this.deps.cache.setRoute(sandboxId, this.deps.sealBox.seal(JSON.stringify(route), 'route:v2:' + sandboxId), 30)
-    }
-    return route
+    if (!resolved || resolved.handle.user !== user || (row && resolved.handle.id !== row.cubeSandboxId)) return null
+    const route = this.routeFields(sandboxId, resolved.handle, resolved.launchPath)
+    return this.cacheRoute(sandboxId, row ? {
+      ...route, profileCode: row.profileCode, leaseEpoch: row.leaseEpoch,
+      dshCookie: this.openCookie(row.dshCookieEnc, sandboxId, route.id),
+    } : route)
   }
 
   getActive(user: string, grant?: WebGrant, sandboxId = user): { handle: SandboxHandle; dshCookie: string } | null {
@@ -168,33 +127,29 @@ export class SandboxRouteCoordinator {
     return dshCookie ? { handle: entry.handle, dshCookie } : null
   }
 
+  async validateLocalRunning(entry: ActiveEntry) {
+    if (!this.deps.sandboxes) return true
+    const { handle, sandboxId } = entry
+    const row = await this.deps.sandboxes.get(sandboxId)
+    if (row?.ownerSub === handle.user && row.state === 'running' && row.cubeSandboxId === handle.id) return true
+    this.deps.detachLocalEntry(sandboxId, entry)
+    return false
+  }
+
   async resolveActive(user: string, grant?: WebGrant, sandboxId = user): Promise<{ handle: SandboxHandle; dshCookie: string } | null> {
+    if (grant && grant.user !== user) return null
     const local = this.deps.entries.get(sandboxId)
-    if (local && local.state === 'running' && local.handle.user === user) {
-      if (this.deps.cache || this.deps.sandboxes) {
-        const cached = await this.readCachedRoute(sandboxId, user)
-        if (cached) {
-          if (cached.id !== local.handle.id) {
-            this.deps.detachLocalEntry(sandboxId, local)
-          } else {
-            const dshCookie = grant ? local.webCookies.get(grant) : local.dshCookie
-            return dshCookie ? { handle: local.handle, dshCookie } : null
-          }
-        } else if (this.deps.sandboxes) {
-          const row = await this.deps.sandboxes.get(sandboxId)
-          if (!row || row.ownerSub !== user || row.state !== 'running' || row.cubeSandboxId !== local.handle.id) {
-            this.deps.detachLocalEntry(sandboxId, local)
-            return null
-          }
-          const dshCookie = grant ? local.webCookies.get(grant) : local.dshCookie
-          return dshCookie ? { handle: local.handle, dshCookie } : null
-        } else {
-          const dshCookie = grant ? local.webCookies.get(grant) : local.dshCookie
-          return dshCookie ? { handle: local.handle, dshCookie } : null
-        }
+    if (local?.state === 'running' && local.handle.user === user) {
+      const cached = await this.readCachedRoute(sandboxId, user)
+      if (!cached && !this.deps.sandboxes) return this.getActive(user, grant, sandboxId)
+      if (!cached && !await this.validateLocalRunning(local)) return null
+      if (cached && cached.id !== local.handle.id) {
+        this.deps.detachLocalEntry(sandboxId, local)
       } else {
-        const dshCookie = grant ? local.webCookies.get(grant) : local.dshCookie
-        return dshCookie ? { handle: local.handle, dshCookie } : null
+        const active = this.getActive(user, grant, sandboxId)
+        const launchPath = cached?.launchPath ?? local.launchPath
+        if (active || !grant || !launchPath || this.deps.entries.get(sandboxId) !== local) return active
+        return this.resolveWebRoute(grant, sandboxId, local.handle, launchPath)
       }
     }
 
@@ -202,45 +157,35 @@ export class SandboxRouteCoordinator {
     if (!route) return null
     const handle = routeToHandle(route, this.deps.clock())
 
-    if (grant) {
-      const existing = this.getStatelessWebCookie(grant, sandboxId)
-      if (existing && existing.cubeSandboxId === route.id) {
-        if (existing.rejected || !existing.cookie) return null
-        return { handle, dshCookie: existing.cookie }
-      }
-      const token = await grant.accessToken()
-      const key = `oauth:${sandboxId}:${route.id}:${sha256(Buffer.from(token)).slice(0, 16)}`
-      const dshCookie = await this.coalesceHandshake(key, () => authenticateDsh(handle, route.launchPath, token))
-      this.setStatelessWebCookie(grant, sandboxId, { cubeSandboxId: route.id, cookie: dshCookie })
-      return { handle, dshCookie }
-    }
+    if (grant) return this.resolveWebRoute(grant, sandboxId, handle, route.launchPath)
 
     if (route.dshCookie) return { handle, dshCookie: route.dshCookie }
     const existing = this.statelessCookies.get(sandboxId)
     if (existing && existing.cubeSandboxId === route.id) return { handle, dshCookie: existing.cookie }
     const dshCookie = await this.coalesceHandshake(`pwd:${sandboxId}:${route.id}`, () => authenticateDsh(handle, route.launchPath))
     this.statelessCookies.set(sandboxId, { cubeSandboxId: route.id, cookie: dshCookie })
-    if (this.deps.cache && this.deps.sealBox) {
-      const updated: CachedRunningRoute = { ...route, dshCookie }
-      await this.deps.cache.setRoute(sandboxId, this.deps.sealBox.seal(JSON.stringify(updated), 'route:v2:' + sandboxId), 30)
+    await this.cacheRoute(sandboxId, { ...route, dshCookie })
+    return { handle, dshCookie }
+  }
+
+  private async resolveWebRoute(grant: WebGrant, sandboxId: string, handle: SandboxHandle, launchPath: string) {
+    const existing = this.getStatelessWebCookie(grant, sandboxId)
+    if (existing?.cubeSandboxId === handle.id) {
+      if (existing.rejected || !existing.cookie) return null
+      return { handle, dshCookie: existing.cookie }
     }
+    const token = await grant.accessToken()
+    const key = `oauth:${sandboxId}:${handle.id}:${hash('sha256', token).slice(0, 16)}`
+    const dshCookie = await this.coalesceHandshake(key, () => authenticateDsh(handle, launchPath, token))
+    this.setStatelessWebCookie(grant, sandboxId, { cubeSandboxId: handle.id, cookie: dshCookie })
     return { handle, dshCookie }
   }
 
   async rebindRunning(user: string, grant?: WebGrant, sandboxId = user): Promise<{ handle: SandboxHandle; dshCookie: string } | null> {
     if (grant && grant.user !== user) throw Error('OAuth account mismatch')
     const local = this.deps.entries.get(sandboxId)
-    if (local && local.state === 'running' && local.handle.user === user) {
-      if (this.deps.sandboxes) {
-        const row = await this.deps.sandboxes.get(sandboxId)
-        if (!row || row.ownerSub !== user || row.state !== 'running' || row.cubeSandboxId !== local.handle.id) {
-          this.deps.detachLocalEntry(sandboxId, local)
-        } else {
-          return this.deps.withUserLock(sandboxId, () => this.bindDsh(local, grant))
-        }
-      } else {
-        return this.deps.withUserLock(sandboxId, () => this.bindDsh(local, grant))
-      }
+    if (local?.state === 'running' && local.handle.user === user && await this.validateLocalRunning(local)) {
+      return this.deps.withUserLock(sandboxId, () => this.bindDsh(local, grant))
     }
     const route = await this.loadRunningRoute(user, sandboxId)
     if (!route) return null
@@ -249,9 +194,7 @@ export class SandboxRouteCoordinator {
     if (grant) this.setStatelessWebCookie(grant, sandboxId, { cubeSandboxId: route.id, cookie: dshCookie })
     else {
       this.statelessCookies.set(sandboxId, { cubeSandboxId: route.id, cookie: dshCookie })
-      if (this.deps.cache && this.deps.sealBox) {
-        await this.deps.cache.setRoute(sandboxId, this.deps.sealBox.seal(JSON.stringify({ ...route, dshCookie }), 'route:v2:' + sandboxId), 30)
-      }
+      await this.cacheRoute(sandboxId, { ...route, dshCookie })
     }
     return { handle, dshCookie }
   }

@@ -75,6 +75,7 @@ export class AresClaw {
   constructor(
     private readonly origin: string,
     private readonly token: string,
+    private readonly sessionTimeoutMs = 180_000,
   ) {
     const u = new URL(origin)
     if (
@@ -93,7 +94,7 @@ export class AresClaw {
     const response = await fetch(new URL('/v1/' + path, this.origin), {
       method,
       redirect: 'error',
-      signal: stream ? signal : AbortSignal.timeout(30000),
+      signal: stream ? signal : AbortSignal.timeout(path.startsWith('agent/sessions') ? this.sessionTimeoutMs : 30_000),
       headers: {
         authorization: 'Bearer ' + this.token,
         ...(stream ? { accept: 'text/event-stream' } : {}),
@@ -113,8 +114,8 @@ export class AresClaw {
         : await response.json()
     ) as T
   }
-  createSession(sandboxId?: string) {
-    return this.call<SessionRef>('agent/sessions', 'POST', { sandbox_id: sandboxId })
+  createSession(sandboxId?: string, key?: string) {
+    return this.call<SessionRef>('agent/sessions', 'POST', { sandbox_id: sandboxId }, key)
   }
   listSessions(sandboxId?: string) {
     return this.call<{ sandbox_id: string; items: SessionSummary[] }>('agent/sessions' + sessionQuery(sandboxId))

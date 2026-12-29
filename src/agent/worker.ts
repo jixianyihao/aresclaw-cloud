@@ -86,6 +86,7 @@ export class AgentWorker {
   private scanning?: Promise<void>
   private readonly inFlight = new Set<Promise<unknown>>()
   private closing = false
+  private drainUntil = Infinity
   constructor(readonly opts: WorkerOptions) {}
 
   start(interval = 1000) {
@@ -103,10 +104,12 @@ export class AgentWorker {
     return this.scanning
   }
 
-  async close() {
+  async close(graceMs = 30_000) {
     this.closing = true
+    this.drainUntil = Math.min(this.drainUntil, Date.now() + graceMs)
     clearInterval(this.timer)
-    await this.scanning
+    // A failed scan must not interrupt draining claims that it already started.
+    await this.scanning?.catch(() => console.error('AGENT_FINAL_SCAN_FAILED'))
     await Promise.allSettled(this.inFlight)
   }
 
@@ -152,14 +155,13 @@ export class AgentWorker {
     const { db } = this.opts.tasks
     // A timed-out attempt can be reclaimed in the same gateway process.
     const worker = randomUUID()
-    const owned = await db.rows(
+    const [owned] = await db.rows<Run>(
       `UPDATE ac_runs SET worker=?,state='starting',updated_ms=db_now_ms()
-       WHERE id=? AND state='queued' RETURNING id`,
+       WHERE id=? AND state='queued' AND updated_ms<=db_now_ms() RETURNING *`,
       worker,
       row.id,
     )
-    if (!owned.length) return
-    await this.executeRun(row, worker)
+    if (owned) await this.executeRun(owned, worker)
   }
 
   private async executeRun(row: Run, worker: string, feed?: RunFeed) {
@@ -168,6 +170,8 @@ export class AgentWorker {
     let follow: Awaited<ReturnType<typeof followSession>>
     const input = readPayload(row.payload)
     const user = account(row.owner)
+    // A personal session survives a handoff. A batch session belongs to its disposable VM.
+    let personalSession = input.mode === 'personal' ? input.sessionId ?? row.session_id : null
     let dispatched = false
     let complete = false
     const heartbeat = setInterval(() => {
@@ -176,7 +180,9 @@ export class AgentWorker {
         .catch(() => console.error('RUN_HEARTBEAT_LOST', row.id))
     }, 15000)
     const execute = async (active: Active, runtime: SandboxRuntime, checkBatch?: () => void) => {
-      const sessionId = input.sessionId ?? (await createDshSession(active))
+      if (this.closing) throw new OwnerBusy()
+      const sessionId = personalSession ?? input.sessionId ?? (await createDshSession(active))
+      if (input.mode === 'personal') personalSession = sessionId
       const state = await rpc<SessionState>(active, 'session/state', { sessionId })
       if (state.running || state.queue?.length || state.pendingInput.length)
         throw new ApiError(409, 'session-busy')
@@ -189,6 +195,8 @@ export class AgentWorker {
         worker,
       )
       if (!claimed.length) throw new ApiError(409, 'cancelled')
+      // Shutdown may have started while the claim was being written.
+      if (this.closing) throw new OwnerBusy()
       checkBatch?.()
       feed?.emit('session.ready', {
         session_id: sessionId,
@@ -203,7 +211,7 @@ export class AgentWorker {
       })
       if (!sent.accepted) throw new ApiError(422, 'dsh-not-accepted')
       const deadline = Date.now() + this.opts.maxRunMs
-      while (Date.now() < deadline && !this.closing) {
+      while (Date.now() < Math.min(deadline, this.drainUntil)) {
         checkBatch?.()
         const current = await tasks.get(row.owner, row.id)
         if (current.state === 'cancelling' && input.mode === 'batch') {
@@ -231,13 +239,17 @@ export class AgentWorker {
         }
         if (status.reason === 'input-required') {
           if (input.mode === 'batch') throw new ApiError(422, 'requires-human-input')
-          if (current.state !== 'waiting') feed?.emit('run.waiting', { session_id: sessionId })
-          await db.rows(
-            `UPDATE ac_runs SET state='waiting' WHERE id=? AND worker=? AND state='running'`,
-            row.id,
-            worker,
+          const changed = await db.rows(
+            `UPDATE ac_runs SET state='waiting',updated_ms=db_now_ms()
+             WHERE id=? AND worker=? AND state='running' RETURNING id`, row.id, worker,
           )
+          if (changed.length) feed?.emit('run.waiting', { session_id: sessionId })
           await wait(1000)
+        } else if (current.state === 'waiting' && status.state.running && !status.state.pendingInput?.length) {
+          await db.rows(
+            `UPDATE ac_runs SET state='running',updated_ms=db_now_ms()
+             WHERE id=? AND worker=? AND state='waiting'`, row.id, worker,
+          )
         }
       }
       throw new Error('result-unconfirmed')
@@ -245,6 +257,7 @@ export class AgentWorker {
     try {
       if (user === undefined || (input.mode === 'personal' && !user))
         throw new ApiError(403, 'authorization-revoked')
+      if (this.closing) throw new OwnerBusy()
       const result =
         input.mode === 'personal' && user
           ? await pool.use(user, (active) => execute(active, this.opts.runtime), !row.schedule_id, input.sandboxId)
@@ -261,10 +274,12 @@ export class AgentWorker {
         worker,
       )
     } catch (err) {
-      if (!feed && !dispatched && err instanceof OwnerBusy) {
+      if (!dispatched && err instanceof OwnerBusy && (!feed || this.closing)) {
         await db.rows(
-          `UPDATE ac_runs SET worker=NULL,updated_ms=db_now_ms()+1500,
-          state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'queued' END WHERE id=? AND worker=?`,
+          `UPDATE ac_runs SET worker=NULL,session_id=?,updated_ms=db_now_ms()+1500,
+          state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'queued' END
+          WHERE id=? AND worker=? AND state IN ('starting','running','cancelling')`,
+          personalSession,
           row.id,
           worker,
         )
@@ -376,6 +391,10 @@ export class AgentWorker {
         })
         // If deletion is uncertain, retain the charge until its TTL expires.
         await reservation?.release(reason)
+      } catch (error) {
+        // Preserve the original failure (including a pre-dispatch handoff).
+        if (reason === 'completed') throw error
+        console.error('BATCH_CLEANUP_UNCONFIRMED', row.id)
       } finally {
         this.opts.revoke?.(handle.id)
       }

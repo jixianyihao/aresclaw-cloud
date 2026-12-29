@@ -59,6 +59,10 @@ export interface SandboxSummaryView {
   userPolicyMutable: boolean
 }
 
+export type SleepCommand =
+  | { id: string; action: 'pause' | 'destroy' | 'expire' | 'turn' }
+  | { id: string; action: 'idle'; epoch: number }
+
 export interface ActiveEntry {
   sandboxId: string
   run?: SandboxRun
@@ -67,7 +71,7 @@ export interface ActiveEntry {
   liveHandoff?: boolean
   oauthOnly?: boolean
   launchPath?: string
-  pendingDestroy?: { manifest: UserManifest | null }
+  pendingDestroy?: { manifest: UserManifest | null; holder?: string }
   paused?: { manifest: UserManifest; checkedAt: number; durable?: boolean }
   protectUntil: number
   runningSince: number
@@ -170,7 +174,7 @@ export interface AccountPoolOptions {
   runtime: SandboxRuntime
   storage: StorageBackend
   getUserSessionState: (user: string) => { activeCount: number; lastActiveAt: number }
-  activeGrant?: (user: string) => WebGrant | undefined
+  activeGrant?: (user: string) => Promise<WebGrant | undefined>
   idleTimeoutMs: number
   syncIntervalMs: number
   renewIntervalMs: number

@@ -21,6 +21,10 @@ export interface UserSession {
   oauth?: WebGrant
 }
 
+export class OAuthStateUnavailable extends Error {
+  constructor() { super('oauth-state-unavailable') }
+}
+
 interface FailureWindow {
   count: number
   resetAt: number
@@ -30,6 +34,7 @@ export class SessionStore {
   private sessions = new Map<string, UserSession>()
   private passwords?: PasswordSessionDb
   private oauth?: WebOAuth
+  private readonly dshGrants = new WeakMap<WebGrant, WebGrant>()
   private sharedDb?: Database
   private cache?: GatewayCache
   private readonly revoked = new Map<string, number>()
@@ -215,7 +220,8 @@ export class SessionStore {
   private async isOAuthRevoked(hash: string): Promise<boolean> {
     if (this.revoked.has(hash)) return true
     if (this.cache) {
-      const hit = await this.cache.getString('oauth:revoked:' + hash)
+      const hit = await this.cache.getString('oauth:revoked:' + hash, this.sharedDb ? undefined : 'throw')
+        .catch(() => { throw new OAuthStateUnavailable() })
       if (hit === '1') return true
     }
     if (this.sharedDb) {
@@ -223,7 +229,7 @@ export class SessionStore {
         "SELECT expires_ms FROM ac_oauth_state WHERE token_hash=? AND kind='revoked' AND expires_ms>?",
         'rev:' + hash,
         this.clock(),
-      ).catch(() => [])
+      ).catch(() => { throw new OAuthStateUnavailable() })
       if (rows.length > 0) return true
     }
     return false
@@ -258,32 +264,35 @@ export class SessionStore {
     }
   }
 
-  private async tryAcquireOAuthRefreshLock(lockKey: string, holder: string): Promise<boolean> {
-    if (this.cache) return this.cache.tryAcquireLock('oauth-refresh:' + lockKey, holder, 10_000)
-    if (this.sharedDb) {
-      const now = this.clock()
-      const rows = await this.sharedDb.rows(
-        `INSERT INTO ac_oauth_state(token_hash,kind,payload,expires_ms) VALUES(?,'lock',?,?)
-         ON CONFLICT(token_hash) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms
-         WHERE ac_oauth_state.expires_ms<=? RETURNING token_hash`,
-        'lock:' + lockKey,
-        holder,
-        now + 10_000,
-        now,
-      ).catch(() => [])
-      return rows.length > 0
+  private async acquireOAuthRefreshLock(hash: string): Promise<'busy' | 'unavailable' | (() => Promise<void>)> {
+    const holder = randomBytes(12).toString('hex')
+    const key = 'oauth-refresh:' + hash
+    const cache = this.cache
+    const redis = await cache?.tryAcquireLock(key, holder, 10_000, 'throw').catch(() => null)
+    if (redis === false) return 'busy'
+    const releaseRedis = async () => {
+      if (redis) await cache?.releaseLock(key, holder)
     }
-    return true
-  }
+    const db = this.sharedDb
+    if (!db) return redis ? releaseRedis : 'unavailable'
 
-  private async releaseOAuthRefreshLock(lockKey: string, holder: string): Promise<void> {
-    if (this.cache) await this.cache.releaseLock('oauth-refresh:' + lockKey, holder)
-    if (this.sharedDb) {
-      await this.sharedDb.rows(
+    // Even a healthy replica must contend with peers that have lost Redis.
+    const rows = await db.rows(
+      `INSERT INTO ac_oauth_state(token_hash,kind,payload,expires_ms) VALUES(?,'lock',?,db_now_ms()+10000)
+       ON CONFLICT(token_hash) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms
+       WHERE ac_oauth_state.expires_ms<=db_now_ms() RETURNING token_hash`,
+      'lock:' + hash, holder,
+    ).catch(() => null)
+    if (!rows?.length) {
+      await releaseRedis()
+      return rows ? 'busy' : 'unavailable'
+    }
+    return async () => {
+      await db.rows(
         "DELETE FROM ac_oauth_state WHERE token_hash=? AND kind='lock' AND payload=?",
-        'lock:' + lockKey,
-        holder,
-      ).catch(() => {})
+        'lock:' + hash, holder,
+      ).catch(() => {}) // The lease also expires if the database disconnects.
+      await releaseRedis()
     }
   }
 
@@ -291,52 +300,91 @@ export class SessionStore {
     return readUniqueCookie(req, this.cookieName)
   }
 
-  async refreshOAuth(session: UserSession, req: IncomingMessage, res: ServerResponse) {
+  private async refreshSharedOAuth(session: UserSession, grant: WebGrant, oauth: WebOAuth): Promise<boolean> {
+    const hash = digestToken(session.token)
+    const revision = oauth.grantRevision(grant)
+    const rotKey = `rot:${hash}:${revision}`
+    const reuse = async () => {
+      if (oauth.grantRevision(grant) > revision) return true
+      const sealed = await this.readRotatedOAuth(rotKey)
+      return !!sealed && oauth.applySealedSession(session, sealed, this.clock(), this.ttlMs)
+    }
+    if (await reuse()) return true
+    const release = await this.acquireOAuthRefreshLock(hash)
+    if (release === 'unavailable') return false
+    if (release === 'busy') {
+      const deadline = Date.now() + 8_000
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25))
+        if (await reuse()) return true
+      }
+      return false
+    }
+    try {
+      if (!await reuse()) {
+        await grant.accessToken()
+        await this.writeRotatedOAuth(rotKey, oauth.sealSession(session))
+      }
+      return true
+    } finally {
+      await release()
+    }
+  }
+
+  // Keep a stable identity for the DSH cookie cache. Long-running launches and
+  // background handshakes share the same refresh lock as the HTTP entry point.
+  dshGrant(session: UserSession): WebGrant | undefined {
     const grant = session.oauth
-    if (!grant || !this.oauth) return
+    const oauth = this.oauth
+    if (!grant || !oauth) return grant
+    let managed = this.dshGrants.get(grant)
+    if (!managed) {
+      managed = {
+        user: grant.user,
+        expired: () => grant.expired(),
+        accessToken: async () => {
+          if (this.getByToken(session.token) !== session) throw Error('OAuth session expired')
+          if (grant.expired() && (this.cache || this.sharedDb)) {
+            if (await this.isOAuthRevoked(digestToken(session.token))) throw Error('OAuth session revoked')
+            if (!await this.refreshSharedOAuth(session, grant, oauth) || grant.expired()) throw Error('oauth-refresh-busy')
+          }
+          return grant.accessToken()
+        },
+      }
+      this.dshGrants.set(grant, managed)
+    }
+    return managed
+  }
+
+  async refreshOAuth(session: UserSession, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+    const grant = session.oauth
+    if (!grant || !this.oauth) return true
     if (grant.expired()) {
       if (this.cache || this.sharedDb) {
-        const hash = digestToken(session.token)
-        const rev = this.oauth.grantRevision(grant)
-        const rotKey = `rot:${hash}:${rev}`
-        const existing = await this.readRotatedOAuth(rotKey)
-        if (existing && this.oauth.applySealedSession(session, existing, this.clock(), this.ttlMs)) {
-          // Already refreshed by a peer replica.
-        } else {
-          const holder = randomBytes(12).toString('hex')
-          const acquired = await this.tryAcquireOAuthRefreshLock(hash, holder)
-          if (acquired) {
-            try {
-              const again = await this.readRotatedOAuth(rotKey)
-              if (!again || !this.oauth.applySealedSession(session, again, this.clock(), this.ttlMs)) {
-                await grant.accessToken()
-                await this.writeRotatedOAuth(rotKey, this.oauth.sealSession(session))
-              }
-            } finally {
-              await this.releaseOAuthRefreshLock(hash, holder)
-            }
-          } else {
-            const deadline = Date.now() + 8_000
-            let applied = false
-            while (Date.now() < deadline) {
-              await new Promise((r) => setTimeout(r, 25))
-              const rotated = await this.readRotatedOAuth(rotKey)
-              if (rotated && this.oauth.applySealedSession(session, rotated, this.clock(), this.ttlMs)) {
-                applied = true
-                break
-              }
-            }
-            if (!applied) await grant.accessToken()
-          }
-        }
+        if (!await this.refreshSharedOAuth(session, grant, this.oauth)) return false
       } else {
         await grant.accessToken()
       }
     }
-    if (this.oauth.needsRenewal(req, grant)) {
-      // Include a rotated refresh token without extending the original login deadline.
-      res.setHeader('set-cookie', this.buildSetCookie(session.token))
+    await this.renewOAuthCookie(session, req, res)
+    return true
+  }
+
+  // A DSH handshake can rotate the token even if the enclosing operation later fails.
+  async withOAuthRenewal<T>(session: UserSession | undefined, req: IncomingMessage, res: ServerResponse,
+    action: (grant?: WebGrant) => Promise<T>): Promise<T> {
+    if (!session?.oauth) return action()
+    try {
+      return await action(this.dshGrant(session))
+    } finally {
+      if (!res.headersSent && !res.destroyed) await this.renewOAuthCookie(session, req, res)
     }
+  }
+
+  private async renewOAuthCookie(session: UserSession, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!session.oauth || !this.oauth?.needsRenewal(req, session.oauth)) return
+    if (await this.isOAuthRevoked(digestToken(session.token)) || this.getByToken(session.token) !== session) return
+    res.setHeader('set-cookie', this.buildSetCookie(session.token))
   }
 
   buildSetCookie(token: string): string {
@@ -371,18 +419,22 @@ export class SessionStore {
     if (this.passwords) await this.passwords.remove(hash)
     if (existing?.oauth || this.oauth) {
       const expiresAt = existing?.expiresAt ?? (this.clock() + this.ttlMs)
-      if (existing) this.forgetOAuth(existing)
-      else this.revoked.set(hash, expiresAt)
-      const ttlSec = Math.max(1, Math.ceil((expiresAt - this.clock()) / 1000))
-      if (this.cache) await this.cache.setString('oauth:revoked:' + hash, '1', ttlSec)
+      // Keep the local session retryable until the authoritative store confirms revocation.
       if (this.sharedDb) {
         await this.sharedDb.rows(
           `INSERT INTO ac_oauth_state(token_hash,kind,payload,expires_ms) VALUES(?,'revoked','1',?)
            ON CONFLICT(token_hash) DO UPDATE SET expires_ms=excluded.expires_ms`,
           'rev:' + hash,
           expiresAt,
-        ).catch(() => {})
+        ).catch(() => { throw new OAuthStateUnavailable() })
       }
+      if (this.cache) {
+        const ttlSec = Math.max(1, Math.ceil((expiresAt - this.clock()) / 1000))
+        const stored = await this.cache.setString('oauth:revoked:' + hash, '1', ttlSec)
+        if (!stored && !this.sharedDb) throw new OAuthStateUnavailable()
+      }
+      if (existing) this.forgetOAuth(existing)
+      else this.revoked.set(hash, expiresAt)
     } else {
       this.sessions.delete(hash)
     }
@@ -434,9 +486,14 @@ export class SessionStore {
     return [...users]
   }
 
-  activeGrant(user: string): WebGrant | undefined {
-    for (const session of this.sessions.values()) {
-      if (session.user === user && session.expiresAt > this.clock() && session.oauth) return session.oauth
+  async activeGrant(user: string): Promise<WebGrant | undefined> {
+    for (const [hash, session] of this.sessions) {
+      if (session.user !== user || session.expiresAt <= this.clock() || !session.oauth) continue
+      if (await this.isOAuthRevoked(hash)) {
+        this.forgetOAuth(session)
+        continue
+      }
+      if (this.sessions.get(hash) === session) return this.dshGrant(session)
     }
     return undefined
   }
@@ -448,15 +505,4 @@ export class SessionStore {
       if (s.expiresAt <= now || this.passwords?.valid(hash, s) === false) this.sessions.delete(hash)
     }
   }
-}
-
-export function isSameOriginAllowed(req: IncomingMessage, expectedOrigin: string): boolean {
-  const origin = req.headers.origin
-  if (origin && origin !== expectedOrigin) return false
-  const secFetchSite = req.headers['sec-fetch-site']
-  if (secFetchSite === 'cross-site') {
-    const isNavGet = req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate'
-    if (!isNavGet) return false
-  }
-  return true
 }

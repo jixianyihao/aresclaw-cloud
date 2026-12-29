@@ -111,12 +111,16 @@ function asRestoreMode(value: unknown, fallback: RestoreMode): RestoreMode {
   return value === 'on_demand' || value === 'inputs_only' ? value : fallback
 }
 
+export class InvalidBusinessTemplate extends Error {
+  constructor() { super('Business template is missing, invalid or disabled') }
+}
+
 function mapProfileRow(row: Record<string, unknown>, fallbackTemplate: string): SandboxProfile {
   const code = String(row.code)
   const base = BUILTIN_PROFILES[code] ?? BUILTIN_PROFILES.standard!
   const cubeTemplateId = String(row.cube_template_id || fallbackTemplate)
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(cubeTemplateId)) {
-    throw Error('Business template is missing, invalid or disabled')
+    throw new InvalidBusinessTemplate()
   }
   return {
     code,
@@ -160,32 +164,32 @@ export class BusinessTemplates {
     return { ...base, cubeTemplateId: this.fallback }
   }
 
-  async byCode(code: string): Promise<SandboxProfile> {
+  async byCode(code: string, mode?: 'inspect'): Promise<SandboxProfile> {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(code)) {
-      throw Error('Business template is missing, invalid or disabled')
+      throw new InvalidBusinessTemplate()
     }
     const rows = await this.db.rows<Record<string, unknown>>(
-      'SELECT * FROM business_templates WHERE enabled AND code=?',
+      'SELECT * FROM business_templates WHERE code=?' + (mode === 'inspect' ? '' : ' AND enabled'),
       code,
     )
     // Hidden templates are allowed for explicit assignments. Never read default_model or config as env.
     if (rows.length !== 1) {
-      throw Error('Business template is missing, invalid or disabled')
+      throw new InvalidBusinessTemplate()
     }
     return mapProfileRow(rows[0]!, this.fallback)
   }
 
-  async profileForAccount(account: string, explicitCode?: string): Promise<SandboxProfile> {
+  async profileForAccount(account: string, explicitCode?: string, mode?: 'inspect'): Promise<SandboxProfile> {
     const code = explicitCode || this.codes.get(account) || this.defaultCode
     if (!code) return this.defaultProfile('standard')
     try {
-      return await this.byCode(code)
+      return await this.byCode(code, mode)
     } catch (err) {
       // Allow known builtin profiles when business_templates has not been created (e.g. standalone SQLite dev DB).
       const msg = err instanceof Error ? err.message : String(err)
       if (/no such table|does not exist/i.test(msg)) {
         if (Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, code)) return this.defaultProfile(code)
-        throw Error('Business template is missing, invalid or disabled')
+        throw new InvalidBusinessTemplate()
       }
       throw err
     }
@@ -196,7 +200,7 @@ export class BusinessTemplates {
       const rows = await this.db.rows<Record<string, unknown>>(
         'SELECT * FROM business_templates WHERE enabled AND visible ORDER BY code ASC',
       )
-      if (rows.length > 0) return rows.map((row) => mapProfileRow(row, this.fallback))
+      return rows.map((row) => mapProfileRow(row, this.fallback))
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (!/no such table|does not exist/i.test(msg)) throw err

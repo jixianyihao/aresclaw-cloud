@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { hash } from 'node:crypto'
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -9,19 +9,16 @@ import {
 } from '@aws-sdk/client-s3'
 import type { S3Config } from '../config.js'
 import { allowedTransferEndpoint, signObject } from './presign-aws.js'
-import { RevisionConflictError, type BlobRef, type StorageBackend, type UserManifest } from './types.js'
+import { RevisionConflictError, StorageBackend, checkManifestRevision, type BlobRef, type UserManifest } from './types.js'
 
-function sha256(buf: Buffer): string {
-  return createHash('sha256').update(buf).digest('hex')
-}
-
-export class S3Storage implements StorageBackend {
+export class S3Storage extends StorageBackend {
   private readonly client: S3Client
   private readonly bucket: string
   private readonly prefix: string
   private readonly presignEndpoint?: string
 
   constructor(config: S3Config) {
+    super()
     this.bucket = config.bucket
     this.prefix = config.prefix
     this.presignEndpoint = process.env.ARES_S3_PRESIGN_ENDPOINT || config.endpoint
@@ -67,7 +64,7 @@ export class S3Storage implements StorageBackend {
       throw new Error('Unexpected uploaded archive length')
     }
     const data = Buffer.from(await obj.Body.transformToByteArray())
-    if (data.length !== ref.bytes || sha256(data) !== ref.sha256) throw new Error('Uploaded archive checksum mismatch')
+    if (data.length !== ref.bytes || hash('sha256', data) !== ref.sha256) throw new Error('Uploaded archive checksum mismatch')
     return { data, ref: { ...ref, etag: obj.ETag } }
   }
 
@@ -93,12 +90,16 @@ export class S3Storage implements StorageBackend {
   }
 
   async get(key: string): Promise<Buffer | null> {
+    return (await this.readObject(key))?.data ?? null
+  }
+
+  private async readObject(key: string) {
     try {
       const resp = await this.client.send(
         new GetObjectCommand({ Bucket: this.bucket, Key: this.fullKey(key) }),
       )
       if (!resp.Body) return null
-      return Buffer.from(await resp.Body.transformToByteArray())
+      return { data: Buffer.from(await resp.Body.transformToByteArray()), etag: resp.ETag }
     } catch (err) {
       const name = (err as { name?: string; $metadata?: { httpStatusCode?: number } }).name
       const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
@@ -107,13 +108,7 @@ export class S3Storage implements StorageBackend {
     }
   }
 
-  async getJson<T>(key: string): Promise<T | null> {
-    const buf = await this.get(key)
-    if (!buf) return null
-    return JSON.parse(buf.toString('utf8')) as T
-  }
-
-  async matchesBlob(ref: BlobRef): Promise<boolean> {
+  override async matchesBlob(ref: BlobRef): Promise<boolean> {
     if (!ref.etag) return false
     try {
       const obj = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: this.fullKey(ref.key) }))
@@ -126,7 +121,7 @@ export class S3Storage implements StorageBackend {
 
   async put(key: string, data: Buffer, artifactName?: string): Promise<BlobRef> {
     const fullKey = this.fullKey(key)
-    const expected = sha256(data)
+    const expected = hash('sha256', data)
     const result = await this.client.send(
       new PutObjectCommand({
         Bucket: this.bucket,
@@ -139,53 +134,20 @@ export class S3Storage implements StorageBackend {
       }),
     )
     const readBack = await this.get(key)
-    if (!readBack || sha256(readBack) !== expected) {
+    if (!readBack || hash('sha256', readBack) !== expected) {
       throw new Error(`S3 read-back SHA-256 verification failed for ${key}`)
     }
     return { key, sha256: expected, bytes: data.byteLength, etag: result.ETag }
   }
 
-  async putJson(key: string, value: unknown): Promise<BlobRef> {
-    return this.put(key, Buffer.from(JSON.stringify(value), 'utf8'))
-  }
-
-  async putManifestIfRevision(
-    manifestKey: string,
-    manifest: UserManifest,
-    expectedRevision: number,
-  ): Promise<BlobRef> {
-    // Write a versioned immutable manifest first, verify current revision matches, then attempt atomic swap via IfMatch when supported.
+  async putManifestIfRevision(manifestKey: string, manifest: UserManifest, expectedRevision: number): Promise<BlobRef> {
     const fullKey = this.fullKey(manifestKey)
-    let etag: string | undefined
-    let currentRev = 0
-    try {
-      const existing = await this.client.send(
-        new GetObjectCommand({ Bucket: this.bucket, Key: fullKey }),
-      )
-      etag = existing.ETag
-      if (existing.Body) {
-        const parsed = JSON.parse(Buffer.from(await existing.Body.transformToByteArray()).toString('utf8')) as UserManifest
-        currentRev = parsed.revision ?? 0
-      }
-    } catch (err) {
-      const name = (err as { name?: string; $metadata?: { httpStatusCode?: number } }).name
-      const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
-      if (name !== 'NoSuchKey' && name !== 'NotFound' && status !== 404) throw err
-    }
-
-    if (currentRev !== expectedRevision) {
-      throw new RevisionConflictError(
-        `Expected revision ${expectedRevision} for ${manifestKey}, found ${currentRev}`,
-      )
-    }
-    if (manifest.revision !== expectedRevision + 1) {
-      throw new RevisionConflictError(
-        `Next manifest revision must be ${expectedRevision + 1}, got ${manifest.revision}`,
-      )
-    }
-
+    const previous = await this.readObject(manifestKey)
+    const etag = previous?.etag
+    const current = previous ? JSON.parse(previous.data.toString('utf8')) as UserManifest : null
+    checkManifestRevision(manifestKey, current?.revision ?? 0, expectedRevision, manifest.revision)
     const body = Buffer.from(JSON.stringify(manifest), 'utf8')
-    const expectedSha = sha256(body)
+    const expectedSha = hash('sha256', body)
     try {
       await this.client.send(
         new PutObjectCommand({
@@ -205,7 +167,7 @@ export class S3Storage implements StorageBackend {
       throw err
     }
     const verify = await this.get(manifestKey)
-    if (!verify || sha256(verify) !== expectedSha) {
+    if (!verify || hash('sha256', verify) !== expectedSha) {
       throw new Error(`S3 manifest read-back verification failed for ${manifestKey}`)
     }
     return { key: manifestKey, sha256: expectedSha, bytes: body.byteLength }

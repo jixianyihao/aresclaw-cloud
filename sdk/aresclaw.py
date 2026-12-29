@@ -24,13 +24,14 @@ def _session_path(session):
 
 
 class AresClaw:
-    def __init__(self, base_url: str, token: str, timeout: float = 30):
+    def __init__(self, base_url: str, token: str, timeout=None, *, session_timeout=None):
         url = urlsplit(base_url)
         if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost")):
             raise ValueError("Use HTTPS or a loopback URL")
         self.base = base_url.rstrip("/") + "/v1/"
         self._token = token
-        self._timeout = timeout
+        self._timeout = 30 if timeout is None else timeout
+        self._session_timeout = session_timeout if session_timeout is not None else (180 if timeout is None else timeout)
         self._http = build_opener(_NoRedirect())
 
     def _open(self, method, path, data, key, *, stream=False):
@@ -38,22 +39,23 @@ class AresClaw:
         if stream:
             headers["Accept"] = "text/event-stream"
         if method == "POST":
-            headers["Idempotency-Key"] = key or str(uuid.uuid4())
+            headers["Idempotency-Key"] = str(uuid.uuid4()) if key is None else key
         if isinstance(data, bytes):
             headers["Content-Type"] = "application/octet-stream"
         elif data is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(data).encode()
         req = Request(self.base + path, data=data, headers=headers, method=method)
-        return self._http.open(req, timeout=self._timeout)
+        timeout = self._session_timeout if path.startswith("agent/sessions") else self._timeout
+        return self._http.open(req, timeout=timeout)
 
     def _request(self, method, path, data=None, key=None, binary=False):
         with self._open(method, path, data, key) as res:
             return res.read() if binary else json.load(res)
 
-    def create_session(self, sandbox_id=None):
+    def create_session(self, sandbox_id=None, *, key=None):
         body = {} if sandbox_id is None else {"sandbox_id": sandbox_id}
-        return self._request("POST", "agent/sessions", body)
+        return self._request("POST", "agent/sessions", body, key)
 
     def list_sessions(self, sandbox_id=None):
         query = "" if sandbox_id is None else "?" + urlencode({"sandbox_id": sandbox_id})

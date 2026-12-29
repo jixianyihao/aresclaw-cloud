@@ -95,10 +95,12 @@ export interface SandboxRuntime {
   recoverRunning?(bindingKey: string, expectedId?: string, ownerSub?: string): Promise<SandboxHandle | null>
   /** Use only after a confirmed pause and a successful archive checkpoint under the account lease. */
   savePaused?(handle: SandboxHandle, revision: number): Promise<boolean>
-  recoverPaused?(bindingKey: string, manifest: UserManifest | null, ownerSub?: string): Promise<SandboxHandle | null>
+  /** After a successful connect, allow lease-aware rollback before dropping a failed attachment. */
+  recoverPaused?(bindingKey: string, manifest: UserManifest | null, ownerSub?: string,
+    rollback?: (handle: SandboxHandle) => Promise<void>): Promise<SandboxHandle | null>
   discardPaused?(bindingKey: string, manifest: UserManifest, requireRecord?: boolean, ownerSub?: string): Promise<void>
-  /** Provider-confirmed losses and running account bindings, using local handle IDs. */
-  reconcile?(): Promise<{ lost: Set<string>; running: Map<string, string> }>
+  /** Provider-confirmed losses, pauses, and running account bindings, using local handle IDs. */
+  reconcile?(): Promise<{ lost: Set<string>; running: Map<string, string>; paused?: Set<string> }>
   /** Drop only this process's references. Preserve the VM and its durable credentials. */
   detach?(handle: SandboxHandle): void
   extend(handle: SandboxHandle): Promise<boolean>

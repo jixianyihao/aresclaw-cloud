@@ -5,7 +5,7 @@ import { proxyHttpToSandbox, proxyWsToSandbox } from '../../proxy/reverse-proxy.
 import { writeDomainError, type ServerContext } from '../context.js'
 import { watchTurns } from '../fleet-events.js'
 import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
-import { loginRequired } from './auth.js'
+import { authenticateWeb } from './auth.js'
 
 /**
  * Streaming pass-through plugin for machine Agent API (`/v1/agent/*`, `/v1/artifacts/*`),
@@ -36,43 +36,23 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
   app.all('/v1/artifacts/*', serveAgent)
 
   app.all('/*', async (req, reply) => {
-    const rawUrl = req.raw.url || '/'
-    const expectedOrigin = ctx.resolveExpectedOrigin(req.raw)
-    if (!isSandboxOriginAllowed(req.raw, expectedOrigin, config.workspaceDomain)) {
-      return reply.code(403).send('')
-    }
-
-    const session = await ctx.resolveSession(req.raw)
-    if (!session) return loginRequired(req.raw, reply, ctx)
-
-    if (!session.oauth?.expired() && ctx.serveWebAsset(req.raw, reply.raw)) {
-      reply.hijack()
-      return
-    }
-
-    if (session.oauth) {
-      try {
-        await sessions.refreshOAuth(session, req.raw, reply.raw)
-      } catch {
-        await sessions.revoke(session.token)
-        reply.raw.setHeader('set-cookie', sessions.buildClearCookie())
-        return loginRequired(req.raw, reply, ctx)
-      }
-    }
-
+    const auth = await authenticateWeb(req.raw, reply, ctx)
+    if (!auth) return reply
+    const { session, expectedOrigin } = auth
     if (ctx.serveWebAsset(req.raw, reply.raw)) {
       reply.hijack()
       return
     }
 
-    const url = new URL(rawUrl, expectedOrigin)
+    const url = new URL(req.raw.url || '/', expectedOrigin)
     const route = parseSandboxContext(req.raw, url, session.user, config.workspaceDomain)
     const sandboxId = route.sandboxId
     if (sandboxId !== session.user && typeof pool.assertOwnedSandbox === 'function') {
       await pool.assertOwnedSandbox(session.user, sandboxId)
     }
 
-    const active = await ctx.resolveActive(session, sandboxId)
+    const active = await sessions.withOAuthRenewal(session, req.raw, reply.raw,
+      () => ctx.resolveActive(session, sandboxId))
     if (!active) {
       const innerPath = route.upstreamUrl.split('?', 1)[0]
       const origin = route.mode === 'subdomain' ? config.publicOrigin : undefined
@@ -92,7 +72,7 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
         sessions.touch(session.user)
         pool.recordActivity?.(key)
       },
-      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie, sandboxId),
+      onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
     })
   })
 }
@@ -153,7 +133,7 @@ export function createUpgradeHandler(ctx: ServerContext) {
           pool.recordActivity?.(key)
         }
       },
-      onUnauthorized: () => pool.rejectWebCookie(session.oauth, active.dshCookie, sandboxId),
+      onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
     })
   }
 }

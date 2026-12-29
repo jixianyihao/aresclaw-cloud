@@ -24,6 +24,24 @@ export class CubeApiClient {
     return response.status
   }
 
+  async probeState(cubeSandboxId: string): Promise<'missing' | 'paused' | 'running' | 'unknown'> {
+    try {
+      const response = await this.requestSandbox(cubeSandboxId, 'GET')
+      if (response.status === 404) {
+        await response.body?.cancel()
+        return 'missing'
+      }
+      if (!response.ok) {
+        await response.body?.cancel()
+        return 'unknown'
+      }
+      const { state } = await response.json().catch(() => ({ state: '' })) as { state?: string }
+      return state === 'paused' ? 'paused' : state === 'running' ? 'running' : 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+
   async extendTimeout(cubeSandboxId: string, ttlMs: number): Promise<boolean> {
     const timeout = Math.max(1, Math.ceil(ttlMs / 1000))
     const response = await fetch(this.cfg.apiUrl + '/sandboxes/' + encodeURIComponent(cubeSandboxId) + '/timeout', {

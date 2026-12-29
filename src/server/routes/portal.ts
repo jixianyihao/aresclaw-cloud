@@ -5,8 +5,8 @@ import type { UserSession } from '../../auth/sessions.js'
 import { writeDomainError, type ServerContext } from '../context.js'
 import { handlePortalApi, readJsonBody } from '../portal-api.js'
 import { handlePresign } from '../presign.js'
-import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
-import { loginRequired } from './auth.js'
+import { parseSandboxContext, portalPath } from '../sandbox-route.js'
+import { authenticateWeb } from './auth.js'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -29,21 +29,9 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
   app.addContentTypeParser('*', (_req, _payload, done) => done(null))
 
   app.addHook('preHandler', async (req, reply) => {
-    const expectedOrigin = ctx.resolveExpectedOrigin(req.raw)
-    if (!isSandboxOriginAllowed(req.raw, expectedOrigin, config.workspaceDomain)) {
-      return reply.code(403).send('')
-    }
-    const session = await ctx.resolveSession(req.raw)
-    if (!session) return loginRequired(req.raw, reply, ctx)
-    if (session.oauth) {
-      try {
-        await sessions.refreshOAuth(session, req.raw, reply.raw)
-      } catch {
-        await sessions.revoke(session.token)
-        reply.raw.setHeader('set-cookie', sessions.buildClearCookie())
-        return loginRequired(req.raw, reply, ctx)
-      }
-    }
+    const auth = await authenticateWeb(req.raw, reply, ctx)
+    if (!auth) return reply
+    const { session, expectedOrigin } = auth
     const url = new URL(req.raw.url || '/', expectedOrigin)
     const route = parseSandboxContext(req.raw, url, session.user, config.workspaceDomain)
     if (route.sandboxId !== session.user && typeof pool.assertOwnedSandbox === 'function') {
@@ -82,7 +70,8 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
   })
 
   app.post('/_ac/api/reconnect', async (req, reply) => {
-    const active = await ctx.reconnect(req.acSession!, req.acSandboxId!)
+    const active = await sessions.withOAuthRenewal(req.acSession, req.raw, reply.raw,
+      () => ctx.reconnect(req.acSession!, req.acSandboxId!))
     return reply.code(active ? 200 : 409).send({ connected: Boolean(active) })
   })
 
@@ -94,9 +83,11 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
 
     if (url.pathname === '/_ac/api/state' && req.method === 'GET' && url.searchParams.has('connection')) {
       const status = await ctx.resolveStatus(session.user, sandboxId)
-      const active = status.state === 'running' ? await ctx.resolveActive(session, sandboxId) : null
+      const active = status.state === 'running' ? await sessions.withOAuthRenewal(session, req.raw, reply.raw,
+        () => ctx.resolveActive(session, sandboxId)) : null
       const needReconnect = status.state === 'running' && !active
-      return reply.code(200).send({ reconnect: needReconnect, sandbox_id: sandboxId, sandbox: { state: status.state } })
+      return reply.code(200).send({ reconnect: needReconnect, sandbox_id: sandboxId,
+        sandbox: { state: status.state }, supportsSandboxCreation: pool.supportsSandboxCreation })
     }
 
     reply.hijack()
@@ -113,7 +104,7 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
         pool,
         storage,
         sessions,
-        oauth: session.oauth,
+        session,
         webAssets: ctx.webAssetsEnabled,
         sandboxId,
         publicOrigin: config.publicOrigin,

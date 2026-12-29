@@ -258,9 +258,10 @@ async function main(): Promise<void> {
 
   const shutdown = async () => {
     console.log('Shutting down gracefully (draining connections)...')
+    const draining = worker.close()
     await lifecycle.drain()
     server.close()
-    await worker.close()
+    await draining
     await pool.shutdownAll()
     if (runtime instanceof CubeSandboxRuntime) await runtime.stopStandby().catch(() => {})
     await cache?.close().catch(() => {})

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { AccountStore, hashPasswordScrypt, validUsername } from '../src/auth/accounts.js'
-import { isSameOriginAllowed, SessionStore } from '../src/auth/sessions.js'
+import { SessionStore } from '../src/auth/sessions.js'
+import { isSandboxOriginAllowed } from '../src/server/sandbox-route.js'
 
 describe('AccountStore', () => {
   it('validates usernames and verifies scrypt & legacy sha256 verifiers', () => {
@@ -72,9 +73,9 @@ describe('SessionStore', () => {
       headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' },
     } as unknown as IncomingMessage
 
-    assert.equal(isSameOriginAllowed(okReq, 'http://127.0.0.1:4318'), true)
-    assert.equal(isSameOriginAllowed(badReq, 'http://127.0.0.1:4318'), false)
-    assert.equal(isSameOriginAllowed(navReq, 'http://127.0.0.1:4318'), true)
+    assert.equal(isSandboxOriginAllowed(okReq, 'http://127.0.0.1:4318'), true)
+    assert.equal(isSandboxOriginAllowed(badReq, 'http://127.0.0.1:4318'), false)
+    assert.equal(isSandboxOriginAllowed(navReq, 'http://127.0.0.1:4318'), true)
 
     const crossSiteOnly = {
       method: 'POST',
@@ -84,8 +85,8 @@ describe('SessionStore', () => {
       method: 'POST',
       headers: { origin: 'https://evil.example' },
     } as unknown as IncomingMessage
-    assert.equal(isSameOriginAllowed(crossSiteOnly, 'http://127.0.0.1:4318'), false)
-    assert.equal(isSameOriginAllowed(badOriginOnly, 'http://127.0.0.1:4318'), false)
+    assert.equal(isSandboxOriginAllowed(crossSiteOnly, 'http://127.0.0.1:4318'), false)
+    assert.equal(isSandboxOriginAllowed(badOriginOnly, 'http://127.0.0.1:4318'), false)
   })
 
   it('switches cookie name and Secure flag based on cookieSecure', () => {

@@ -16,6 +16,7 @@ import type { AccountSandboxPool } from '../src/runtime/pool.js'
 import { createAresClawServer } from '../src/server/app.js'
 import { GatewayLifecycle } from '../src/server/lifecycle.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
+import { RedisCache, RedisClient } from '../src/storage/redis.js'
 import { startMockOidc } from './fixtures/mock-oidc.js'
 
 const origin = 'https://gateway.example'
@@ -60,9 +61,9 @@ async function setup(t: TestContext, shared = false) {
     const port = (server.address() as AddressInfo).port
     const url = 'http://127.0.0.1:' + port
     const send = (path: string, cookie = '') => fetch(url + path, {
-      redirect: 'manual', method: path === '/_ac/logout' ? 'POST' : 'GET', headers: { cookie },
+      redirect: 'manual', method: ['/_ac/logout', '/_ac/api/wake', '/_ac/api/sync'].includes(path) ? 'POST' : 'GET', headers: { cookie },
     })
-    return { sessions, send, port }
+    return { sessions, send, port, pool }
   }
   const a = await gateway()
   const b = await gateway()
@@ -90,8 +91,191 @@ async function setup(t: TestContext, shared = false) {
     assert.equal((await a.send(path, flow)).status, 401)
     return pair(cookie)
   }
-  return { a, b, env, accounts, users, gateway, idp, begin, login, advance: (ms: number) => { now += ms } }
+  return { a, b, db, env, accounts, users, gateway, idp, begin, login, advance: (ms: number) => { now += ms } }
 }
+
+it('publishes a rotation during a cold wake before redirecting to another gateway', async t => {
+  const { a, b, idp, login, db } = await setup(t, true)
+  idp.expiresIn = 60
+  const old = await login()
+  idp.expiresIn = 3600
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  a.pool.wake = async (_user, grant) => {
+    assert.equal(grant!.expired(), false)
+    t.mock.timers.tick(61_000)
+    await grant!.accessToken()
+    return {} as never
+  }
+  const res = await a.send('/_ac/api/wake', old)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.getSetCookie().length, 1)
+  assert.equal((await db!.rows("SELECT 1 FROM ac_oauth_state WHERE kind='rotated'")).length, 1)
+  assert.equal((await b.send('/_ac/', old)).status, 200)
+  assert.equal(idp.refreshCount, 1)
+})
+
+for (const logout of [false, true]) {
+  it('handles rotation before a failed wake, concurrent logout=' + logout, async t => {
+    const { a, b, idp, login, gateway, advance } = await setup(t, true)
+    idp.expiresIn = 60
+    const old = await login()
+    idp.expiresIn = 3600
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    a.pool.wake = async (_user, grant) => {
+      t.mock.timers.tick(61_000)
+      await grant!.accessToken()
+      if (logout) assert.equal((await b.send('/_ac/logout', old)).status, 303)
+      throw Error('workspace-creation-failed')
+    }
+    const res = await a.send('/_ac/api/wake', old)
+    assert.equal(res.status, 500)
+    const cookies = res.headers.getSetCookie()
+    assert.equal(cookies.length, logout ? 0 : 1)
+    advance(61_000)
+    const peer = await gateway()
+    if (!logout) assert.equal((await peer.send('/_ac/', pair(cookies[0]!))).status, 200)
+    else assert.equal(await peer.sessions.getSharedSession(request(old)), undefined)
+    assert.equal(idp.refreshCount, 1)
+  })
+}
+
+it('uses the requesting login for sync and skips peer-revoked grants for background work', async t => {
+  const { a, b, login } = await setup(t, true)
+  const old = await login()
+  const current = await login()
+  const first = await a.sessions.getSharedSession(request(old))
+  const second = await a.sessions.getSharedSession(request(current))
+  assert.ok(first && second && first !== second)
+  const grant = a.sessions.dshGrant(second)
+  assert.ok(grant)
+  a.pool.sync = async (_user, _reason, _id, selected) => {
+    assert.equal(selected, grant)
+    return null
+  }
+  assert.equal((await a.send('/_ac/api/sync', current)).status, 200)
+  assert.equal((await b.send('/_ac/logout', old)).status, 303)
+  assert.equal(await a.sessions.activeGrant('alice'), grant)
+  assert.equal(a.sessions.getUserState('alice').activeCount, 1)
+  assert.equal((await b.send('/_ac/logout', current)).status, 303)
+  assert.equal(await a.sessions.activeGrant('alice'), undefined)
+})
+
+async function expiredLogin(t: TestContext, shared = true) {
+  const fixture = await setup(t, shared)
+  fixture.idp.expiresIn = 0.001
+  const cookie = await fixture.login()
+  fixture.idp.expiresIn = 3600
+  await new Promise(resolve => setTimeout(resolve, 10))
+  return { ...fixture, cookie }
+}
+
+function refreshCache(t: TestContext, lock: () => Promise<boolean>) {
+  const client = RedisClient.fromEnvironment({ ARES_REDIS_URL: 'redis://localhost' })!
+  t.mock.method(client, 'command', async ([cmd, key]: string[]) => {
+    if (cmd === 'SET' && key!.includes('lock:oauth-refresh:')) return await lock() ? 'OK' : null
+    return null
+  })
+  return new RedisCache(client)
+}
+
+for (const withDatabase of [false, true]) {
+  it('requires a shared logout acknowledgement, database=' + withDatabase, async t => {
+    const { a, b, login } = await setup(t, withDatabase)
+    const cookie = await login()
+    const client = RedisClient.fromEnvironment({ ARES_REDIS_URL: 'redis://localhost' })!
+    let outage = 'SET'
+    const values = new Map<string, string>()
+    t.mock.method(client, 'command', async ([cmd, key, value]: string[]) => {
+      if (cmd === outage) throw Error('Redis circuit open')
+      if (cmd === 'SET') { values.set(key!, value!); return 'OK' }
+      return values.get(key!) ?? null
+    })
+    const cache = new RedisCache(client)
+    for (const { sessions } of [a, b]) sessions.enableSharedState({ cache })
+    assert.equal((await b.send('/_ac/', cookie)).status, 200)
+    const logout = await a.send('/_ac/logout', cookie)
+    if (withDatabase) {
+      assert.equal(logout.status, 303)
+    } else {
+      assert.equal(logout.status, 503)
+      assert.deepEqual(logout.headers.getSetCookie(), [])
+      outage = 'GET'
+      assert.equal((await b.send('/_ac/', cookie)).status, 503)
+      outage = ''
+      assert.equal((await a.send('/_ac/logout', cookie)).status, 303)
+    }
+    assert.equal(await b.sessions.getSharedSession(request(cookie)), undefined)
+  })
+}
+
+it('shares the OAuth refresh lock across a partial Redis outage', { timeout: 10_000 }, async t => {
+  const { a, b, db, cookie, idp } = await expiredLogin(t)
+  const unavailable = refreshCache(t, async () => { throw Error('Redis unavailable') })
+  const healthy = refreshCache(t, async () => true)
+  a.sessions.enableSharedState({ cache: unavailable })
+  b.sessions.enableSharedState({ cache: healthy })
+  const first = a.sessions.getFromRequest(request(cookie))!.oauth!
+  const accessToken = first.accessToken.bind(first)
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  t.mock.method(first, 'accessToken', async () => {
+    entered.resolve()
+    await resume.promise
+    return accessToken()
+  })
+  const pending = a.send('/_ac', cookie)
+  await entered.promise
+  const locks = () => db!.rows("SELECT token_hash FROM ac_oauth_state WHERE kind='lock'")
+  try {
+    assert.equal((await locks()).length, 1)
+    const released = Promise.withResolvers<void>()
+    t.mock.method(healthy, 'releaseLock', async () => released.resolve())
+    const other = b.send('/_ac', cookie)
+    const same = a.send('/_ac', cookie)
+    await released.promise
+    assert.equal(idp.refreshCount, 0)
+    resume.resolve()
+    for (const response of await Promise.all([pending, other, same])) {
+      assert.equal(response.status, 303)
+      assert.ok(response.headers.getSetCookie()[0]?.startsWith('__Host-acaccess='))
+    }
+    assert.equal(idp.refreshCount, 1)
+    assert.equal((await locks()).length, 0)
+  } finally { resume.resolve() }
+})
+
+it('waits for a Redis lock owner without taking the database lock or refreshing without it', async t => {
+  const { a, b, db, cookie, idp } = await expiredLogin(t)
+  const cache = refreshCache(t, async () => false)
+  a.sessions.enableSharedState({ cache })
+  const rows = t.mock.method(db!, 'rows')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  let reads = 0
+  t.mock.method(cache, 'getString', async (key: string) => {
+    if (key.startsWith('oauth:rot:') && ++reads === 2) t.mock.timers.tick(8100)
+    return null
+  })
+  const response = await a.send('/_ac', cookie)
+  assert.equal(response.status, 503)
+  assert.equal(response.headers.get('retry-after'), '1')
+  assert.deepEqual(response.headers.getSetCookie(), [])
+  assert.ok(!rows.mock.calls.some(call => call.arguments[0].includes("'lock'")))
+  assert.equal(idp.refreshCount, 0)
+  assert.equal((await b.send('/_ac', cookie)).status, 303)
+  assert.equal(idp.refreshCount, 1)
+})
+
+it('preserves the login on the proxy when Redis is unavailable without a shared database', async t => {
+  const { a, idp, cookie } = await expiredLogin(t, false)
+  a.sessions.enableSharedState({ cache: refreshCache(t, async () => { throw Error('offline') }) })
+  const response = await a.send('/api/session/list', cookie)
+  assert.equal(response.status, 503)
+  assert.deepEqual(response.headers.getSetCookie(), [])
+  assert.equal(idp.refreshCount, 0)
+  a.sessions.enableSharedState({ cache: refreshCache(t, async () => true) })
+  assert.equal((await a.send('/_ac', cookie)).status, 303)
+  assert.equal(idp.refreshCount, 1)
+})
 
 it('accepts a PKCE callback on another gateway and restores the mapped login with an 8 h deadline', async t => {
   const { a, b, idp, begin, login, gateway, users, advance } = await setup(t)

@@ -27,6 +27,8 @@
 - [沙盒迁移](migrations/007_sandboxes.sql) 将 `workspaces.workspace_id` 的原值直接用作 `sandboxes.sandbox_id`。已有账号默认 ID 和 `ws-` 开头的 ID 继续有效。S3 对象键、Restic 仓库路径和 DSH 的 `session_id` 均保持原值。
 - `user_projects` 中归属和 ID 均匹配的统计随沙盒合并。`user_sandboxes` 只有账号粒度，不能据此恢复每台实例的运行状态。原始统计和无法归属的历史信息保存在 `ac_migration_archive` 供核对，不参与实例路由。
 - [实例绑定迁移](migrations/008_instance_bindings.sql) 升级实例凭据和恢复记录。活动实例的原生 ID 缺失或归属冲突时应核对原绑定，修复后重跑迁移。保留原 `ARES_STATE_KEY` 和 Restic 密码。
+- [009](migrations/009_session_creates.sql) 保存会话创建的幂等记录。仅准备阶段的占位可超时接管。创建请求发出后，结果未知时不得重复创建。
+- [010](migrations/010_retained_archives.sql) 记录后续删除沙盒时仍保留的归档。用 `owner_sub` 和 `sandbox_id` 查询 `ac_retained_archives`，核对最后确认的快照和用量。历史删除记录无法自动补齐。现有 GC 不处理已删除沙盒的归档。
 - 确认迁移和授权后，先发布新版备份代理，再发布网关。调用方同步更新 SDK，将原来用于续聊的长期 ID 原值传给 `sandbox_id`。核对同一账号下的多个沙盒、原会话及其文件，再恢复业务流量和 GC。旧版应用回退需要同步恢复匹配版本的业务库。
 
 ## 业务库表速查

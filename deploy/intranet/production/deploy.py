@@ -47,12 +47,16 @@ def read_site(path, online):
         need(re.fullmatch(DNS, s[k]), "名称格式错误 " + k)
     for k in ("clusterDomain", "sandboxDomain", "publicHost", "resticHost", "postgresHost"):
         need(re.fullmatch(HOST, s[k]), "主机名格式错误 " + k)
-    if s["workspaceDomain"]:
-        need(re.fullmatch(HOST, s["workspaceDomain"]) and s["workspaceDomain"] != s["publicHost"],
-             "沙盒子域名格式错误")
-    if s["cookieDomain"]:
-        need(s["workspaceDomain"] and re.fullmatch(rf"\.?{HOST}", s["cookieDomain"]),
-             "Cookie 域需配合 workspaceDomain 使用")
+    workspace, portal = s["workspaceDomain"], s["publicHost"]
+    if workspace:
+        need(re.fullmatch(HOST, workspace) and portal != workspace and not portal.endswith("." + workspace),
+             "门户不得使用沙盒域名或其子域")
+        need(re.fullmatch(rf"\.?{HOST}", s["cookieDomain"]), "启用沙盒子域时请设置 cookieDomain")
+        cookie = s["cookieDomain"].lstrip(".")
+        need(all(host == cookie or host.endswith("." + cookie) for host in (portal, workspace)),
+             "Cookie 域必须同时覆盖门户和沙盒")
+    else:
+        need(not s["cookieDomain"], "Cookie 域需配合 workspaceDomain 使用")
     need(s["publicHost"] != s["resticHost"], "请将网站和备份代理分开")
     need(s["interactiveTemplate"] != s["batchTemplate"], "双池模板不能相同")
     need(re.fullmatch(rf"{HOST}(?::[0-9]+)?(?:/[a-z0-9._-]+)+", s["registry"])

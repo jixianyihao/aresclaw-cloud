@@ -1,16 +1,17 @@
 import { randomUUID } from 'node:crypto'
-import { Environments, OwnerBusy, type Ownership } from '../agent/db.js'
+import { Environments, OwnerBusy, purgeExpiredCommands, type Ownership } from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import { TaskBusy, type NativePolicy } from '../agent/native.js'
-import type { SandboxProfile } from '../agent/templates.js'
 import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
 import type { GatewayCache } from '../storage/redis.js'
 import type { SyncReason, UserManifest } from '../storage/types.js'
-import type { ActiveEntry, LifecycleEvent } from './pool-types.js'
+import type { ActiveEntry, LifecycleEvent, SleepCommand } from './pool-types.js'
 import type { SandboxRuntime } from './types.js'
 import type { BackupControl } from './sandbox-run.js'
 
 const governanceTtlMs = 25_000
+/** Covers a full 60s peer activity flush cycle + 5s write throttle during Redis blips. */
+export const REDIS_ACTIVITY_GRACE_MS = 65_000
 
 export function pauseExpired(row: SandboxRecord, now: number, retentionMs: number | null | undefined): boolean {
   return row.state === 'paused' && row.backupEnabled && !!row.lastSnapshotId && row.pausedAt != null &&
@@ -34,15 +35,16 @@ export interface GovernanceLoopHost {
   clock: () => number
   getUserSessionState: (user: string) => { activeCount: number; lastActiveAt: number }
   emit: (sandboxId: string, type: LifecycleEvent['type'], detail?: string, elapsedMs?: Record<string, number>) => void
-  effectiveTiming: (user: string, row?: SandboxRecord, profile?: SandboxProfile) => Promise<{ timeoutSeconds: number; idleMs: number | null; pauseRetentionMs: number | null }>
+  effectiveTiming: (user: string, row?: SandboxRecord) => Promise<{ timeoutSeconds: number; idleMs: number | null; pauseRetentionMs: number | null }>
   withUserLock: <T>(key: string, fn: () => Promise<T>) => Promise<T>
   withTransitionLock: <T>(key: string, fn: (owner?: Ownership) => Promise<T>) => Promise<T>
   invalidateRoute: (sandboxId: string) => Promise<void>
   detachLocalEntry: (sandboxId: string, entry: ActiveEntry) => void
+  recheckPause: (sandboxId: string, entry: ActiveEntry) => Promise<SandboxRecord | null | undefined>
   forget: (sandboxId: string, entry: ActiveEntry, reason?: string) => Promise<void>
   finishDestroy: (entry: ActiveEntry, manifest: UserManifest | null, owner?: Ownership) => Promise<UserManifest | null>
   discardDetachedLocked: (user: string, sandboxId: string, target: { pause: SandboxRecord }, owner?: Ownership) => Promise<UserManifest | null>
-  sleep: (user: string, reason: SyncReason, expected?: { id: string; action: 'pause' | 'destroy' | 'expire' | 'turn' }, sandboxId?: string) => Promise<UserManifest | null>
+  sleep: (user: string, reason: SyncReason, expected?: SleepCommand, sandboxId?: string) => Promise<UserManifest | null>
   sync: (user: string, reason: SyncReason, sandboxId?: string) => Promise<UserManifest | null>
   use: <T>(user: string, action: (active: { handle: ActiveEntry['handle']; dshCookie: string }) => Promise<T>, keepWarm?: boolean, sandboxId?: string) => Promise<T>
   notifyActivityFlushed: (userActivity: Map<string, number>) => Promise<void>
@@ -61,6 +63,7 @@ export class PoolGovernanceLoop {
   private nextActivity = 0
   private nextReconcile = 0
   private maintenance?: Promise<void>
+  private commandCleanup?: Promise<void>
   private reconciling?: Promise<void>
   private scanning = false
   private readonly remoteRenewedAt = new Map<string, number>()
@@ -78,17 +81,23 @@ export class PoolGovernanceLoop {
         .catch(() => console.warn('SANDBOX_RECONCILE_FAILED'))
         .finally(() => { this.reconciling = undefined })
     }
-    const maintenance = (this.host.sandboxes || this.host.governance) && now >= this.nextActivity
+    const maintenance = (this.host.native || this.host.sandboxes || this.host.governance) && now >= this.nextActivity
       ? this.maintainSandboxes(now, isLeader).catch(() => console.warn('SANDBOX_MAINTENANCE_FAILED')) : undefined
     if (maintenance) this.nextActivity = now + 60_000
 
     const localIds = [...this.host.entries.keys()]
-    const redisActivities = this.host.cache && localIds.length
-      ? await this.host.cache.getActivities(localIds)
-      : new Map<string, number>()
+    let redisActivities = new Map<string, number>()
+    let redisUnavailable = false
+    if (this.host.cache && localIds.length) {
+      try {
+        redisActivities = await this.host.cache.getActivities(localIds, 'throw')
+      } catch {
+        redisUnavailable = true
+      }
+    }
 
     const work = [...this.host.entries].map(async ([sandboxId, entry]) => {
-      await this.tickEntry(sandboxId, entry, now, redisActivities.get(sandboxId) ?? 0)
+      await this.tickEntry(sandboxId, entry, now, redisActivities.get(sandboxId) ?? 0, redisUnavailable)
     })
     await Promise.all([...work, isLeader ? this.wakeDue() : Promise.resolve(), this.reconciling, maintenance])
   }
@@ -97,7 +106,7 @@ export class PoolGovernanceLoop {
     await this.election
     const lease = this.governanceLease
     this.governanceLease = undefined
-    await Promise.allSettled([this.reconciling, this.maintenance])
+    await Promise.allSettled([this.reconciling, this.maintenance, this.commandCleanup])
     await this.flushActivity().catch(() => {})
     await lease?.release().catch(() => {})
     if (this.holdsGovernanceLock && this.host.cache) {
@@ -126,14 +135,17 @@ export class PoolGovernanceLoop {
     if (activity.size > 0) await this.host.notifyActivityFlushed(activity)
   }
 
+  sharedActivityAt(row: SandboxRecord, redisActive?: number | null): number {
+    return Math.max(row.lastActiveAt, redisActive ?? 0, this.host.pendingActivity.get(row.sandboxId) ?? 0)
+  }
+
   lastActiveAt(entry: ActiveEntry, redisActive = 0): number {
-    const lastActive = entry.run
-      ? Math.max(entry.run.row.lastActiveAt, entry.runningSince)
-      : this.host.getUserSessionState(entry.handle.user).lastActiveAt
+    if (entry.run) return Math.max(this.sharedActivityAt(entry.run.row, redisActive), entry.runningSince)
+    const lastActive = this.host.getUserSessionState(entry.handle.user).lastActiveAt
     return Math.max(lastActive, this.host.pendingActivity.get(entry.sandboxId) ?? 0, redisActive)
   }
 
-  private async tickEntry(sandboxId: string, entry: ActiveEntry, now: number, redisActive: number): Promise<void> {
+  private async tickEntry(sandboxId: string, entry: ActiveEntry, now: number, redisActive: number, redisUnavailable = false): Promise<void> {
     const user = entry.handle.user
     if (entry.pendingDestroy) {
       if (!this.host.busyUsers.has(sandboxId) && now >= entry.retryAfter) {
@@ -154,19 +166,20 @@ export class PoolGovernanceLoop {
     }
     if (this.host.entries.get(sandboxId) !== entry || this.host.busyUsers.has(sandboxId)) return
 
-    const effective = await this.host.effectiveTiming(user, entry.run?.row, entry.profile)
-    const retention = this.host.governance ? effective.pauseRetentionMs : entry.run?.timing.pauseRetentionMs
-    if (entry.paused && entry.run && pauseExpired(entry.run.row, now, retention)) {
+    const timing = this.host.governance
+      ? await this.host.effectiveTiming(user, entry.run?.row)
+      : entry.run?.timing ?? { idleMs: this.host.idleTimeoutMs, pauseRetentionMs: null }
+    if (entry.paused && entry.run && pauseExpired(entry.run.row, now, timing.pauseRetentionMs)) {
       await this.host.sleep(user, 'idle', { id: entry.handle.id, action: 'expire' }, sandboxId)
       return
     }
     if (entry.state !== 'running') return
 
-    const idleMs = this.host.governance
-      ? effective.idleMs
-      : (entry.run ? entry.run.timing.idleMs : this.host.idleTimeoutMs)
+    const { idleMs } = timing
+    if (entry.turnEnded && entry.run && !entry.run.row.ephemeral) entry.turnEnded = false
     const lastActive = this.lastActiveAt(entry, redisActive) || entry.handle.createdAt
-    const idle = idleMs != null && now - lastActive >= idleMs
+    const graceMs = redisUnavailable ? REDIS_ACTIVITY_GRACE_MS : 0
+    const idle = idleMs != null && now - lastActive >= idleMs + graceMs
     const logout = !entry.run && this.host.getUserSessionState(user).activeCount === 0
     if (
       (logout || idle || entry.turnEnded) &&
@@ -175,8 +188,10 @@ export class PoolGovernanceLoop {
       now >= entry.retryAfter
     ) {
       try {
-        await this.host.sleep(user, logout ? 'logout' : 'idle', undefined, sandboxId)
-        return
+        const target: SleepCommand | undefined = entry.turnEnded ? { action: 'turn', id: entry.handle.id }
+          : entry.run ? { action: 'idle', id: entry.handle.id, epoch: entry.run.row.leaseEpoch } : undefined
+        const slept = await this.host.sleep(user, logout ? 'logout' : 'idle', target, sandboxId)
+        if (slept || this.host.entries.get(sandboxId) !== entry || entry.state !== 'running') return
       } catch (err) {
         if (!(err instanceof TaskBusy)) return
       }
@@ -202,26 +217,19 @@ export class PoolGovernanceLoop {
           this.host.detachLocalEntry(sandboxId, entry)
           return
         }
-        if (entry.run) entry.run.row = row
+        if (entry.run) {
+          entry.run.row = row
+          if (!row.ephemeral) entry.turnEnded = false
+        }
+      }
+      if (this.host.governance && entry.run) {
+        const { timeoutSeconds } = await this.host.effectiveTiming(entry.handle.user, entry.run.row)
+        entry.handle.ttlMs = timeoutSeconds * 1000
       }
       const alive = await this.host.runtime.extend(entry.handle)
       if (this.host.entries.get(sandboxId) !== entry) return
       if (!alive) {
-        await this.host.withTransitionLock(sandboxId, async (owner) => {
-          if (this.host.sandboxes && owner && entry.run) {
-            const current = await this.host.sandboxes.get(sandboxId)
-            if (current && current.cubeSandboxId === entry.handle.id) {
-              entry.run.row = await this.host.sandboxes.claim(sandboxId, owner.holder, undefined, {
-                bumpEpoch: false,
-                ownerSub: entry.handle.user,
-              })
-            }
-          }
-          await this.host.forget(sandboxId, entry, 'lost')
-        }).catch(() => {
-          this.host.entries.delete(sandboxId)
-        })
-        this.host.emit(sandboxId, 'error', 'sandbox-lost')
+        await this.forgetLost(sandboxId, entry)
       } else {
         await entry.run?.refresh(entry.handle)
         this.host.emit(sandboxId, 'renew', sandboxId)
@@ -256,8 +264,9 @@ export class PoolGovernanceLoop {
           const ownerSub = row?.ownerSub ?? sandboxId
           if (!policy.enabled(ownerSub)) return policy.environments.retryLater(sandboxId)
           if (this.host.governance) {
-            const eff = await this.host.governance.resolveEffectivePolicy(ownerSub).catch(() => null)
-            if (eff && !eff.scheduleEnabled) return
+            const profile = row ? { code: row.profileCode } : local?.profile
+            const eff = await this.host.governance.resolveEffectivePolicy(ownerSub, profile).catch(() => null)
+            if (!eff?.scheduleEnabled) return policy.environments.retryLater(sandboxId)
           }
           try {
             await this.host.use(ownerSub, async () => {
@@ -277,29 +286,34 @@ export class PoolGovernanceLoop {
     }
   }
 
+  private async forgetLost(sandboxId: string, entry: ActiveEntry) {
+    const { sandboxes, entries } = this.host
+    await this.host.withTransitionLock(sandboxId, async owner => {
+      if (sandboxes && owner && entry.run) {
+        const current = await sandboxes.get(sandboxId)
+        if (current?.cubeSandboxId === entry.handle.id) {
+          entry.run.row = await sandboxes.claim(sandboxId, owner.holder, undefined, {
+            bumpEpoch: false, ownerSub: entry.handle.user,
+          })
+        }
+      }
+      if (entries.get(sandboxId) === entry) await this.host.forget(sandboxId, entry, 'lost')
+    }).catch(() => {
+      if (entries.get(sandboxId) === entry) entries.delete(sandboxId)
+    })
+    this.host.emit(sandboxId, 'error', 'sandbox-lost')
+  }
+
   private async reconcile(): Promise<void> {
-    const { lost } = await this.host.runtime.reconcile!()
+    const { lost, paused } = await this.host.runtime.reconcile!()
     await this.host.sandboxes?.lost(lost)
+    if (paused?.size) await this.host.sandboxes?.reconcilePaused(paused)
     for (const [sandboxId, entry] of this.host.entries) {
       if (!lost.has(entry.handle.id)) continue
       await this.host.withUserLock(sandboxId, async () => {
         if (this.host.entries.get(sandboxId) !== entry) return
         this.host.runtime.detach?.(entry.handle)
-        await this.host.withTransitionLock(sandboxId, async (owner) => {
-          if (this.host.sandboxes && owner && entry.run) {
-            const current = await this.host.sandboxes.get(sandboxId)
-            if (current && current.cubeSandboxId === entry.handle.id) {
-              entry.run.row = await this.host.sandboxes.claim(sandboxId, owner.holder, undefined, {
-                bumpEpoch: false,
-                ownerSub: entry.handle.user,
-              })
-            }
-          }
-          await this.host.forget(sandboxId, entry, 'lost')
-        }).catch(() => {
-          this.host.entries.delete(sandboxId)
-        })
-        this.host.emit(sandboxId, 'error', 'sandbox-lost')
+        await this.forgetLost(sandboxId, entry)
       })
     }
   }
@@ -341,13 +355,16 @@ export class PoolGovernanceLoop {
   private async maintainSandboxes(now: number, isLeader: boolean): Promise<void> {
     const lease = this.governanceLease
     await this.flushActivity()
-    if (!isLeader || this.maintenance || lease !== this.governanceLease) return
-    this.maintenance = this.sweepSandboxes(now, lease).finally(() => { this.maintenance = undefined })
-    await this.maintenance
+    if (!isLeader || !this.host.native || lease !== this.governanceLease) return
+    this.commandCleanup ??= purgeExpiredCommands(this.host.native.environments.db)
+      .catch(() => console.warn('COMMAND_CLEANUP_FAILED'))
+      .finally(() => { this.commandCleanup = undefined })
+    this.maintenance ??= this.sweepSandboxes(now, lease).finally(() => { this.maintenance = undefined })
+    await Promise.all([this.commandCleanup, this.maintenance])
   }
 
   private async sweepSandboxes(now: number, lease?: Ownership): Promise<void> {
-    if (!this.host.sandboxes || !this.host.native) return
+    if (!this.host.native || !this.host.sandboxes) return
     await this.governRemoteRunning(now, lease)
     if (lease !== this.governanceLease || !this.host.runtime.discardPaused) return
     // Retention varies by sandbox. A page of long-lived pauses must not hide later ones.
@@ -394,16 +411,34 @@ export class PoolGovernanceLoop {
       if (afterId) await lease?.check()
       const page = await this.host.sandboxes.listRunning(pageSize, afterId)
       if (!page.length) return
-      const remote = page.filter((row) => !this.host.entries.has(row.sandboxId) && !this.host.busyUsers.has(row.sandboxId))
-      const activities = remote.length ? await this.host.cache?.getActivities(remote.map((r) => r.sandboxId)) : undefined
+      const remote = page.filter(({ sandboxId }) => {
+        const local = this.host.entries.get(sandboxId)
+        return (!local || local.state === 'paused') && !this.host.busyUsers.has(sandboxId)
+      })
+      let activities: Map<string, number> | undefined
+      let redisUnavailable = false
+      if (remote.length && this.host.cache) {
+        try {
+          activities = await this.host.cache.getActivities(remote.map((r) => r.sandboxId), 'throw')
+        } catch {
+          redisUnavailable = true
+        }
+      }
       let cursor = 0
       const worker = async () => {
         while (lease === this.governanceLease && cursor < remote.length) {
-          const row = remote[cursor++]!
+          let row = remote[cursor++]!
           const sandboxId = row.sandboxId
-          if (this.host.entries.has(sandboxId) || this.host.busyUsers.has(sandboxId)) continue
           try {
-            await this.governRemoteSandbox(row, now, activities?.get(sandboxId) ?? 0, lease)
+            const local = this.host.entries.get(sandboxId)
+            if (local?.state === 'paused') {
+              // A peer may have resumed the same VM, then paused it again since listRunning.
+              const current = await this.host.recheckPause(sandboxId, local)
+              if (lease !== this.governanceLease || current?.state !== 'running' || current.ownerSub !== row.ownerSub) continue
+              row = current
+            }
+            if (this.host.entries.has(sandboxId) || this.host.busyUsers.has(sandboxId)) continue
+            await this.governRemoteSandbox(row, now, activities?.get(sandboxId) ?? 0, lease, redisUnavailable)
           } catch {
             this.host.emit(sandboxId, 'error', 'renew-unconfirmed')
           }
@@ -415,13 +450,20 @@ export class PoolGovernanceLoop {
     }
   }
 
-  private async governRemoteSandbox(row: SandboxRecord, now: number, redisActive: number, lease?: Ownership): Promise<void> {
+  private async governRemoteSandbox(
+    row: SandboxRecord,
+    now: number,
+    redisActive: number,
+    lease?: Ownership,
+    redisUnavailable = false,
+  ): Promise<void> {
     const { sandboxId, ownerSub: user, cubeSandboxId } = row
-    const lastActive = Math.max(row.lastActiveAt, redisActive, this.host.pendingActivity.get(sandboxId) ?? 0)
+    const lastActive = this.sharedActivityAt(row, redisActive)
     const timing = await this.host.effectiveTiming(user, row)
-    if (timing.idleMs != null && now - lastActive >= timing.idleMs) {
+    const graceMs = redisUnavailable ? REDIS_ACTIVITY_GRACE_MS : 0
+    if (cubeSandboxId && timing.idleMs != null && now - lastActive >= timing.idleMs + graceMs) {
       try {
-        await this.host.sleep(user, 'idle', undefined, sandboxId)
+        await this.host.sleep(user, 'idle', { action: 'idle', id: cubeSandboxId, epoch: row.leaseEpoch }, sandboxId)
         return
       } catch (err) {
         if (err instanceof OwnerBusy) return

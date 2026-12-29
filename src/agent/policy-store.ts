@@ -195,11 +195,12 @@ export class PolicyStore {
   async resolveEffectivePolicy(
     ownerSub: string,
     profile?: Partial<SandboxProfile>,
+    override?: UserPolicyOverride | null,
   ): Promise<EffectiveUserPolicy> {
-    await this.ensureSchema()
-    const userOverride = await this.getUserPolicy(ownerSub)
+    const userOverride = override === undefined ? await this.getUserPolicy(ownerSub) : override
     const tier = userOverride?.tierCode ? await this.getTier(userOverride.tierCode) : null
-    const resolvedProfileCode = userOverride?.profileCode || profile?.code || 'standard'
+    // A bound sandbox keeps its own profile when the account default changes.
+    const resolvedProfileCode = profile?.code || userOverride?.profileCode || 'standard'
     const baseProfile = BUILTIN_PROFILES[resolvedProfileCode] ?? BUILTIN_PROFILES.standard!
     const pIdlePolicy: IdlePolicy = profile?.defaultIdlePolicy ?? baseProfile.defaultIdlePolicy
     const pIdlePauseSec = profile?.idlePauseSec !== undefined ? profile.idlePauseSec : baseProfile.idlePauseSec

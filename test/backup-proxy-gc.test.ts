@@ -56,9 +56,19 @@ test('GC protects running, leased and changing sandboxes and defaults to dry-run
   const applied = await collectRepositories(adapter, run, true)
   assert.equal(applied.removed, 1)
   assert.deepEqual(calls.at(-1), ['alice', 'forget', '--prune', older])
+  const protectedPlan = await collectRepositories(adapter, async (_sandbox, args) => {
+    if (args.includes('--dry-run')) return JSON.stringify([{ keep: null, remove: [{ id: current }, { id: older }] }])
+    assert.deepEqual(args, ['forget', '--prune', older])
+    return ''
+  }, true)
+  assert.equal(protectedPlan.removed, 1)
   const denied = await collectRepositories(adapter, async () =>
-    JSON.stringify([{ keep: [{ id: older }], remove: [{ id: current }] }]), true)
+    JSON.stringify([{ keep: [], remove: [{ id: older }] }]), true)
   assert.equal(denied.failed, 1)
+  db.exec("INSERT INTO sandboxes VALUES ('fred','fred','2',TRUE,TRUE,NULL,'terminated')")
+  const missing = await collectRepositories(adapter, run)
+  assert.equal(missing.failed, 1)
+  assert.ok(!calls.some(call => call[0] === 'fred'))
   const raced = await collectRepositories(adapter, async (account, args) => {
     db.exec("UPDATE sandboxes SET lease_epoch = '10' WHERE sandbox_id = 'alice'")
     return run(account, args)

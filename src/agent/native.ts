@@ -7,9 +7,9 @@ export function rpc<T>(active: Active, method: string, request: Record<string, u
   return dshRpc<T>(active.handle, active.dshCookie, method, { request }, timeout)
 }
 
-export async function createDshSession(active: Active): Promise<string> {
+export async function createDshSession(active: Active, boundWorkspace?: string): Promise<string> {
   // AresClaw selects the sandbox. DSH assigns its own ID to the directory inside it.
-  const workspaceId = await ensureWorkspaceBound(active.handle, active.dshCookie)
+  const workspaceId = boundWorkspace ?? await ensureWorkspaceBound(active.handle, active.dshCookie)
   const { sessionId } = await rpc<{ sessionId: string }>(active, 'session/create', { workspaceId })
   return sessionId
 }

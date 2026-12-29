@@ -38,7 +38,7 @@ const columns = {
   dshCookieEnc: 'dsh_cookie_enc', poolLabel: 'pool_label', restoreDeadline: 'restore_deadline',
   lastSnapshotId: 'last_snapshot_id', pausedAt: 'paused_at',
 } as const
-type RuntimePatch = Partial<Pick<SandboxRecord, keyof typeof columns>>
+type RuntimePatch = Partial<Pick<SandboxRecord, keyof typeof columns>> & { activatedAt?: number }
 
 export interface SandboxOptions {
   restoreConcurrency?: number
@@ -59,7 +59,7 @@ export type ReservationRequest = Resources & Principal & (
 export interface Reservation {
   bind(cubeSandboxId: string): Promise<void>
   renew(): Promise<void>
-  release(reason: string): Promise<void>
+  release(reason: string, scope?: 'unbound'): Promise<void>
 }
 
 const owner = `sandbox_id=? AND lease_epoch=? AND EXISTS (
@@ -159,42 +159,72 @@ export class Sandboxes {
     return rows.map(sandbox)
   }
 
-  async createSandbox(ownerSub: string, name: string, profile: SandboxProfile): Promise<SandboxRecord> {
+  async createSandbox(ownerSub: string, name: string, profile: SandboxProfile, maxSandboxes?: number): Promise<SandboxRecord> {
     const cleanName = name.trim()
     if (!cleanName || cleanName.length > 64 || /[\x00-\x1f\x7f]/.test(cleanName)) {
       throw Object.assign(new Error('invalid-sandbox-name'), { statusCode: 400 })
     }
-    const sandboxId = 'sb-' + randomBytes(6).toString('hex')
-    const [row] = await this.db.rows(
-      `INSERT INTO sandboxes(
-        sandbox_id,owner_sub,name,profile_code,pool_label,template_id,
-        ephemeral,idle_policy,backup_enabled,session_persist,policy_version,cpu_mcpu,mem_mb
-      ) VALUES(?,?,?,?,?,?,?<>0,?,?<>0,?<>0,?,?,?) RETURNING *`,
-      sandboxId,
-      ownerSub,
-      cleanName,
-      ...initialProfileValues(profile),
-    )
-    if (!row) throw conflict('sandbox-create-failed')
-    return sandbox(row)
+    return this.db.write('sandboxes:' + ownerSub, async rows => {
+      if (maxSandboxes !== undefined) {
+        // The default sandbox occupies one slot before its first persistent row exists.
+        const [count] = await rows('SELECT COUNT(*) + 1 AS n FROM sandboxes WHERE owner_sub=? AND sandbox_id<>owner_sub', ownerSub)
+        if (Number(count!.n) >= maxSandboxes) throw full('sandbox-limit-reached')
+      }
+      const sandboxId = 'sb-' + randomBytes(6).toString('hex')
+      const [row] = await rows(
+        `INSERT INTO sandboxes(
+          sandbox_id,owner_sub,name,profile_code,pool_label,template_id,
+          ephemeral,idle_policy,backup_enabled,session_persist,policy_version,cpu_mcpu,mem_mb
+        ) VALUES(?,?,?,?,?,?,?<>0,?,?<>0,?<>0,?,?,?) RETURNING *`,
+        sandboxId,
+        ownerSub,
+        cleanName,
+        ...initialProfileValues(profile),
+      )
+      if (!row) throw conflict('sandbox-create-failed')
+      return sandbox(row)
+    })
   }
 
   async deleteSandbox(ownerSub: string, sandboxId: string): Promise<void> {
     if (sandboxId === ownerSub) throw conflict('cannot-delete-default-sandbox')
-    const [row] = await this.db.rows(
-      `DELETE FROM sandboxes WHERE sandbox_id=? AND owner_sub=? AND sandbox_state='terminated' RETURNING sandbox_id`,
-      sandboxId,
-      ownerSub,
-    )
-    if (!row) throw conflict('sandbox-busy-or-missing')
+    await this.db.write('sandboxes:' + ownerSub, async rows => {
+      // A never-started sandbox has no lease row to lock against a concurrent first wake.
+      await rows('INSERT INTO ac_environments(account) VALUES(?) ON CONFLICT(account) DO NOTHING', sandboxId)
+      const [lease] = await rows(`SELECT expires_ms>db_now_ms() AS busy FROM ac_environments WHERE account=?${this.lock}`, sandboxId)
+      const [row] = await rows(`SELECT 1 FROM sandboxes WHERE sandbox_id=? AND owner_sub=?
+        AND sandbox_state='terminated' AND cube_sandbox_id IS NULL${this.lock}`, sandboxId, ownerSub)
+      if (!row || lease?.busy) throw conflict('sandbox-busy-or-missing')
+      await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason='reservation-expired'
+        WHERE sandbox_id=? AND ended_at IS NULL AND cube_sandbox_id IS NULL AND expires_ms<=db_now_ms()`, sandboxId)
+      const [active] = await rows('SELECT 1 FROM sandbox_runs WHERE sandbox_id=? AND ended_at IS NULL', sandboxId)
+      if (active) throw conflict('sandbox-busy-or-missing')
+      await rows(`INSERT INTO ac_retained_archives(sandbox_id,owner_sub,lease_epoch,last_snapshot_id,repo_initialized,
+          s3_bytes,session_count,sessions_s3_bytes,artifact_count,artifacts_s3_bytes)
+        SELECT sandbox_id,owner_sub,lease_epoch,last_snapshot_id,repo_initialized,
+          s3_bytes,session_count,sessions_s3_bytes,artifact_count,artifacts_s3_bytes
+        FROM sandboxes WHERE sandbox_id=? AND (repo_initialized OR last_snapshot_id IS NOT NULL OR last_sync_revision>0
+          OR s3_bytes+sessions_s3_bytes+artifacts_s3_bytes>0 OR session_count+artifact_count>0)`, sandboxId)
+      // Retain the original usage and audit trail without keeping a live foreign key.
+      const payload = this.db.dialect === 'pg' ? 'row_to_json(r)::text' : `json_object(
+        'run_id',run_id,'sandbox_id',sandbox_id,'cube_sandbox_id',cube_sandbox_id,'lease_epoch',lease_epoch,
+        'principal_type',principal_type,'principal_id',principal_id,'pool_label',pool_label,'cpu_mcpu',cpu_mcpu,
+        'mem_mb',mem_mb,'started_at',started_at,'ended_at',ended_at,'end_reason',end_reason,
+        'expires_ms',expires_ms,'request_id',request_id,'worker_id',worker_id)`
+      await rows(`INSERT INTO ac_migration_archive(source,record_key,payload)
+        SELECT 'deleted-sandbox-run',run_id,${payload} FROM sandbox_runs r WHERE sandbox_id=?`, sandboxId)
+      await rows('DELETE FROM sandbox_runs WHERE sandbox_id=? AND ended_at IS NOT NULL', sandboxId)
+      await rows('DELETE FROM ac_environments WHERE account=?', sandboxId)
+      await rows('DELETE FROM sandboxes WHERE sandbox_id=? AND owner_sub=?', sandboxId, ownerSub)
+    })
   }
 
   /** Oldest running sandboxes owned by the same user, eligible for LRU pause eviction on quota overflow. */
   async findEvictableRunning(ownerSub: string, excludeSandboxId: string): Promise<SandboxRecord[]> {
     const rows = await this.db.rows(
       `SELECT * FROM sandboxes
-        WHERE owner_sub=? AND sandbox_id<>? AND sandbox_state='running' AND idle_policy='pause'
-        ORDER BY last_active_at ASC LIMIT 8`,
+        WHERE owner_sub=? AND sandbox_id<>? AND sandbox_state='running'
+        ORDER BY last_active_at ASC LIMIT 16`,
       ownerSub,
       excludeSandboxId,
     )
@@ -226,6 +256,18 @@ export class Sandboxes {
     return sandbox(row)
   }
 
+  // A peer can reattach to the same VM without changing its backup epoch.
+  async reclaimDestroy(previous: SandboxRecord, previousHolder: string, holder: string) {
+    const [row] = await this.db.rows(`UPDATE sandboxes SET lease_holder=?,updated_at=CURRENT_TIMESTAMP
+      WHERE sandbox_id=? AND owner_sub=? AND sandbox_state='running' AND cube_sandbox_id=?
+        AND lease_epoch=? AND lease_holder=? AND EXISTS (
+          SELECT 1 FROM ac_environments WHERE account=? AND holder=? AND expires_ms>db_now_ms()${this.lock}
+        ) RETURNING *`,
+      holder, previous.sandboxId, previous.ownerSub, previous.cubeSandboxId, previous.leaseEpoch, previousHolder,
+      previous.sandboxId, holder)
+    return row ? sandbox(row) : null
+  }
+
   // Lock the environment row while publishing its transition holder, so a late claimant cannot overwrite a successor.
   // When bumpEpoch is false (operating on an already-running VM), keep lease_epoch intact so active guest backups keep working.
   async claim(
@@ -242,7 +284,8 @@ export class Sandboxes {
         sandbox_id,owner_sub,name,profile_code,pool_label,template_id,
         ephemeral,idle_policy,backup_enabled,session_persist,policy_version,cpu_mcpu,mem_mb,lease_epoch,lease_holder,upstream_host)
       SELECT account,?,?,?,?,?,?<>0,?,?<>0,?<>0,?,?,?,1,holder,? FROM ac_environments
-      WHERE account=? AND holder=? AND expires_ms>db_now_ms()${this.lock}
+      WHERE account=? AND holder=? AND expires_ms>db_now_ms()
+        AND (account=? OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.sandbox_id=ac_environments.account AND s.owner_sub=?))${this.lock}
       ON CONFLICT(sandbox_id) DO UPDATE SET
         ${initializeDefault},
         lease_epoch=${epochExpr},
@@ -250,7 +293,7 @@ export class Sandboxes {
         restore_deadline=CASE WHEN sandboxes.lease_holder=excluded.lease_holder THEN sandboxes.restore_deadline END,
         lease_holder=excluded.lease_holder,upstream_host=excluded.upstream_host,updated_at=CURRENT_TIMESTAMP
       WHERE sandboxes.owner_sub=excluded.owner_sub
-      RETURNING *`, ownerSub, sandboxId, ...initialProfileValues(options?.profile), upstreamHost || null, sandboxId, holder)
+      RETURNING *`, ownerSub, sandboxId, ...initialProfileValues(options?.profile), upstreamHost || null, sandboxId, holder, ownerSub, ownerSub)
     if (!row) throw conflict('environment-lease-lost')
     return sandbox(row)
   }
@@ -270,6 +313,12 @@ export class Sandboxes {
       args.push(typeof value === 'boolean' ? Number(value) : typeof value === 'number' ? this.date(value) : value)
     }
     const finishing = patch.state && patch.state !== 'restoring'
+    // Publish the new activity floor with the running state, before another gateway can reclaim it.
+    if (patch.state === 'running' && patch.activatedAt !== undefined) {
+      const at = this.date(patch.activatedAt)
+      sets.push('last_active_at=CASE WHEN last_active_at<? THEN ? ELSE last_active_at END')
+      args.push(at, at)
+    }
     if (finishing) {
       sets.push('restore_id=NULL')
       if (patch.restoreDeadline === undefined) sets.push('restore_deadline=NULL')
@@ -306,6 +355,24 @@ export class Sandboxes {
       AND NOT EXISTS (SELECT 1 FROM ac_environments e WHERE e.account=s.sandbox_id AND e.expires_ms>db_now_ms())
       ORDER BY sandbox_id LIMIT ?`, this.date(beforeMs), afterId, limit)
     return rows.map(row => row.sandbox_id)
+  }
+
+  /** Release dangling quota runs when Cube confirms a paused sandbox is actually paused and unleased. */
+  async reconcilePaused(ids: ReadonlySet<string>): Promise<void> {
+    const all = [...ids]
+    for (let i = 0; i < all.length; i += 100) {
+      const batch = all.slice(i, i + 100)
+      await this.db.write('aresclaw.reconcile-paused', async rows => {
+        await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason='reconciled-paused'
+          WHERE ended_at IS NULL AND sandbox_id IS NOT NULL AND cube_sandbox_id IN (${batch.map(() => '?').join(',')})
+          AND EXISTS (
+            SELECT 1 FROM sandboxes s LEFT JOIN ac_environments e ON e.account=s.sandbox_id
+            WHERE s.sandbox_id=sandbox_runs.sandbox_id AND s.sandbox_state='paused'
+              AND s.cube_sandbox_id=sandbox_runs.cube_sandbox_id
+              AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
+          )`, ...batch)
+      })
+    }
   }
 
   /** Only for confirmed provider 404s. A list omission is not evidence that the VM disappeared. */
@@ -443,9 +510,9 @@ export class Sandboxes {
           WHERE ${guard} RETURNING run_id`, ttlMs, run, generation, ...actorArgs)
         if (!row) throw lost()
       },
-      release: async (reason) => {
+      release: async (reason, scope) => {
         await this.db.rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason=?
-          WHERE ${key}${batch ? '' : ' AND EXISTS (' + actor + ')'}`,
+          WHERE ${key}${scope === 'unbound' ? ' AND cube_sandbox_id IS NULL' : ''}${batch ? '' : ' AND EXISTS (' + actor + ')'}`,
           reason, run, generation, ...(batch ? [] : actorArgs))
       },
     }

@@ -19,20 +19,22 @@ export interface GatewayCache {
   getRoute(sandboxId: string): Promise<string | null>
   setRoute(sandboxId: string, sealed: string, ttlSec?: number): Promise<void>
   delRoute(sandboxId: string): Promise<void>
-  touchActivity(sandboxId: string, nowMs: number, ttlSec?: number): Promise<void>
-  getActivity(sandboxId: string): Promise<number | null>
-  getActivities(sandboxIds: string[]): Promise<Map<string, number>>
+  touchActivity(sandboxId: string, nowMs: number, ttlSec?: number, onError?: 'throw'): Promise<void>
+  getActivity(sandboxId: string, onError?: 'throw'): Promise<number | null>
+  getActivities(sandboxIds: string[], onError?: 'throw'): Promise<Map<string, number>>
   checkRateLimit(bucket: string, limit: number, windowSec: number): Promise<boolean>
   tryAcquireLock(name: string, token: string, ttlMs: number, onError?: 'throw'): Promise<boolean>
   renewLock(name: string, token: string, ttlMs: number): Promise<boolean>
   releaseLock(name: string, token: string): Promise<void>
-  getString(key: string): Promise<string | null>
+  getString(key: string, onError?: 'throw'): Promise<string | null>
   setString(key: string, value: string, ttlSec: number, nx?: boolean): Promise<boolean>
   delKey(key: string): Promise<void>
   close(): Promise<void>
 }
 
 export type RespValue = string | number | null | RespValue[] | Error
+
+class RedisReplyError extends Error {}
 
 interface Pending {
   resolve: (value: RespValue) => void
@@ -58,7 +60,7 @@ function parseResp(buf: Buffer, offset = 0): { value: RespValue; next: number } 
   const afterLine = lineEnd + 2
 
   if (prefix === 0x2b) return { value: line, next: afterLine } // '+'
-  if (prefix === 0x2d) return { value: new Error(line), next: afterLine } // '-'
+  if (prefix === 0x2d) return { value: new RedisReplyError(line), next: afterLine } // '-'
   if (prefix === 0x3a) return { value: Number(line), next: afterLine } // ':'
   if (prefix === 0x24) { // '$'
     const len = Number(line)
@@ -228,10 +230,9 @@ class RespConnection {
     }
     return new Promise<RespValue>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const idx = this.queue.indexOf(entry)
-        if (idx >= 0) this.queue.splice(idx, 1)
+        // All pipelined replies share one socket. Do not retry its other commands on close.
         this.socket?.destroy()
-        reject(new Error(`Redis command timeout: ${String(args[0])}`))
+        this.failAll(new Error(`Redis command timeout: ${String(args[0])}`))
       }, this.timeoutMs)
       timer.unref()
       const entry: Pending = { resolve, reject, timer }
@@ -271,10 +272,13 @@ end
 return 0
 `
 
+const circuitCooldownMs = 5_000
+
 export class RedisClient {
   private conn?: RespConnection
   private connecting?: Promise<RespConnection>
   private closed = false
+  private retryAt = 0
 
   constructor(readonly config: RedisConfig) {}
 
@@ -342,22 +346,35 @@ export class RedisClient {
     return this.connecting
   }
 
-  async command(args: Array<string | number>): Promise<RespValue> {
-    let attempt = 0
-    while (true) {
-      const conn = await this.ensureConnection()
-      try {
-        return await conn.command(args)
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        const failover = /READONLY|NOREPLICAS|LOADING|connection closed|socket not connected/i.test(msg)
-        if (failover) {
+  async command(args: Array<string | number>, mode?: 'invalidate'): Promise<RespValue> {
+    if (this.closed) throw new Error('RedisClient closed')
+    const cooling = Date.now() < this.retryAt
+    // Invalidation still gets a bounded attempt without admitting ordinary traffic.
+    if (cooling && mode !== 'invalidate') throw new Error('Redis circuit open')
+    const probing = !cooling && this.retryAt !== 0
+    if (probing) this.retryAt = Infinity // Only this command may probe after cooldown.
+    let healthy = false
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const conn = await this.ensureConnection()
+        try {
+          const reply = await conn.command(args)
+          healthy = true
+          return reply
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (!/READONLY|NOREPLICAS|LOADING|connection closed|socket not connected/i.test(msg)) {
+            healthy = err instanceof RedisReplyError
+            throw err
+          }
           if (this.conn === conn) this.conn = undefined
           conn.close()
+          if (attempt || this.closed) throw err
         }
-        if (!failover || attempt >= 1 || this.closed) throw err
-        attempt++
       }
+    } finally {
+      // A late result from another in-flight command cannot reset or extend the cooldown.
+      if (probing || !this.retryAt) this.retryAt = healthy ? 0 : Date.now() + circuitCooldownMs
     }
   }
 
@@ -408,29 +425,31 @@ export class RedisCache implements GatewayCache {
 
   async delRoute(sandboxId: string): Promise<void> {
     await this.safe(async () => {
-      await this.client.command(['DEL', this.key('route:' + sandboxId)])
+      await this.client.command(['DEL', this.key('route:' + sandboxId)], 'invalidate')
     }, undefined)
   }
 
-  async touchActivity(sandboxId: string, nowMs: number, ttlSec = 600): Promise<void> {
-    await this.safe(async () => {
+  touchActivity(sandboxId: string, nowMs: number, ttlSec = 600, onError?: 'throw'): Promise<void> {
+    const touch = async () => {
       await this.client.command(['SET', this.key('active:' + sandboxId), String(Math.floor(nowMs)), 'EX', Math.max(1, Math.floor(ttlSec))])
-    }, undefined)
+    }
+    return onError === 'throw' ? touch() : this.safe(touch, undefined)
   }
 
-  getActivity(sandboxId: string): Promise<number | null> {
-    return this.safe(async () => {
+  getActivity(sandboxId: string, onError?: 'throw'): Promise<number | null> {
+    const get = async () => {
       const value = await this.client.command(['GET', this.key('active:' + sandboxId)])
       if (typeof value !== 'string') return null
       const num = Number(value)
       return Number.isSafeInteger(num) ? num : null
-    }, null)
+    }
+    return onError === 'throw' ? get() : this.safe(get, null)
   }
 
-  async getActivities(sandboxIds: string[]): Promise<Map<string, number>> {
+  async getActivities(sandboxIds: string[], onError?: 'throw'): Promise<Map<string, number>> {
     const result = new Map<string, number>()
     if (!sandboxIds.length) return result
-    await this.safe(async () => {
+    const load = async () => {
       const keys = sandboxIds.map((id) => this.key('active:' + id))
       const reply = await this.client.command(['MGET', ...keys])
       if (!Array.isArray(reply)) return
@@ -441,7 +460,9 @@ export class RedisCache implements GatewayCache {
           if (Number.isSafeInteger(num)) result.set(sandboxIds[i]!, num)
         }
       }
-    }, undefined)
+    }
+    if (onError === 'throw') await load()
+    else await this.safe(load, undefined)
     return result
   }
 
@@ -473,11 +494,12 @@ export class RedisCache implements GatewayCache {
     }, undefined)
   }
 
-  getString(key: string): Promise<string | null> {
-    return this.safe(async () => {
+  getString(key: string, onError?: 'throw'): Promise<string | null> {
+    const get = async () => {
       const value = await this.client.command(['GET', this.key(key)])
       return typeof value === 'string' ? value : null
-    }, null)
+    }
+    return onError === 'throw' ? get() : this.safe(get, null)
   }
 
   setString(key: string, value: string, ttlSec: number, nx = false): Promise<boolean> {

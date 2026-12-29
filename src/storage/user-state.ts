@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { hash } from 'node:crypto'
 import { zstdCompressSync } from 'node:zlib'
 import { validUsername } from '../auth/accounts.js'
 import { decompressZstdAllFrames, parseDshSessions, parseTarEntries, type TarEntry } from './archive.js'
@@ -36,10 +36,6 @@ function keepPersonalPath(path: string, scope: StateScope) {
 const segment = /^[a-zA-Z0-9_-]{1,128}$/
 const sandboxSegment = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/
 
-function sha256(data: Buffer) {
-  return createHash('sha256').update(data).digest('hex')
-}
-
 /** Keep the original S3 layout, including the shorter prefix for the default sandbox. */
 export function userArchiveRoot(user: string, sandboxId = user): string {
   if (!validUsername(user) || !sandboxSegment.test(sandboxId)) throw new Error('Invalid user state object path')
@@ -74,7 +70,7 @@ function sessionIdFromRef(ref: BlobRef, sandboxId?: string, user?: string): stri
 export async function matchesStoredBlob(storage: StorageBackend, ref: BlobRef): Promise<boolean> {
   if (storage.matchesBlob) return storage.matchesBlob(ref)
   const data = await storage.get(ref.key)
-  return !!data && data.length === ref.bytes && sha256(data) === ref.sha256
+  return !!data && data.length === ref.bytes && hash('sha256', data) === ref.sha256
 }
 
 // Bound concurrent object-store requests for accounts with long conversation histories.
@@ -105,7 +101,7 @@ export async function reusableStateParts(
     const prefix = userArchiveRoot(user, sandboxId) + '/revs/'
     if (!indexRef.key.startsWith(prefix) || !/^[a-zA-Z0-9_-]+\/index\.json$/.test(indexRef.key.slice(prefix.length))) return reused
     const raw = await storage.get(indexRef.key)
-    if (!raw || sha256(raw) !== indexRef.sha256) return reused
+    if (!raw || hash('sha256', raw) !== indexRef.sha256) return reused
     const index = JSON.parse(raw.toString('utf8')) as UserIndex
     if (index.revision !== previous.revision || !Array.isArray(index.sessions)) return reused
     for (const summary of index.sessions) summaries.set(summary.sessionId, summary)
@@ -174,7 +170,7 @@ export async function saveUserState(
   function prepare(records: Buffer[], sessionId?: string) {
     const data = pack(records)
     const key = userStateKey(user, version, sessionId, sandboxId)
-    return { name: key, sessionId, data, ref: { key, bytes: data.length, sha256: sha256(data) } }
+    return { name: key, sessionId, data, ref: { key, bytes: data.length, sha256: hash('sha256', data) } }
   }
   const uploads = [prepare(profile)]
   for (const [id, part] of parts) {
@@ -189,7 +185,7 @@ export async function saveUserState(
 
 async function verified(storage: StorageBackend, ref: BlobRef): Promise<Buffer> {
   const buf = await storage.get(ref.key)
-  if (!buf || buf.length !== ref.bytes || sha256(buf) !== ref.sha256) {
+  if (!buf || buf.length !== ref.bytes || hash('sha256', buf) !== ref.sha256) {
     throw new Error('DSH state archive checksum mismatch')
   }
   return buf

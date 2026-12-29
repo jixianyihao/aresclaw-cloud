@@ -2,6 +2,7 @@
 """Root-only CubeSandbox helper. One request line on envd stdin, no public listener."""
 import base64
 import json
+from http.client import HTTPSConnection
 import os
 import re
 import signal
@@ -201,27 +202,52 @@ def check_backup_mounts():
             check(not line.split(b" ", 5)[4].startswith(prefixes))
 
 
+def recovery_point(config, deadline, snapshot=None, previous=""):
+    repo = urlsplit(config["repository"][5:])
+    auth = base64.b64encode(f"{repo.username}:{repo.password}".encode()).decode()
+    headers = {"Authorization": "Basic " + auth}
+    path = repo.path + "commit"
+    if snapshot:
+        path += "/" + snapshot
+        headers["X-Previous-Snapshot"] = previous
+    conn = HTTPSConnection(repo.hostname, repo.port, timeout=remaining(deadline))
+    try:
+        conn.request("POST" if snapshot else "GET", path, headers=headers)
+        response = conn.getresponse()
+        check(response.status == 200)
+        value = response.read(65).decode("ascii")
+        check(not value or SNAPSHOT.fullmatch(value))
+        return value
+    finally:
+        conn.close()
+
+
 def backup(config, deadline, forced):
     for root in (WORK, DSH):
         user_directory(root)
     check_backup_mounts()
     args = ["backup", "--host", "workspace", "--no-scan", "--exclude-file", str(EXCLUDES)]
+    previous = recovery_point(config, deadline)
+    pending = RUN / "unconfirmed"
+    # Never let an incomplete or unacknowledged snapshot suppress the next retry.
+    forced = forced or not previous or pending.exists()
     if not forced:
         args.append("--skip-if-unchanged")
+    pending.touch()
     exclusions = excluded(config)
     for path in exclusions:
         args.extend(["--exclude", str(DSH / path)])
     ignored, large = workspace_exclusions(deadline)
-    # A global size filter would silently drop large personal plugin or Skill binaries.
-    if any(name not in exclusions and (DSH / name).exists() for name in ("profiles", "skills", "agent-skills")):
-        ignored.extend(large)
-    else:
-        args.extend(["--exclude-larger-than", "100M"])
+    # The project size limit must not exclude DSH attachments, profiles or Skills.
+    ignored.extend(large)
     output = backup_paths(config, args, ignored, deadline)
     summary = json.loads(output.splitlines()[-1])
     snapshot = summary.get("snapshot_id")
     check(summary["message_type"] == "summary" and
           ((not forced and not snapshot) or SNAPSHOT.fullmatch(snapshot)))
+    if snapshot:
+        recovery_point(config, deadline, snapshot, previous)
+    pending.unlink()
     (RUN / "last").touch()
     return {"snapshotId": snapshot, "skippedLargeFiles": len(large)}
 
@@ -309,6 +335,9 @@ def control(request):
     validate(request)
     action, epoch = request["action"], request["epoch"]
     deadline = time.monotonic() + 280
+    if action == "start":
+        # Probe the proxy before publishing credentials, without holding the control lock.
+        recovery_point(request, time.monotonic() + 10)
     with lock("control.lock", deadline):
         current = state()
         check(int(epoch) >= int(current.get("epoch", "-1")))
@@ -325,7 +354,7 @@ def control(request):
                         request.setdefault(key, current[key])
             start_daemon()
             save(request)
-            return {}
+            return {"commitVersion": 1} if action == "start" else {}
         else:
             check(action in ("init", "restore", "snapshot"))
             check(action == "snapshot" or not current.get("repository"))

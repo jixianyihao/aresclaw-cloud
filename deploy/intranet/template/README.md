@@ -25,7 +25,9 @@ Cube 注册只生成镜像模板和别名。网关按 [业务模板表](../sql/R
 | [web.patch.yml](overlay/aresclaw/web.patch.yml) | 映射到 `/opt/aresclaw/web.patch.yml`。按插件约定配置加载入口 |
 | `site.env` 的 `DSH_ALLOW_OUT` 或生产站点的 `allowOut` | 填写 DNS、插件及依赖所需的具体出站目标。生产清单另加入备份代理和 S3 预签名端点 |
 
-[Dockerfile](Dockerfile) 在断网构建步骤将 `overlay/` 复制到 `/opt/`。构建不会安装企业插件依赖。UID 1000 需要能读取插件，镜像中不要写入用户数据、私钥、访问令牌或站点密钥。
+[Dockerfile](Dockerfile) 解包时排除归档内的 `web.patch.yml`，再将 `overlay/` 复制到 `/opt/`。内网镜像使用本目录的补丁，不会自动继承 `guest/web.patch.yml` 的改动。构建不会安装企业插件依赖。UID 1000 需要能读取插件，镜像中不要写入用户数据、私钥、访问令牌或站点密钥。
+
+允许用户安装 Skill 的模板应将 `/home/user/.agents/skills` 留空或不创建该目录。[来宾启动逻辑](../../../src/runtime/envd-control.ts)将它链接到 `/home/user/.dsh-cloud/agent-skills`。如果恢复出的备份已经包含目标目录，镜像中同名的非空目录会阻止建立链接，导致 DSH 无法启动。
 
 内网清单使用 `ARES_DSH_PLUGIN_MODE=1`，模型及授权由插件管理。OAuth 登录后，网关建立或重建 DSH 登录态时把 `Cookie: w3-sso=<access_token>` 交给认证插件。后续对话使用 DSH 会话。密码登录没有 OAuth 令牌。接入后验证身份映射和日志脱敏。
 

@@ -7,6 +7,7 @@ import { loadRedisConfig, RedisCache, RedisClient } from '../src/storage/redis.j
 interface MockRedisState {
   store: Map<string, { value: string; expiresAt: number | null }>
   readonly: boolean
+  silent?: boolean
   password?: string
   selectedDb: number
   commands: string[][]
@@ -92,6 +93,7 @@ async function startMockRedis(
       buf = Buffer.from(rest)
       for (const args of commands) {
         state.commands.push(args)
+        if (state.silent) continue
         const cmd = args[0]!.toUpperCase()
         if (cmd === 'AUTH') {
           if (args[1] === state.password) {
@@ -312,6 +314,42 @@ it('discovers master via Sentinel and automatically fails over on READONLY demot
   assert.equal(masterB.state.store.get('ares:route:alice')?.value, 'v1:on-master-b')
 })
 
+it('cuts off a silent Redis connection, admits one recovery probe and resumes normal traffic', async t => {
+  const redis = await startMockRedis(t)
+  const client = new RedisClient({
+    mode: 'standalone', host: redis.host, port: redis.port, db: 0, tls: false, prefix: 'ares:', commandTimeoutMs: 150,
+  })
+  const cache = new RedisCache(client)
+  t.after(() => cache.close())
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  await cache.setRoute('alice', 'ready')
+  await cache.setRoute('paused', 'stale')
+  redis.state.commands.length = 0
+  redis.state.silent = true
+  const strictLock = () => cache.tryAcquireLock('oauth-refresh:alice', 'pod-a', 10_000, 'throw')
+  const results = await Promise.all([cache.getRoute('alice'), cache.getActivity('alice'), cache.checkRateLimit('ip', 1, 60)])
+  assert.deepEqual(results, [null, null, false])
+  assert.equal(redis.state.commands.length, 3)
+  await assert.rejects(strictLock(), /circuit open/)
+  assert.equal(await cache.getString('key'), null)
+  assert.equal(redis.state.commands.length, 3)
+
+  t.mock.timers.tick(5000)
+  await Promise.all([cache.getRoute('alice'), cache.getActivity('alice'), cache.setRoute('alice', 'ignored')])
+  assert.equal(redis.state.commands.length, 4)
+  redis.state.silent = false
+  await cache.delRoute('paused')
+  assert.equal(redis.state.store.has('ares:route:paused'), false)
+  t.mock.timers.tick(4999)
+  await assert.rejects(strictLock(), /circuit open/)
+  t.mock.timers.tick(1)
+  assert.equal(await cache.getRoute('alice'), 'ready')
+  assert.equal(await strictLock(), true)
+  assert.equal(await strictLock(), false)
+  await assert.rejects(client.command(['INVALID']), /unknown command/)
+  assert.equal(await client.command(['PING']), 'PONG')
+})
+
 it('degrades gracefully without throwing when Redis is unreachable', async (t) => {
   const temp = await startMockRedis(t)
   const deadPort = temp.port
@@ -332,5 +370,5 @@ it('degrades gracefully without throwing when Redis is unreachable', async (t) =
   assert.equal(await cache.getActivity('alice'), null)
   assert.equal(await cache.checkRateLimit('ip', 5, 60), false)
   assert.equal(await cache.tryAcquireLock('governance', 'pod-a', 1000), false)
-  await assert.rejects(cache.tryAcquireLock('governance', 'pod-a', 1000, 'throw'))
+  await assert.rejects(cache.tryAcquireLock('governance', 'pod-a', 1000, 'throw'), /circuit open/)
 })

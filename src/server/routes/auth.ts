@@ -2,11 +2,12 @@ import formbody from '@fastify/formbody'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { IncomingMessage } from 'node:http'
 import { TaskBusy } from '../../agent/native.js'
+import { OAuthStateUnavailable } from '../../auth/sessions.js'
 import { PORTAL_CSP, renderLoginHtml, type ServerContext } from '../context.js'
 import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
 
 /** Only page loads redirect. API calls must report expiration to the current tab. */
-export function loginRequired(req: IncomingMessage, reply: FastifyReply, ctx: ServerContext) {
+function loginRequired(req: IncomingMessage, reply: FastifyReply, ctx: ServerContext) {
   const unauthorized = () => reply.code(401).send({ error: 'login-required' })
   if (req.method !== 'GET') return unauthorized()
   const url = new URL(req.url || '/', ctx.resolveExpectedOrigin(req))
@@ -17,6 +18,31 @@ export function loginRequired(req: IncomingMessage, reply: FastifyReply, ctx: Se
   if (!['/', '/_ac', '/_ac/'].includes(page) && !(route.sandboxId && page === '/index.html')) return unauthorized()
   const origin = route.mode === 'subdomain' ? config.publicOrigin : undefined
   return reply.code(303).header('location', portalPath('/_ac/login', route.sandboxId, origin)).send('')
+}
+
+/** Portal and HTTP proxy share one origin check and one session refresh policy. */
+export async function authenticateWeb(req: IncomingMessage, reply: FastifyReply, ctx: ServerContext) {
+  const { config, sessions } = ctx.deps
+  const expectedOrigin = ctx.resolveExpectedOrigin(req)
+  if (!isSandboxOriginAllowed(req, expectedOrigin, config.workspaceDomain)) {
+    reply.code(403).send('')
+    return
+  }
+  const session = await ctx.resolveSession(req)
+  if (session && !session.oauth) return { session, expectedOrigin }
+  if (session) {
+    try {
+      if (await sessions.refreshOAuth(session, req, reply.raw)) return { session, expectedOrigin }
+      reply.code(503).header('retry-after', '1').send({ error: 'oauth-refresh-busy' })
+      return
+    } catch (err) {
+      if (err instanceof OAuthStateUnavailable) throw err
+      await sessions.revoke(session.token)
+      reply.raw.setHeader('set-cookie', sessions.buildClearCookie())
+    }
+  }
+  loginRequired(req, reply, ctx)
+  return
 }
 
 /** Authentication routes: OAuth callback, password login form, and logout. */

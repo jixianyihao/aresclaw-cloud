@@ -7,8 +7,10 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { Environments, openDatabase, OwnerBusy, SandboxKeys } from '../src/agent/db.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { SecretBox } from '../src/auth/seal.js'
 import { CubeSandboxRuntime } from '../src/runtime/cubesandbox.js'
+import { ModelProxy } from '../src/proxy/model-proxy.js'
 import { AccountSandboxPool, userManifestKey } from '../src/runtime/pool.js'
 import { ResumeStore } from '../src/runtime/resume-store.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
@@ -136,7 +138,7 @@ async function fixture(t: TestContext, seeded = true) {
     await keys.record({sandboxId:user,cubeSandboxId:cubeId,account:user,provider:'cubesandbox',envdToken})
     await store.save(user,cubeId,1,{cubeId,dshPid,launchPath,traffic,template,createdAt:100})
   }
-  function processPool(activeCount = 1, coldStart = false) {
+  function processPool(activeCount = 1, coldStart = false, sandboxes?: Sandboxes) {
     const runtime = new CubeSandboxRuntime(cfg,360000,path.resolve('guest'),undefined,keys,store)
     if (coldStart) {
       runtime.control.dshLaunch = async () => ({ ready:true, dshPid, launchPath })
@@ -148,7 +150,7 @@ async function fixture(t: TestContext, seeded = true) {
     runtime.control.exportArchive = async () => archive
     runtime.control.fingerprint = async () => ({ fingerprint:'fp',workEntries:1,dshEntries:0 })
     return new AccountSandboxPool({
-      runtime, storage, getUserSessionState: () => ({ activeCount,lastActiveAt:1000 }),
+      runtime, storage, sandboxes, getUserSessionState: () => ({ activeCount,lastActiveAt:1000 }),
       clock: () => state.now,
       idleTimeoutMs:60000,syncIntervalMs:30000,renewIntervalMs:15000,
       native:{enabled:()=>true,earlyMs:1000,batchSize:2,environments:env},
@@ -183,6 +185,22 @@ it('resumes an existing pause with a v1 manifest and sealed binding, then writes
   assert.equal(state.creates + state.deletes, 0)
   assert.equal(state.connects, 2)
   await second.shutdownAll()
+})
+
+it('issues an instance-bound relay token for a batch Cube without a resume store', async t => {
+  const { cfg, keys, user } = await fixture(t, false)
+  const providers = { 'minimax-cn': { upstreamBaseUrl: 'https://model.invalid', upstreamApiKey: 'fixture' } }
+  const proxy = new ModelProxy({ providers })
+  const runtime = new CubeSandboxRuntime(
+    { ...cfg, pluginMode: false, modelProxyUrl: 'https://relay.invalid' }, 360000, path.resolve('guest'), proxy, keys,
+  )
+  const attach = t.mock.method(runtime.control, 'attach')
+  const handle = await runtime.create(user, { sandboxId: 'batch-job' })
+  t.after(() => runtime.detach(handle))
+  const key = await keys.getActive(handle.id)
+  assert.ok(key?.envd_token)
+  const expected = new ModelProxy({ providers }).issueToken(user, handle.id, key.envd_token)
+  assert.equal(attach.mock.calls[0]!.arguments[2].MINIMAX_CN_API_KEY, expected)
 })
 
 it('configures M4 on creation only for the direct owner, without putting the key in the patch or handle', async t => {
@@ -283,6 +301,38 @@ it('clears credentials across replicas when CubeSandbox confirms 404 loss on ren
   await second.shutdownAll()
 })
 
+for (const outcome of ['paused', 'unconfirmed', 'read failed']) {
+  it('accounts for a resumed VM when process verification fails, rollback=' + outcome, async t => {
+    const { db, env, id, user, state, processPool } = await fixture(t)
+    const sandboxes = new Sandboxes(db)
+    await sandboxes.ensure()
+    const owner = await env.acquire(user)
+    const row = await sandboxes.claim(user, owner.holder)
+    await sandboxes.setPolicy(user, { ephemeral: false, idlePolicy: 'pause', backupEnabled: false, sessionPersist: true },
+      row.version, row.leaseEpoch)
+    await sandboxes.update(user, row.leaseEpoch, { state: 'paused', cubeSandboxId: id })
+    await owner.release()
+    const confirmed = outcome === 'paused'
+    if (outcome === 'unconfirmed') t.mock.method(CubeSandboxRuntime.prototype, 'pause', async () => false)
+    if (outcome === 'read failed') {
+      const get = sandboxes.get.bind(sandboxes)
+      t.mock.method(sandboxes, 'get', (key: string) => {
+        if (state.vm === 'running') throw Error('db-unavailable')
+        return get(key)
+      })
+    }
+    state.dshPid++
+    await assert.rejects(processPool(1, false, sandboxes).wake(user), /verify suspended/)
+    assert.equal(state.vm, confirmed ? 'paused' : 'running')
+    const runs = await db.rows('SELECT cube_sandbox_id,expires_ms FROM sandbox_runs WHERE ended_at IS NULL')
+    assert.equal(runs.length, confirmed ? 0 : 1)
+    if (!confirmed) {
+      assert.equal(runs[0]?.cube_sandbox_id, id)
+      assert.equal(runs[0]?.expires_ms, null)
+    }
+  })
+}
+
 it('keeps a live binding for retry after connect, process verification or DSH authentication fails', async t => {
   const { processPool, state, user, store, keys, id } = await fixture(t)
   const first = processPool()
@@ -333,6 +383,13 @@ it('keeps both bindings for one owner without mistaking a named sandbox for the 
   }
   state.vm = 'running'
   assert.equal(await runtime.recoverPaused(user, null, user), null)
+  await assert.rejects(runtime.recoverPaused('ws-001122334455', null, user), /credentials unavailable/)
+  state.vm = 'missing'
+  assert.equal(await runtime.recoverPaused('ws-001122334455', null, user), null)
+  assert.equal(await keys.getActive(id), null)
+  assert.ok(await keys.getActive('unrelated'))
+  bindings.delete('ws-001122334455')
+  state.vm = 'running'
   assert.deepEqual((await runtime.reconcile()).running, bindings)
   assert.equal(state.connects + state.creates + state.deletes, 0)
 })

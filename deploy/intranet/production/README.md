@@ -84,7 +84,7 @@ python3 production/deploy.py control --site "$site"
 ```sql
 GRANT CONNECT ON DATABASE aresclaw TO ac_restic;
 GRANT USAGE ON SCHEMA public TO ac_restic;
-GRANT SELECT (sandbox_id, owner_sub, lease_epoch, repo_initialized, backup_enabled),
+GRANT SELECT (sandbox_id, owner_sub, lease_epoch, repo_initialized, backup_enabled, last_snapshot_id),
       UPDATE (repo_initialized, last_snapshot_id, updated_at)
 ON public.sandboxes TO ac_restic;
 ```
@@ -117,6 +117,8 @@ python3 production/deploy.py status --site "$site"
 站点示例默认关闭 SDK 客户端（`sdkClients: false`）。启用后，`runConcurrency` 默认为每副本 4 个任务，实际并发还受 `tenant_quotas`、计算节点资源和调度速率限制。治理管理接口需单独配置 `ARES_ADMIN_TOKEN`。
 
 ## 五、升级与回退
+
+**切换快照确认协议时，升级和回退都需要维护窗口，已运行 008 的站点也适用。** 先按[备份代理切换说明](../backup-proxy/README.md#快照确认协议切换)处理旧实例，核对代理对 `last_snapshot_id` 的读取权限。新网关启动前执行 `migrate`，核对[迁移 009 至 010](../sql/README.md) 已生效。全部代理和来宾模板切换完成、验证新建实例能备份和恢复后，再恢复流量。
 
 **从 006 及更早版本升级时不能混跑新旧网关。** 按[业务库迁移说明](../sql/README.md#保留已有沙盒和会话)排空业务，停旧网关、备份代理和 GC 后执行 `migrate`，再核对上面的代理授权。使用同版本的网关、备份代理和 SDK，GC 及导出工具也要同步更新。迁移提交后如需回到旧表结构，先恢复对应的业务库恢复点，再发布旧程序。
 

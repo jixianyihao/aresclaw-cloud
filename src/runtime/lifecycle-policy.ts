@@ -21,6 +21,11 @@ export function modeOf(policy: SandboxPolicy): LifecycleMode {
   return policy.idlePolicy === 'none' ? 'standalone' : policy.idlePolicy
 }
 
+// A governance override must not discard the only copy of a persistent workspace.
+export function governedIdlePolicy(policy: SandboxPolicy, requested: SandboxPolicy['idlePolicy']) {
+  return requested === 'kill' && !policy.ephemeral && !policy.backupEnabled ? policy.idlePolicy : requested
+}
+
 export interface LifecycleTimingOverrides {
   /** Idle seconds before pause/kill; null/undefined uses default, ignored when idlePolicy === 'none'. */
   idlePauseSec?: number | null

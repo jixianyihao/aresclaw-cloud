@@ -27,6 +27,9 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
   }
   const idle = Promise.withResolvers<void>()
   const waiting = Promise.withResolvers<void>()
+  const beforeState = { run: async () => {} }
+  const reasons: string[] = []
+  const observedStates: string[] = []
   const handle = (user: string): SandboxHandle => ({
     provider: 'cubesandbox', user, id: 'cube-id', cubeSandboxId: 'cube-id',
     serviceUrl: 'https://gateway.invalid', serviceToken: 'fixture',
@@ -65,7 +68,9 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
       case '/api/session/create':
         stats.createdIn.push(JSON.parse(String(opts.body)).payload.args.request.workspaceId)
         return reply({ sessionId: 'session' })
-      case '/api/session/state': return reply({ cursor: 0, running: false, pendingInput: [] })
+      case '/api/session/state':
+        await beforeState.run()
+        return reply({ cursor: 0, running: false, pendingInput: [] })
       case '/api/session/prompt': {
         stats.prompts++
         const request = JSON.parse(String(opts.body)).payload.args.request
@@ -74,6 +79,11 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
         return reply({ accepted: true })
       }
       case '/api/session/wait':
+        if (reasons.length) {
+          observedStates.push((await tasks.get('client:alice', requestId)).state)
+          const reason = reasons.shift()
+          return reply({ reason, state: { running: true, pendingInput: reason === 'input-required' ? [{}] : [] } })
+        }
         waiting.resolve()
         await idle.promise
         return reply({ reason: 'idle', state: { running: false, cursor: 4 } })
@@ -124,7 +134,7 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
     }
     throw Error('worker did not finish')
   }
-  return { db, stats, start, result, idle, waiting, tasks, worker, sandboxes }
+  return { db, stats, start, result, idle, waiting, tasks, worker, sandboxes, reasons, observedStates, beforeState }
 }
 
 it('charges the SDK client, renews an outbound-only task every 60s and releases its isolated VM', async t => {
@@ -162,6 +172,90 @@ it('charges the SDK client, renews an outbound-only task every 60s and releases 
   t.mock.timers.tick(60_000)
   await nextTurn()
   assert.equal(stats.renew, 2)
+})
+
+it('reuses a personal session created before shutdown when a peer dispatches the prompt', async t => {
+  const { beforeState, db, stats, start, worker, tasks, idle } = await fixture(t)
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  beforeState.run = async () => { entered.resolve(); await resume.promise }
+  const id = await start('personal')
+  await entered.promise
+  const closing = worker.close()
+  resume.resolve()
+  await closing
+  assert.equal((await tasks.get('client:alice', id)).state, 'queued')
+  assert.equal(stats.prompts, 0)
+  await db.rows('UPDATE ac_runs SET updated_ms=0 WHERE id=?', id)
+  const peer = new AgentWorker(worker.opts)
+  idle.resolve()
+  await peer.tick()
+  for (let i = 0; i < 100 && stats.prompts === 0; i++) await nextTurn()
+  await peer.close()
+  assert.equal(stats.createdIn.length, 1)
+  assert.equal(stats.prompts, 1)
+  assert.equal((await tasks.get('client:alice', id)).state, 'succeeded')
+})
+
+it('returns to running between two human approvals and waits again', async t => {
+  const { start, reasons, observedStates, tasks, waiting, idle, result } = await fixture(t)
+  reasons.push('input-required', 'timeout', 'input-required')
+  const id = await start('personal')
+  await waiting.promise
+  assert.deepEqual(observedStates, ['running', 'waiting', 'running'])
+  assert.equal((await tasks.get('client:alice', id)).state, 'waiting')
+  idle.resolve()
+  assert.equal((await result(id)).state, 'succeeded')
+})
+
+for (const cancel of [false, true]) for (const failDelete of [false, true]) {
+  it(`drains before dispatch, cancel=${cancel}, failDelete=${failDelete}`, async t => {
+    const { worker, tasks, start, stats, idle, db, result } = await fixture(t)
+    stats.failDelete = failDelete
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    t.mock.method(worker.opts.batchRuntime!.control, 'startDshAndWait', async () => {
+      entered.resolve()
+      await resume.promise
+      return { dshPid: 1, launchPath: '/?token=fixture' }
+    })
+    const id = await start()
+    await entered.promise
+    if (cancel) await tasks.cancel('client:alice', id)
+    const closing = worker.close()
+    idle.resolve()
+    resume.resolve()
+    await closing
+    assert.equal(stats.prompts, 0)
+    assert.equal(stats.destroy, 1)
+    const run = await tasks.get('client:alice', id)
+    assert.equal(run.state, cancel ? 'cancelled' : 'queued')
+    assert.equal(run.worker, null)
+    const active = await db.rows('SELECT 1 FROM sandbox_runs WHERE ended_at IS NULL')
+    assert.equal(active.length, failDelete ? 1 : 0)
+    if (failDelete && !cancel) {
+      await db.rows('UPDATE sandbox_runs SET expires_ms=0 WHERE request_id=?', id)
+      await db.rows('UPDATE ac_runs SET updated_ms=0 WHERE id=?', id)
+      stats.failDelete = false
+      const peer = new AgentWorker(worker.opts)
+      try {
+        await peer.tick()
+        assert.equal((await result(id)).state, 'succeeded')
+      } finally { await peer.close() }
+      assert.equal(stats.prompts, 1)
+    }
+  })
+}
+
+it('drains dispatched work without requeueing it', async t => {
+  const { start, worker, waiting, idle, result, stats } = await fixture(t)
+  const id = await start()
+  await waiting.promise
+  const closing = worker.close()
+  idle.resolve()
+  await closing
+  assert.equal((await result(id)).state, 'succeeded')
+  assert.equal(stats.prompts, 1)
 })
 
 it('does not fall back to an interactive Cube template when sandbox policies are enabled', async t => {

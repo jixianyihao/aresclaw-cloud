@@ -66,13 +66,14 @@ it('migrates a multi-sandbox PG account without mixing instances, snapshots or u
   { skip: !process.env.ARES_TEST_PG }, async () => {
     const pool = new Pool({ connectionString: process.env.ARES_TEST_PG })
     const schema = 'migration_' + randomBytes(12).toString('hex')
-    const files = (await readdir(migrations)).filter(f => /^00[1-8]_.*\.sql$/.test(f)).sort()
-    assert.equal(files.length, 8)
+    const files = (await readdir(migrations)).filter(f => /^\d{3}_.*\.sql$/.test(f)).sort()
+    assert.ok(files.includes('009_session_creates.sql'))
+    assert.ok(files.includes('010_retained_archives.sql'))
     const client = await pool.connect()
     try {
       await client.query(`BEGIN; CREATE SCHEMA ${schema}; SET LOCAL search_path = ${schema}, pg_catalog`)
       // Standalone installs already have the six schemas but no ac_schema_migrations.
-      // Their first managed upgrade replays 001..006 before applying 007 and 008.
+      // Their first managed upgrade replays 001..006 before applying the later migrations.
       const scripts = await Promise.all(files.map(async file =>
         (await readFile(new URL(file, migrations), 'utf8')).replace(/\bpublic\b/g, schema)))
       const baseline = scripts.slice(0, 6)
@@ -93,6 +94,9 @@ it('migrates a multi-sandbox PG account without mixing instances, snapshots or u
         JOIN ac_sandbox_keys k ON k.sandbox_id=p.sandbox_id WHERE w.workspace_id='ws-b'`)
       assert.deepEqual(original.rows, [{ workspace_id: 'ws-b', sealed: 'sealed-ws-b', cube_sandbox_id: 'vm-b' }])
       await client.query(upgrade)
+      const created = await client.query(`INSERT INTO ac_session_creates(owner,ticket,sandbox_id)
+        VALUES('client:owner','request:retry','ws-b') RETURNING session_id,synced,preparing_until_ms`)
+      assert.deepEqual(created.rows, [{ session_id: null, synced: false, preparing_until_ms: null }])
 
       const sandboxes = await client.query({ rowMode: 'array', text: `
         SELECT sandbox_id, owner_sub, name, cube_sandbox_id, sandbox_state, last_snapshot_id,

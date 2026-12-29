@@ -262,8 +262,9 @@ it('supports multi-sandbox CRUD, immutable standard policy, subdomain/path isola
   assert.match(portalHtml, /id="sandboxBar"/)
   assert.match(portalHtml, /id="newSandboxProfile"/)
   assert.match(portalHtml, /新建沙盒/)
+  assert.match(portalHtml, /创建并进入/)
   assert.doesNotMatch(portalHtml, /工作区|删除当前项目/)
-  assert.match(portalHtml, /id="policyLockedNotice"/)
+  assert.doesNotMatch(portalHtml, /沙盒设置|自动暂停|自动销毁|备份沙盒文件|生命周期|完整 DSH/)
   const portalJsRes = await reqAs(aliceCookie, '/_ac/portal.js')
   assert.equal(portalJsRes.status, 200)
   const portalJs = await portalJsRes.text()
@@ -548,9 +549,12 @@ with tempfile.TemporaryDirectory() as tmp:
     work, home = root / "project", root / "dsh"
     work.mkdir()
     (home / "profiles").mkdir(parents=True)
+    (home / "attachments").mkdir()
+    with (home / "attachments" / "input.bin").open("wb") as attachment:
+        attachment.truncate(100 * 1024 * 1024 + 1)
     g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=root / "exclude",
              start_daemon=lambda: None, user_directory=lambda p: None, private_directory=lambda p: None,
-             check_backup_mounts=lambda: None,
+             check_backup_mounts=lambda: None, recovery_point=lambda *args: "",
              workspace_exclusions=lambda deadline: ([], []))
     if os.name == "nt":
         g.update(lock=lambda *args: nullcontext())
@@ -560,7 +564,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert res["snapshotId"] == snapshot
         cmd = cli.call_args.args[0]
         assert str(home / "profiles") in cmd, cmd
-        assert "--exclude-larger-than" in cmd and "100M" in cmd
+        assert "--exclude-larger-than" not in cmd and str(home / "attachments") not in cmd, cmd
+        assert res["skippedLargeFiles"] == 0
         # Reject out-of-range jitterSec
         bad = dict(req, jitterSec=999)
         try:

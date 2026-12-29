@@ -3,7 +3,7 @@ import type { UserGovernanceStore } from '../agent/governance.js'
 import type { NativePolicy } from '../agent/native.js'
 import { BUILTIN_PROFILES, sandboxPolicyFromProfile, type BusinessTemplates, type SandboxProfile } from '../agent/templates.js'
 import { boundProfileCode, type SandboxRecord, type Sandboxes } from '../agent/sandboxes.js'
-import { lifecycleTiming, policyForMode, type SandboxPolicy } from './lifecycle-policy.js'
+import { governedIdlePolicy, lifecycleTiming, policyForMode, type SandboxPolicy } from './lifecycle-policy.js'
 import type { ActiveEntry, SandboxStatusView, SandboxSummaryView } from './pool-types.js'
 import type { SandboxRuntime } from './types.js'
 import type { BackupControl } from './sandbox-run.js'
@@ -32,29 +32,13 @@ export interface SandboxManagerDeps {
 export class SandboxManager {
   constructor(private readonly deps: SandboxManagerDeps) {}
 
-  async resolveProfile(user: string, profileCode?: string): Promise<SandboxProfile | undefined> {
-    if (!this.deps.templates && !this.deps.governance) return undefined
-    let base: SandboxProfile | undefined
-    if (this.deps.templates) {
-      base = await this.deps.templates.profileForAccount(user, profileCode)
-    } else if (profileCode && Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, profileCode)) {
-      base = { ...BUILTIN_PROFILES[profileCode]!, cubeTemplateId: 'dsh-standard' }
-    }
-    if (!this.deps.governance) return base
-    let eff = await this.deps.governance.resolveEffectivePolicy(user, base)
-    if (!base && !this.deps.templates) {
-      const builtin = BUILTIN_PROFILES[eff.profileCode] ?? BUILTIN_PROFILES.standard!
-      base = { ...builtin, cubeTemplateId: 'dsh-standard' }
-    } else if (this.deps.templates && !profileCode && eff.profileCode !== base?.code) {
-      // A user default selects a template only for an unbound sandbox.
-      // Resolve its resource defaults before applying tier and user overrides.
-      base = await this.deps.templates.profileForAccount(user, eff.profileCode)
-      eff = await this.deps.governance.resolveEffectivePolicy(user, base)
-    }
-    if (!base) return undefined
+  async resolveProfile(user: string, profileCode?: string, mode?: 'inspect'): Promise<SandboxProfile | undefined> {
+    const { governance, templates } = this.deps
+    if (!governance) return templates?.profileForAccount(user, profileCode, mode)
+    const { profile, effective: eff } = await governance.profilePolicy(user, templates, { boundCode: profileCode, mode })
+    const base = profile ?? { ...(BUILTIN_PROFILES[eff.profileCode] ?? BUILTIN_PROFILES.standard!), cubeTemplateId: 'dsh-standard' }
     return {
       ...base,
-      defaultIdlePolicy: eff.idlePolicy,
       idlePauseSec: eff.idlePauseSec,
       pauseRetentionSec: eff.pauseRetentionSec,
       defaultCpuMcpu: eff.cpuMcpu,
@@ -71,29 +55,28 @@ export class SandboxManager {
   }
 
   async getUserGovernanceSummary(user: string) {
-    if (!this.deps.governance) return null
-    const profile = await this.resolveProfile(user).catch(() => undefined)
-    return this.deps.governance.getUserSandboxSummary(user, profile)
+    return this.deps.governance?.getUserSandboxSummary(user, this.deps.templates) ?? null
   }
 
-  async effectiveTiming(user: string, row?: SandboxRecord, profile?: SandboxProfile) {
-    // Detached pauses have no in-memory profile. Never expire one on a guessed retention.
-    if (!profile && row?.state === 'paused' && this.deps.templates) {
-      profile = await this.deps.templates.profileForAccount(user, boundProfileCode(row))
+  async effectiveTiming(user: string, row?: SandboxRecord) {
+    const { templates, governance } = this.deps
+    if (!governance) {
+      const profile = row?.idlePolicy === 'pause' || row?.state === 'paused'
+        ? await templates?.profileForAccount(user, boundProfileCode(row)) : undefined
+      return row ? { ...lifecycleTiming(row, profile), idlePolicy: row.idlePolicy }
+        : { timeoutSeconds: 86400, idleMs: this.deps.idleTimeoutMs, pauseRetentionMs: null, idlePolicy: 'pause' as const }
     }
-    if (!this.deps.governance) {
-      return row ? lifecycleTiming(row, { pauseRetentionSec: profile?.pauseRetentionSec })
-        : { timeoutSeconds: 86400, idleMs: this.deps.idleTimeoutMs, pauseRetentionMs: null }
-    }
-    const resolvedProfile = profile ?? (await this.resolveProfile(user, boundProfileCode(row)).catch(() => undefined))
-    const eff = await this.deps.governance.resolveEffectivePolicy(user, resolvedProfile)
-    const policy: SandboxPolicy = row
-      ? { ...row, idlePolicy: eff.idlePolicy }
-      : { ephemeral: false, idlePolicy: eff.idlePolicy, backupEnabled: true, sessionPersist: true }
-    return lifecycleTiming(policy, {
-      idlePauseSec: eff.idlePauseSec,
+    // Resolve temporary admin overrides afresh. They are never the sandbox's saved mode.
+    const { effective: eff } = await governance.profilePolicy(user, templates, { boundCode: boundProfileCode(row) })
+    // The template supplies defaults at creation. Only explicit governance may override a saved mode.
+    const useSavedMode = row && eff.sources.idle === 'profile'
+    const idlePolicy = !row ? eff.idlePolicy : useSavedMode ? row.idlePolicy : governedIdlePolicy(row, eff.idlePolicy)
+    const policy = { ephemeral: false, backupEnabled: true, sessionPersist: true, ...row, idlePolicy }
+    const timing = lifecycleTiming(policy, {
+      idlePauseSec: useSavedMode && idlePolicy !== eff.idlePolicy ? undefined : eff.idlePauseSec,
       pauseRetentionSec: eff.pauseRetentionSec === null && eff.idlePolicy === 'pause' ? 0 : eff.pauseRetentionSec,
     })
+    return { ...timing, idlePolicy }
   }
 
   async assertOwnedSandbox(user: string, sandboxId: string): Promise<SandboxRecord | null> {
@@ -147,17 +130,20 @@ export class SandboxManager {
       })
     }
     if (!hasDefault) {
+      const { governance, templates } = this.deps
+      const code = (await governance?.getUserPolicy(user))?.profileCode ?? undefined
+      const profile = await templates?.profileForAccount(user, code, 'inspect') ?? profiles.get(code ?? 'standard') ?? defaultProfile
       const status = await this.deps.getSharedStatus(user)
       result.unshift({
         sandboxId: user,
         name: '默认沙盒',
-        profileCode: defaultProfile.code,
+        profileCode: profile.code,
         isDefault: true,
         state: status.state,
         lastActiveAt: this.deps.getUserSessionState(user).lastActiveAt || this.deps.clock(),
         createdAt: status.createdAt ?? this.deps.clock(),
-        allowSkillInstall: defaultProfile.allowSkillInstall,
-        userPolicyMutable: defaultProfile.userPolicyMutable,
+        allowSkillInstall: profile.allowSkillInstall,
+        userPolicyMutable: profile.userPolicyMutable,
       })
     }
     return result
@@ -171,16 +157,8 @@ export class SandboxManager {
     if (!profile.visible && profileCode !== 'standard') {
       throw Object.assign(new Error('profile-not-allowed'), { statusCode: 403 })
     }
-    if (this.deps.governance) {
-      const [eff, existing] = await Promise.all([
-        this.deps.governance.resolveEffectivePolicy(user, profile),
-        this.deps.sandboxes.listByOwner(user),
-      ])
-      if (existing.length >= eff.maxSandboxes) {
-        throw Object.assign(new Error('sandbox-limit-reached'), { statusCode: 429 })
-      }
-    }
-    const row = await this.deps.sandboxes.createSandbox(user, name, profile)
+    const policy = await this.deps.governance?.resolveEffectivePolicy(user, profile)
+    const row = await this.deps.sandboxes.createSandbox(user, name, profile, policy?.maxSandboxes)
     return {
       sandboxId: row.sandboxId,
       name: row.name,

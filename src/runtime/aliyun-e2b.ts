@@ -43,44 +43,29 @@ export class AliyunE2BRuntime implements SandboxRuntime {
   }
 
   async create(user: string, _options: SandboxCreateOptions): Promise<SandboxHandle> {
-    const dsAlias = `AC_DS_${randomBytes(20).toString('hex')}`
-    const mmAlias = `AC_MM_${randomBytes(20).toString('hex')}`
     if (this.cfg.template === 'code-interpreter-v1') {
       throw new Error('Set E2B_TEMPLATE to the prebuilt native DSH Web template')
     }
 
+    const envs: Record<string, string> = {}
+    const replacements = new Map<string, { placeholder: string; value: string }[]>()
+    for (const [prefix, alias, value, url] of [
+      ['DEEPSEEK', 'DS', this.cfg.deepseekApiKey, this.cfg.deepseekBaseUrl],
+      ['MINIMAX_CN', 'MM', this.cfg.minimaxApiKey, this.cfg.minimaxBaseUrl],
+    ] as const) {
+      if (!value) continue
+      const placeholder = `AC_${alias}_${randomBytes(20).toString('hex')}`
+      envs[prefix + '_API_KEY'] = placeholder
+      envs[prefix + '_BASE_URL'] = url
+      const { host, port } = new URL(url)
+      const key = port ? host : host + ':443'
+      replacements.set(key, [...(replacements.get(key) ?? []), { placeholder, value }])
+    }
     const rules: Record<string, SandboxNetworkRule[]> = {}
-    if (this.cfg.deepseekApiKey) {
-      const targetHost = new URL(this.cfg.deepseekBaseUrl).host
-      const ruleKey = targetHost.includes(':') ? targetHost : `${targetHost}:443`
-      rules[ruleKey] = [
-        {
-          transform: {
-            headers: {
-              'fc.sandbox.network.header-value-replacements': JSON.stringify([
-                { placeholder: dsAlias, value: this.cfg.deepseekApiKey },
-              ]),
-            },
-          },
-        },
-      ]
+    for (const [host, values] of replacements) {
+      const headers = { 'fc.sandbox.network.header-value-replacements': JSON.stringify(values) }
+      rules[host] = [{ transform: { headers } }]
     }
-    if (this.cfg.minimaxApiKey) {
-      const targetHost = new URL(this.cfg.minimaxBaseUrl).host
-      const ruleKey = targetHost.includes(':') ? targetHost : `${targetHost}:443`
-      rules[ruleKey] = [
-        {
-          transform: {
-            headers: {
-              'fc.sandbox.network.header-value-replacements': JSON.stringify([
-                { placeholder: mmAlias, value: this.cfg.minimaxApiKey },
-              ]),
-            },
-          },
-        },
-      ]
-    }
-
     const network = { allowPublicTraffic: false, rules }
 
     const started = Date.now()
@@ -115,15 +100,6 @@ export class AliyunE2BRuntime implements SandboxRuntime {
         createdAt: created,
         renewedAt: created,
         meta: { sandbox, sandboxId: sandbox.sandboxId } satisfies AliyunSandboxMeta,
-      }
-      const envs: Record<string, string> = {}
-      if (this.cfg.deepseekApiKey) {
-        envs.DEEPSEEK_API_KEY = dsAlias
-        envs.DEEPSEEK_BASE_URL = this.cfg.deepseekBaseUrl
-      }
-      if (this.cfg.minimaxApiKey) {
-        envs.MINIMAX_CN_API_KEY = mmAlias
-        envs.MINIMAX_CN_BASE_URL = this.cfg.minimaxBaseUrl
       }
       this.control.attach(handle, sandbox, envs)
       handle.startupMs = { create: created - started }

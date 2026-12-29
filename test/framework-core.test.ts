@@ -4,129 +4,15 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { zstdCompressSync } from 'node:zlib'
 import { openDatabase } from '../src/agent/db.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
 import { envdRelay } from '../src/runtime/cube-relay.js'
 import { ClusterRuntimeRegistry } from '../src/runtime/factory.js'
 import { AccountSandboxPool, type PoolLifecycleObserver } from '../src/runtime/pool.js'
 import { StandbySandboxPool } from '../src/runtime/standby-pool.js'
-import type { GuestControl, SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
+import type { SandboxHandle } from '../src/runtime/types.js'
+import { makeFakeRuntime, mockDshServer } from './fixtures/mock-sandbox.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
-
-function createTarZst(files: Array<{ path: string; content: Buffer }>): Buffer {
-  const blocks: Buffer[] = []
-  for (const f of files) {
-    const hdr = Buffer.alloc(512, 0)
-    hdr.write(f.path, 0, Math.min(100, Buffer.byteLength(f.path)), 'utf8')
-    hdr.write('0000644\0', 100, 'ascii')
-    hdr.write('0000000\0', 108, 'ascii')
-    hdr.write('0000000\0', 116, 'ascii')
-    hdr.write(f.content.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii')
-    hdr.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0', 136, 'ascii')
-    hdr.fill(0x20, 148, 156)
-    hdr.write('0', 156, 'ascii')
-    hdr.write('ustar\0', 257, 'ascii')
-    hdr.write('00', 263, 'ascii')
-    let sum = 0
-    for (let i = 0; i < 512; i++) sum += hdr[i]!
-    hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii')
-    blocks.push(hdr)
-    if (f.content.length > 0) {
-      blocks.push(f.content)
-      const pad = (512 - (f.content.length % 512)) % 512
-      if (pad) blocks.push(Buffer.alloc(pad, 0))
-    }
-  }
-  blocks.push(Buffer.alloc(1024, 0))
-  return zstdCompressSync(Buffer.concat(blocks))
-}
-
-function makeFakeDshServer() {
-  const srv = http.createServer((req, res) => {
-    if (req.url?.startsWith('/?token=')) {
-      res.writeHead(302, { 'set-cookie': 'dsh_sid=fw-cookie; Path=/; HttpOnly', location: '/' }).end()
-      return
-    }
-    if (req.url === '/api/workspace/create') {
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-        type: 'server-response',
-        result: { ok: true, value: { workspace: { workspaceId: 'ws-fw', title: '我的云空间' } } },
-      }))
-      return
-    }
-    if (req.url?.startsWith('/api/')) {
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-        type: 'server-response',
-        result: { ok: true, value: { items: [] } },
-      }))
-      return
-    }
-    res.writeHead(200, { 'content-type': 'text/html' }).end('<html>ok</html>')
-  })
-  return new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address() as { port: number }
-      resolve({
-        url: `http://127.0.0.1:${addr.port}`,
-        close: () => new Promise((r) => {
-          srv.closeAllConnections()
-          srv.close(() => r())
-        }),
-      })
-    })
-  })
-}
-
-function makeFakeRuntime(dshUrl: string, clock: () => number, provider: SandboxRuntime['provider'] = 'cubesandbox') {
-  let seq = 0
-  const pausedIds = new Set<string>()
-  const destroyedIds = new Set<string>()
-  const emptyWs = createTarZst([{ path: 'README.md', content: Buffer.from('framework-core') }])
-  const emptyDsh = createTarZst([{
-    path: 'sessions/proj/s1/events.jsonl',
-    content: Buffer.from('{"type":"header","sessionId":"s1"}\n'),
-  }])
-  const control: GuestControl = {
-    async startDshAndWait() { return { dshPid: 321, launchPath: '/?token=fw-tok' } },
-    async stopDsh() {},
-    async fingerprint() { return { workspaceHash: 'fw-w1', dshHash: 'fw-d1', workspaceFiles: 1, dshFiles: 1 } },
-    async exportArchive(_h, kind) { return kind === 'workspace' ? emptyWs : emptyDsh },
-    async importArchive() {},
-    async run() { return { exitCode: 0, stdout: '', stderr: '' } },
-    async readFile() { return '' },
-  }
-  const runtime: SandboxRuntime = {
-    provider,
-    control,
-    async create(user, opts) {
-      const id = `fw-sbx-${++seq}`
-      return {
-        id,
-        user,
-        sandboxId: opts?.sandboxId ?? user,
-        profileCode: opts?.profileCode ?? 'standard',
-        provider,
-        serviceUrl: dshUrl,
-        serviceToken: 'fw-service-tok',
-        cubeSandboxId: id,
-        createdAt: clock(),
-        renewedAt: clock(),
-        meta: { cubeTemplate: 'dsh-standard' },
-      }
-    },
-    async extend(h) { h.renewedAt = clock(); return !destroyedIds.has(h.id) },
-    async pause(h) { pausedIds.add(h.id); return true },
-    async connect(h) {
-      if (!pausedIds.has(h.id)) return null
-      pausedIds.delete(h.id)
-      h.renewedAt = clock()
-      return { connect: 5 }
-    },
-    async destroy(h) { pausedIds.delete(h.id); destroyedIds.add(h.id) },
-  }
-  return { runtime, pausedIds, destroyedIds }
-}
 
 describe('Core sandbox allocation & connection framework', () => {
   it('ClusterRuntimeRegistry manages named clusters, default switching, and ID validation', () => {
@@ -244,14 +130,14 @@ describe('Core sandbox allocation & connection framework', () => {
 
   it('AccountSandboxPool exposes observer hooks, inspectSandbox, listActiveSnapshots, forcePause, and forceStop', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ares-fw-pool-'))
-    const dsh = await makeFakeDshServer()
+    const dsh = await mockDshServer()
     const db = await openDatabase(dir)
     try {
       let now = Date.UTC(2026, 6, 1, 10, 0, 0)
       const governance = new UserGovernanceStore(db)
       await governance.ensure()
       const storage = new LocalFsStorage(join(dir, 's3'))
-      const { runtime, pausedIds, destroyedIds } = makeFakeRuntime(dsh.url, () => now)
+      const { runtime, pausedIds, destroyedIds } = makeFakeRuntime(dsh.url, () => now, 'cubesandbox')
 
       const pool = new AccountSandboxPool({
         runtime,
@@ -273,7 +159,7 @@ describe('Core sandbox allocation & connection framework', () => {
       }
       const unsub = pool.addObserver(obs)
 
-      const opened = await pool.open('alice')
+      const opened = await pool.wake('alice')
       assert.equal(opened.handle.id, 'fw-sbx-1')
       assert.deepEqual(observed, ['start:alice:fw-sbx-1'])
 
@@ -297,9 +183,9 @@ describe('Core sandbox allocation & connection framework', () => {
       assert.equal(pausedIds.has('fw-sbx-1'), true)
       assert.ok(observed.includes('pause:alice:90'))
 
-      // Resume via open()
+      // Resume via wake()
       now += 30_000
-      const resumed = await pool.open('alice')
+      const resumed = await pool.wake('alice')
       assert.equal(resumed.handle.id, 'fw-sbx-1')
       assert.ok(observed.includes('resume:alice:fw-sbx-1'))
 

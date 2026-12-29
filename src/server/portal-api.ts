@@ -1,7 +1,6 @@
 import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { SessionStore } from '../auth/sessions.js'
-import type { WebGrant } from '../auth/web-oauth.js'
+import type { SessionStore, UserSession } from '../auth/sessions.js'
 import { extractFileFromTarZst, normalizeArchivePath } from '../storage/archive.js'
 import type { StorageBackend, UserIndex, UserManifest } from '../storage/types.js'
 import { isEmptyWorkspace } from '../storage/user-state.js'
@@ -24,7 +23,7 @@ export interface PortalApiDeps {
   pool: AccountSandboxPool
   storage: StorageBackend
   sessions: SessionStore
-  oauth?: WebGrant
+  session?: UserSession
   webAssets?: boolean
   sandboxId?: string
   publicOrigin?: string
@@ -131,7 +130,8 @@ export async function handlePortalApi(
 
   if (pathname === '/_ac/api/sandboxes' && method === 'GET') {
     const sandboxes = await deps.pool.listSandboxes(user)
-    sendJson(res, 200, { sandboxes: sandboxes.map(item => portalSandbox(item, user, deps)) })
+    sendJson(res, 200, { supportsSandboxCreation: deps.pool.supportsSandboxCreation,
+      sandboxes: sandboxes.map(item => portalSandbox(item, user, deps)) })
     return true
   }
 
@@ -303,7 +303,7 @@ export async function handlePortalApi(
   if (pathname === '/_ac/api/wake' && method === 'POST') {
     deps.sessions.touch(user)
     deps.pool.recordActivity?.(sandboxId)
-    await deps.pool.wake(user, deps.oauth, sandboxId)
+    await deps.sessions.withOAuthRenewal(deps.session, req, res, grant => deps.pool.wake(user, grant, sandboxId))
     sendJson(res, 200, {
       state: 'running',
       sandbox_id: sandboxId,
@@ -314,17 +314,22 @@ export async function handlePortalApi(
 
   if (pathname === '/_ac/api/sync' && method === 'POST') {
     deps.sessions.touch(user)
-    const manifest = await deps.pool.sync(user, 'manual', sandboxId)
+    const manifest = await deps.sessions.withOAuthRenewal(deps.session, req, res,
+      grant => deps.pool.sync(user, 'manual', sandboxId, grant))
     if (manifest && manifest.user !== user) {
       sendJson(res, 404, { error: 'no-archive' })
       return true
     }
     const index = manifest ? await deps.storage.getJson<UserIndex>(manifest.indexBlob.key) : null
+    const skippedLargeFiles = deps.pool.getStatus?.(sandboxId)?.skippedLargeFiles ?? 0
     sendJson(res, 200, {
       revision: manifest?.revision ?? 0,
       updatedAt: manifest?.updatedAt ?? null,
       fileCount: index?.files.length ?? 0,
       sessionCount: index?.sessions.length ?? 0,
+      includesFiles: !!manifest && (!!manifest.guestSnapshot || !isEmptyWorkspace(manifest.workspaceBlob)),
+      includesSessions: !!manifest && manifest.sessionPersist !== false,
+      skippedLargeFiles,
     })
     return true
   }

@@ -4,8 +4,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
+import { Pool } from 'pg'
 import { Environments, openDatabase, type Database } from '../src/agent/db.js'
 import { Sandboxes, boundProfileCode } from '../src/agent/sandboxes.js'
+import { UserGovernanceStore } from '../src/agent/governance.js'
 import { BUILTIN_PROFILES } from '../src/agent/templates.js'
 import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 
@@ -34,6 +36,99 @@ async function owned(db: Database, w: Sandboxes, account: string = randomUUID())
   }
   return { account, lease, sandbox, request }
 }
+
+it('blocks a concurrent first wake while deleting a never-started sandbox', { skip: !process.env.ARES_TEST_PG }, () =>
+  fixture(async (db, a) => {
+    const owner = randomUUID()
+    const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
+    const { sandboxId } = await a.createSandbox(owner, 'unused', profile)
+    const peer = new Pool({ connectionString: process.env.ARES_TEST_PG, lock_timeout: 250 })
+    let checked = false
+    const deleting = new Sandboxes({
+      ...db,
+      write: (key, fn) => db.write(key, rows => fn(async <T extends Record<string, unknown>>(
+        sql: string, ...args: (string | number | null)[]
+      ) => {
+        if (sql.startsWith('SELECT 1 FROM sandboxes')) {
+          checked = true
+          await assert.rejects(peer.query('INSERT INTO ac_environments(account) VALUES($1)', [sandboxId]), { code: '55P03' })
+        }
+        return rows<T>(sql, ...args)
+      })),
+    })
+    try {
+      await deleting.deleteSandbox(owner, sandboxId)
+      assert.ok(checked)
+    } finally {
+      await peer.end()
+    }
+  }))
+
+it('retains usage and snapshot ownership without counting deleted sandboxes', () =>
+  fixture(async (db, a) => {
+    const owner = randomUUID()
+    const gov = new UserGovernanceStore(db)
+    const { sandboxId } = await a.createSandbox(owner, 'deleted', { ...BUILTIN_PROFILES.standard!, cubeTemplateId: 'std' })
+    await gov.upsertUserPolicy(owner, { s3QuotaBytes: 500 })
+    await db.rows(`UPDATE sandboxes SET s3_bytes=400,sessions_s3_bytes=50,artifacts_s3_bytes=40,
+      last_snapshot_id='snap',repo_initialized=TRUE,session_count=1,artifact_count=1 WHERE sandbox_id=?`, sandboxId)
+    const before = await gov.clusterOverview()
+    await a.deleteSandbox(owner, sandboxId)
+    const summary = await gov.getUserSandboxSummary(owner)
+    assert.deepEqual(summary.sandboxes, [])
+    assert.equal(summary.storage.quotaPct, 98)
+    assert.equal(summary.storage.warning, true)
+    const after = await gov.clusterOverview()
+    assert.equal(after.s3TotalBytes, before.s3TotalBytes)
+    assert.equal(after.totalSandboxes, before.totalSandboxes - 1)
+    assert.equal(after.usersOver80PctQuota, before.usersOver80PctQuota)
+    const [archive] = await db.rows('SELECT * FROM ac_retained_archives WHERE owner_sub=? AND sandbox_id=?', owner, sandboxId)
+    assert.equal(archive?.last_snapshot_id, 'snap')
+    assert.ok(!('envd_token_enc' in archive!))
+  }))
+
+it('allows deletion only after a never-bound startup reservation expires', () =>
+  fixture(async (db, a, b) => {
+    const account = randomUUID()
+    const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
+    const { sandboxId } = await a.createSandbox(account, 'abandoned', profile)
+    const lease = await new Environments(db, 60_000).acquire(sandboxId)
+    const { leaseEpoch } = await a.claim(sandboxId, lease.holder, undefined, { ownerSub: account })
+    const run = await a.reserve({ principalType: 'human', principalId: account, sandboxId, leaseEpoch })
+    await lease.release()
+    await assert.rejects(b.deleteSandbox(account, sandboxId), { statusCode: 409 })
+    await db.rows('UPDATE sandbox_runs SET expires_ms=1 WHERE sandbox_id=?', sandboxId)
+    await b.deleteSandbox(account, sandboxId)
+    await assert.rejects(run.bind('late'), { statusCode: 409 })
+    const archived = await db.rows("SELECT payload FROM ac_migration_archive WHERE source='deleted-sandbox-run'")
+    const saved = archived.map(r => JSON.parse(String(r.payload))).find(r => r.sandbox_id === sandboxId)
+    assert.equal(saved?.end_reason, 'reservation-expired')
+  }))
+
+it('archives completed runs on delete and refuses to remove live reservations', () =>
+  fixture(async (db, a, b) => {
+    const account = randomUUID()
+    const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
+    const { sandboxId } = await a.createSandbox(account, 'history', profile)
+    const lease = await new Environments(db, 60_000).acquire(sandboxId)
+    const { leaseEpoch } = await a.claim(sandboxId, lease.holder, undefined, { ownerSub: account })
+    const run = await a.reserve({ principalType: 'human', principalId: account, sandboxId, leaseEpoch })
+    const id = randomUUID()
+    await run.bind(id)
+    await a.update(sandboxId, leaseEpoch, { state: 'running', cubeSandboxId: id })
+    await a.update(sandboxId, leaseEpoch, { state: 'terminated' })
+    await assert.rejects(b.deleteSandbox(account, sandboxId), { statusCode: 409 })
+    await run.release('destroyed')
+    await lease.release()
+    await assert.rejects(b.deleteSandbox('other', sandboxId), { statusCode: 409 })
+    await b.deleteSandbox(account, sandboxId)
+    assert.equal(await a.get(sandboxId), null)
+    const archived = await db.rows("SELECT payload FROM ac_migration_archive WHERE source='deleted-sandbox-run'")
+    assert.ok(archived.some(x => JSON.parse(String(x.payload)).cube_sandbox_id === id))
+    const stale = await new Environments(db, 60_000).acquire(sandboxId)
+    await assert.rejects(a.claim(sandboxId, stale.holder, undefined, { ownerSub: account }), { statusCode: 409 })
+    await stale.release()
+  }))
 
 it('initializes an imported default sandbox from the account profile only on its first claim', () =>
   fixture(async (db, a, b) => {

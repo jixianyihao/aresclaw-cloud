@@ -34,6 +34,16 @@ class Production(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.config(**overrides)
 
+    def test_subdomain_routing_requires_a_shared_cookie_and_a_distinct_portal(self):
+        site = dict(publicHost="portal.team.internal", workspaceDomain="ws.team.internal", cookieDomain=".team.internal")
+        for override in (dict(workspaceDomain="team.internal"), dict(cookieDomain=""),
+                         dict(cookieDomain="eam.internal"), dict(cookieDomain="ws.team.internal"),
+                         dict(cookieDomain="portal.team.internal")):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.config(**{**site, **override})
+        self.config(**site)
+        self.config(**{**site, "publicHost": "team.internal", "cookieDomain": "team.internal"})
+
     def test_ha_and_credential_isolation(self):
         def env(apps):
             pod = apps[-1]["spec"]["template"]["spec"]

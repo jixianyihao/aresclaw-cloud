@@ -45,7 +45,17 @@
 | GC 身份 | `GC_DATABASE_URL`、`GC_S3_ACCESS_KEY`、`GC_S3_SECRET_KEY`。允许维护仓库和删除旧对象 |
 | 单文件导出身份 | `DUMP_DATABASE_URL`、`DUMP_S3_ACCESS_KEY`、`DUMP_S3_SECRET_KEY`。只读授权沙盒的 PG 归属、状态和快照，S3 限定该仓库的 List/Get。由运维平台绑定 `DUMP_SANDBOX_ID`，未设置时沿用旧变量 `DUMP_WORKSPACE` |
 
-代理 PG 角色需读取 `sandboxes` 的 `sandbox_id, owner_sub, lease_epoch, backup_enabled, repo_initialized`，并更新 `repo_initialized, last_snapshot_id, updated_at`。GC 角色需读取沙盒状态和快照，在 `ac_environments` 上读取、插入和更新 `account, holder, expires_ms`。无需建表权限。
+代理 PG 角色需读取 `sandboxes` 的 `sandbox_id, owner_sub, lease_epoch, backup_enabled, repo_initialized, last_snapshot_id`，并更新 `repo_initialized, last_snapshot_id, updated_at`。GC 角色需读取沙盒状态和快照，在 `ac_environments` 上读取、插入和更新 `account, holder, expires_ms`。无需建表权限。
+
+### 快照确认协议切换
+
+1. 暂停新分配、定时唤醒和热备补充。用当前版本为所有启用备份的实例完成最终备份，核对快照并验证恢复。暂停实例也要逐一核对，必要时先用当前版本恢复运行。未备份或恢复未验证的实例必须保留，不能为切换协议直接销毁。
+2. 排空已验证的旧实例和旧热备。切换模板别名不会更新已存在的实例。升级前补授代理对 `last_snapshot_id` 的读取权限。
+3. 在维护窗口内同步切换全部代理和所有使用 `ac-backupd` 的模板。旧助手不会确认快照，新助手无法使用旧代理。用新实例验证备份、确认和恢复后再开放分配。回退时同样先验证当前恢复点，再同步回退两端。
+
+启用备份时，助手先读取 `GET /{sandbox_id}/commit` 验证代理，再向网关返回 `commitVersion=1`。保留的旧实例须停止旧版备份进程并更新助手后才能启用备份。启动确认只表示协议可用，仍需验证首次快照和恢复。
+
+助手在备份前读取 `GET /{sandbox_id}/commit`，Restic 成功退出并返回完整快照 ID 后才提交 `POST /{sandbox_id}/commit/{id}`。代理核对当前租约、对象和原恢复点。失败时保留已确认的恢复点，下一轮强制备份。
 
 ## 故障定位
 
@@ -70,9 +80,9 @@ docker build -f backup-proxy/Dockerfile --target gc \
   --build-arg GATEWAY_IMAGE="$GATEWAY_IMAGE" -t "$GC_IMAGE" "$RESTIC_BIN_DIR"
 ```
 
-[GC 定时任务](gc-cronjob.yaml) 默认上海时间 03:00 预览。替换镜像、S3 和 Secret 引用，私有 CA 挂载后按需设置 `NODE_EXTRA_CA_CERTS` 和 `SSL_CERT_FILE`。任务只选 `terminated`、启用备份、已初始化且有恢复点的沙盒，逐个申请网关过渡操作使用的 PG 租约。已被占用的沙盒会跳过。
+[GC 定时任务](gc-cronjob.yaml) 默认上海时间 03:00 预览。替换镜像、S3 和 Secret 引用，私有 CA 挂载后按需设置 `NODE_EXTRA_CA_CERTS` 和 `SSL_CERT_FILE`。任务只检查 `terminated`、启用备份、已初始化的沙盒。缺少已确认恢复点时报告失败且不清理。其余沙盒逐个申请网关过渡操作使用的 PG 租约。已被占用的沙盒会跳过。
 
-`node dist/backup-proxy/gc.js` 按 `--keep-last 20 --keep-hourly 24 --keep-daily 7` 预览，输出沙盒数、计划删除数、实际删除数、跳过数和失败数。有失败项时退出码非零。启用 `--apply` 后，程序先确认当前恢复点在保留集合内，再次复核租约、状态和快照，按预览的完整 ID 执行 `forget --prune`。运行中、暂停中和已删除 PG 记录的仓库均不在本次清理范围内。
+`node dist/backup-proxy/gc.js` 按 `--keep-last 20 --keep-hourly 24 --keep-daily 7` 预览，输出沙盒数、计划删除数、实际删除数、跳过数和失败数。有失败项时退出码非零。预览中必须能找到当前恢复点，即使它超出保留窗口也会从删除列表中排除。启用 `--apply` 后，再次复核租约、状态和快照，按预览的完整 ID 执行 `forget --prune`。运行中、暂停中和已删除 PG 记录的仓库均不在本次清理范围内。
 
 ### 不启动沙盒导出单个文件
 

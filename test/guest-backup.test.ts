@@ -37,6 +37,7 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   const renewed = Promise.withResolvers<void>()
   let pid = 100
   let fail = false
+  let supportsCommit = false
   // Exercise the actual E2B SDK over loopback Connect RPC, with no Cube or PG service.
   const server = http.createServer(async (req, res) => {
     assert.equal(req.headers.authorization, 'Basic ' + Buffer.from('root:').toString('base64'))
@@ -89,7 +90,7 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
       await renewed.promise
     }
     if (data.action === 'refresh') renewed.resolve()
-    const result = fail ? line : JSON.stringify({ ok: true, snapshotId, skippedLargeFiles: 1 })
+    const result = fail ? line : JSON.stringify({ ok: true, snapshotId, skippedLargeFiles: 1, commitVersion: supportsCommit ? 1 : undefined })
     stream.write(frame({ data: { stdout: Buffer.from(result).toString('base64') } }))
     stream.write(frame({ end: { exitCode: fail ? 1 : 0 } }))
     stream.end(frame({}, true))
@@ -104,6 +105,8 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   const service = new GuestBackup({ getActive: async () => key }, env)
   await service.init(h, 42)
   await service.restore({ ...h, profilePersist: true, allowSkillInstall: false }, '42', snapshotId, false)
+  await assert.rejects(service.start(h, 42n), /sandbox-backup-unavailable/)
+  supportsCommit = true
   await service.start(h, 42n)
   const pendingSnapshot = service.snapshot(h, 42)
   await Promise.race([started.promise, pendingSnapshot])
@@ -113,7 +116,7 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   await assert.rejects(service.snapshot(h, 42), { message: 'Guest backup snapshot failed' })
   fail = false
   await new GuestBackup({ getActive: async () => key }, { CUBE_PROXY_URL: h.serviceUrl }).stop(h, 42)
-  assert.deepEqual(requests, ['init', 'restore', 'start', 'snapshot', 'refresh', 'snapshot', 'stop'])
+  assert.deepEqual(requests, ['init', 'restore', 'start', 'start', 'snapshot', 'refresh', 'snapshot', 'stop'])
 })
 
 it('rejects stale or mismatched VM bindings and ambiguous restore inputs before contacting envd', async () => {
@@ -179,7 +182,11 @@ with tempfile.TemporaryDirectory() as tmp:
         (work / "dist" / "big").replace(work / "big")
         assert g["workspace_exclusions"](time.monotonic() + 1)[1] == [str(work / "big")]
     g.update(workspace_exclusions=lambda deadline: ([], [str(work / "large-file")]))
-    with patch("subprocess.run") as cli:
+    with patch("subprocess.run") as cli, patch("http.client.HTTPSConnection") as https:
+        g["HTTPSConnection"] = https
+        conn = https.return_value
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.read.return_value = b""
         control(request("init"))
         cmd = cli.call_args.args[0]
         assert "init" in cmd and "fake-password" not in str(cmd) and "proxy.test" not in str(cmd)
@@ -189,7 +196,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert cli.call_count == 1
         control(request("refresh"))
         assert not g["state"]().get("repository")
-        control(dict(request("start"), profilePersist=False, allowSkillInstall=False))
+        conn.getresponse.return_value.status = 404
+        rejects(lambda: control(request("start")))
+        assert not g["state"]().get("repository")
+        conn.getresponse.return_value.status = 200
+        assert control(dict(request("start"), profilePersist=False, allowSkillInstall=False)) == {"commitVersion": 1}
+        conn.request.reset_mock()
         control(request("refresh", "5"))
         assert g["state"]()["profilePersist"] is False and g["state"]()["allowSkillInstall"] is False
         g["save"](dict(epoch="5", expired=True, profilePersist=True, allowSkillInstall=False))
@@ -203,11 +215,27 @@ with tempfile.TemporaryDirectory() as tmp:
         rejects(lambda: control({"action": "stop", "epoch": "4"}))
         assert g["state"]()["epoch"] == "5"
         cli.return_value.stdout = json.dumps(dict(message_type="summary", snapshot_id=snapshot)).encode()
-        result = control(request("snapshot", "5"))
+        import subprocess
+        cli.side_effect = subprocess.CalledProcessError(3, "restic")
+        try:
+            control(request("snapshot", "5"))
+            raise AssertionError("incomplete backup accepted")
+        except subprocess.CalledProcessError:
+            pass
+        assert conn.request.call_args.args[:2] == ("GET", "/alice/commit")
+        assert conn.request.call_count == 1 and (root / "unconfirmed").exists()
+        cli.side_effect = None
+        conn.getresponse.return_value.read.return_value = b"a" * 64
+        result = g["backup"](request("snapshot", "5"), time.monotonic()+5, False)
+        assert "--skip-if-unchanged" not in cli.call_args.args[0]
+        assert conn.request.call_args.args[:2] == ("POST", "/alice/commit/" + snapshot)
+        assert conn.request.call_args.kwargs["headers"]["X-Previous-Snapshot"] == "a" * 64
+        assert not (root / "unconfirmed").exists()
         assert result == {"snapshotId": snapshot, "skippedLargeFiles": 1}
         cmd = cli.call_args.args[0]
         assert "--one-file-system" not in cmd  # Cube overlayfs reports different st_dev for files.
-        assert "--exclude-larger-than" in cmd and "100M" in cmd and "--host" in cmd
+        assert "--exclude-larger-than" not in cmd and "--host" in cmd
+        assert cmd.count("--exclude-file") == 2
         assert str(home / "sessions") in cmd and str(home / ".credentials.yaml") in cmd
         assert str(home / "attachments") in cmd
         count = cli.call_count
@@ -266,6 +294,7 @@ if os.name == "posix":
 # Optional offline CLI check on Linux. It never contacts a configured service.
 if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
     g = runpy.run_path("guest/ac-backupd")["backup"].__globals__
+    g["recovery_point"] = lambda *args: ""
     binary = Path(os.environ["ARES_TEST_RESTIC_BIN"]).resolve(strict=True)
     assert binary.name == "restic"
     with tempfile.TemporaryDirectory() as tmp:
@@ -328,6 +357,27 @@ if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
         managed.parent.chmod(0o700)
         assert (work / "code.txt").read_text() == "before"
         assert not (home / "skills").exists() and not (home / "agent-skills").exists()
+
+        # Standard profile: the same size is excluded in the project and retained in DSH.
+        standard = dict(config, profilePersist=False, sessionPersist=True)
+        attachment = home / "attachments" / "large.bin"
+        for path in (attachment, work / "large.bin"):
+            with path.open("wb") as f:
+                f.seek(100 * 1024 * 1024)
+                f.write(b"Z")
+        saved = g["backup"](standard, deadline, True)
+        assert saved["skippedLargeFiles"] == 1
+        work.rename(root / "standard-work")
+        home.rename(root / "standard-home")
+        work.mkdir()
+        home.mkdir()
+        with patch("tempfile.TemporaryDirectory", side_effect=lambda **kw: stage(dir=tmp)):
+            g["restore"](dict(standard, snapshotId=saved["snapshotId"]), deadline)
+        assert not (work / "large.bin").exists()
+        assert attachment.stat().st_size == 100 * 1024 * 1024 + 1
+        with attachment.open("rb") as f:
+            f.seek(-1, 2)
+            assert f.read() == b"Z"
 `], { encoding: 'utf8', timeout: process.env.ARES_TEST_RESTIC_BIN ? 60_000 : 10_000 })
   if (result.error && 'code' in result.error && result.error.code === 'ENOENT') return t.skip('No local Python 3')
   assert.equal(result.status, 0, result.stderr)

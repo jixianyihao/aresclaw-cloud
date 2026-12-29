@@ -1,128 +1,21 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { openDatabase } from '../src/agent/db.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
-import { BUILTIN_PROFILES } from '../src/agent/templates.js'
+import { BusinessTemplates, BUILTIN_PROFILES } from '../src/agent/templates.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { loadConfig } from '../src/config.js'
 import { GovernanceObserver } from '../src/runtime/governance-observer.js'
 import { lifecycleTiming } from '../src/runtime/lifecycle-policy.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
-import type { GuestControl, SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
+import { makeFakeRuntime, mockDshServer } from './fixtures/mock-sandbox.js'
 import { createAresClawServer } from '../src/server/app.js'
-import { zstdCompressSync } from 'node:zlib'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
-
-function createTarZst(files: Array<{ path: string; content: Buffer }>): Buffer {
-  const blocks: Buffer[] = []
-  for (const f of files) {
-    const hdr = Buffer.alloc(512, 0)
-    hdr.write(f.path, 0, Math.min(100, Buffer.byteLength(f.path)), 'utf8')
-    hdr.write('0000644\0', 100, 'ascii')
-    hdr.write('0000000\0', 108, 'ascii')
-    hdr.write('0000000\0', 116, 'ascii')
-    hdr.write(f.content.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii')
-    hdr.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0', 136, 'ascii')
-    hdr.fill(0x20, 148, 156)
-    hdr.write('0', 156, 'ascii')
-    hdr.write('ustar\0', 257, 'ascii')
-    hdr.write('00', 263, 'ascii')
-    let sum = 0
-    for (let i = 0; i < 512; i++) sum += hdr[i]!
-    hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii')
-    blocks.push(hdr)
-    if (f.content.length > 0) {
-      blocks.push(f.content)
-      const pad = (512 - (f.content.length % 512)) % 512
-      if (pad) blocks.push(Buffer.alloc(pad, 0))
-    }
-  }
-  blocks.push(Buffer.alloc(1024, 0))
-  return zstdCompressSync(Buffer.concat(blocks))
-}
-
-function mockDshServer() {
-  const srv = http.createServer((req, res) => {
-    if (req.url?.startsWith('/?token=')) {
-      res.writeHead(302, { 'set-cookie': 'dsh_sid=test-cookie; Path=/; HttpOnly', location: '/' }).end()
-      return
-    }
-    if (req.url === '/api/workspace/create') {
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-        type: 'server-response',
-        result: { ok: true, value: { workspace: { workspaceId: 'ws-1', title: '我的云空间' } } },
-      }))
-      return
-    }
-    if (req.url === '/api/session/list') {
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-        type: 'server-response',
-        result: { ok: true, value: { items: [] } },
-      }))
-      return
-    }
-    res.writeHead(200, { 'content-type': 'text/html' }).end('<html>ok</html>')
-  })
-  return new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address() as { port: number }
-      resolve({
-        url: `http://127.0.0.1:${addr.port}`,
-        close: () => new Promise((r) => srv.close(() => r())),
-      })
-    })
-  })
-}
-
-function makeFakeRuntime(dshUrl: string, clock: () => number) {
-  let seq = 0
-  const pausedIds = new Set<string>()
-  const destroyedIds = new Set<string>()
-  const emptyWs = createTarZst([{ path: 'README.md', content: Buffer.from('hello world') }])
-  const emptyDsh = createTarZst([{
-    path: 'sessions/proj/s1/events.jsonl',
-    content: Buffer.from('{"type":"header","sessionId":"s1","title":"demo"}\n'),
-  }])
-  const control: GuestControl = {
-    async startDshAndWait() { return { dshPid: 123, launchPath: '/?token=test-tok' } },
-    async stopDsh() {},
-    async fingerprint() { return { fingerprint: 'w1:d1', workEntries: 1, dshEntries: 1 } },
-    async exportArchive(_h, kind) { return kind === 'workspace' ? emptyWs : emptyDsh },
-    async importArchive() {},
-  }
-  const runtime: SandboxRuntime = {
-    provider: 'local',
-    control,
-    async create(user, opts) {
-      const id = `sbx-${++seq}`
-      return {
-        id,
-        user,
-        sandboxId: opts.sandboxId,
-        profileCode: opts.profileCode ?? 'standard',
-        provider: 'local',
-        serviceUrl: dshUrl,
-        serviceToken: 'tok',
-        workDir: '/workspace/project',
-        dshHome: '/home/user/.dsh-cloud',
-        createdAt: clock(),
-        renewedAt: clock(),
-        meta: { cubeTemplate: opts.template ?? 'dsh-standard' },
-      }
-    },
-    async extend() { return true },
-    async pause(h: SandboxHandle) { pausedIds.add(h.id); return true },
-    async connect() { return { connect: 10 } },
-    async destroy(h: SandboxHandle) { destroyedIds.add(h.id) },
-  }
-  return { runtime, pausedIds, destroyedIds }
-}
 
 describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 metrics', () => {
   it('ships additive 006 migration file without breaking earlier migrations', () => {
@@ -130,7 +23,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
     assert.equal(existsSync(mig), true)
   })
 
-  it('resolves 3-layer policy precedence (per-user > tier > profile) and writes audit logs', async () => {
+  it('resolves 3-layer policy precedence (per-user > tier > profile) and writes audit logs', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'ares-gov-'))
     const db = await openDatabase(dir)
     try {
@@ -159,12 +52,15 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       assert.equal(pVip.sources.idle, 'tier')
 
       // 3) Assign Active tier (24h) and Normal tier (2h)
+      let now = Date.now()
+      t.mock.method(Date, 'now', () => now)
       await gov.upsertUserPolicy('u_active', { tierCode: 'active', department: 'rd' }, 'ops-alice')
       await gov.upsertUserPolicy('u_normal', { tierCode: 'normal', department: 'sales' }, 'ops-alice')
       assert.equal((await gov.resolveEffectivePolicy('u_active')).idlePauseSec, 86_400)
       assert.equal((await gov.resolveEffectivePolicy('u_normal')).idlePauseSec, 7_200)
 
       // 4) Per-user explicit override beats tier default (e.g. normal user temporarily given 6h + 4C8G)
+      now++ // Audit timestamps are millisecond-precision. Ties have no defined order.
       await gov.upsertUserPolicy('u_normal', { idlePauseSec: 21_600, cpuMcpu: 4000, memMb: 8192 }, 'ops-bob')
       const pOverridden = await gov.resolveEffectivePolicy('u_normal')
       assert.equal(pOverridden.tierCode, 'normal')
@@ -183,6 +79,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       // 6) Audit logs captured every mutation
       const logs = await gov.listAuditLogs('user', 'u_normal')
       assert.equal(logs.length, 2)
+      assert.equal(logs[0]!.createdAt - logs[1]!.createdAt, 1)
       assert.equal(logs[0]!.actor, 'ops-bob')
       assert.equal(logs[0]!.action, 'update')
 
@@ -399,8 +296,9 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       const accounts = new AccountStore()
       accounts.addPlaintextForDev('alice', 'secret123')
       const sessions = new SessionStore({ ttlMs: 3600_000, cookieSecure: false })
+      const templates = new BusinessTemplates(db, 'dsh-standard', 'standard')
       const pool = new AccountSandboxPool({
-        governance: gov,
+        governance: gov, templates,
         runtime,
         storage,
         getUserSessionState: (u) => sessions.getUserState(u),
@@ -416,7 +314,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
         storage,
         pool,
         governance: gov,
-        adminToken: 'super-secret-admin-token',
+        templates, adminToken: 'super-secret-admin-token',
       })
       await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
       const port = (server.address() as { port: number }).port
@@ -427,6 +325,39 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
         assert.equal((await fetch(`${base}/_ac/admin/overview`, { headers: { authorization: 'Bearer wrong' } })).status, 401)
         assert.equal((await fetch(`${base}/_ac/admin/sandboxes?limit=abc`, { headers: { authorization: 'Bearer super-secret-admin-token' } })).status, 400)
         assert.equal((await fetch(`${base}/_ac/admin/sandboxes?state=bogus`, { headers: { authorization: 'Bearer super-secret-admin-token' } })).status, 400)
+
+        const headers = { authorization: 'Bearer super-secret-admin-token', 'content-type': 'application/json' }
+        const path = base + '/_ac/admin/users/dev/'
+        for (const enabled of [true, false]) {
+          const body = JSON.stringify(enabled ? { profileCode: 'developer' } : { scheduleEnabled: false })
+          const put = await fetch(path + 'policy', { method: 'PUT', headers, body }).then(r => r.json())
+          const get = await fetch(path + 'policy', { headers }).then(r => r.json())
+          const summary = await fetch(path + 'summary', { headers }).then(r => r.json())
+          for (const effective of [put.effective, get.effective, summary.policy, (await pool.getUserGovernanceSummary('dev'))!.policy]) {
+            assert.equal(effective.profileCode, 'developer')
+            assert.equal(effective.scheduleEnabled, enabled)
+            assert.equal(effective.cpuMcpu, BUILTIN_PROFILES.developer!.defaultCpuMcpu)
+          }
+        }
+
+        const invalid = await fetch(path + 'policy', {
+          method: 'PUT', headers, body: JSON.stringify({ profileCode: 'missing-template', scheduleEnabled: true }),
+        })
+        assert.equal(invalid.status, 400)
+        assert.equal((await gov.getUserPolicy('dev'))?.profileCode, 'developer')
+        assert.equal((await gov.getUserPolicy('dev'))?.scheduleEnabled, false)
+
+        await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
+        await db.rows("INSERT INTO business_templates VALUES ('developer','dev',0,1), ('standard','std',1,1)")
+        for (const route of ['policy', 'summary']) {
+          const res = await fetch(path + route, { headers })
+          assert.equal(res.status, 200)
+          const body = await res.json()
+          assert.equal((body.effective ?? body.policy).profileCode, 'developer')
+        }
+        const update = (body: object) => fetch(path + 'policy', { method: 'PUT', headers, body: JSON.stringify(body) })
+        assert.equal((await update({ scheduleEnabled: true })).status, 200)
+        assert.equal((await update({ profileCode: 'developer' })).status, 400)
 
         // 2) Admin configures alice as VIP never-stop
         const putRes = await fetch(`${base}/_ac/admin/users/alice/policy`, {
@@ -470,6 +401,10 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
         })
         const cookie = loginRes.headers.getSetCookie().map(c => c.split(';')[0]).join('; ')
         const sumRes = await fetch(`${base}/_ac/api/account/summary`, { headers: { cookie } })
+        for (const path of ['sandboxes', 'state?connection=1']) {
+          const res = await fetch(base + '/_ac/api/' + path, { headers: { cookie } })
+          assert.equal((await res.json()).supportsSandboxCreation, false)
+        }
         assert.equal(sumRes.status, 200)
         const sum = await sumRes.json() as Awaited<ReturnType<UserGovernanceStore['getUserSandboxSummary']>>
         assert.equal(sum.ownerSub, 'alice')

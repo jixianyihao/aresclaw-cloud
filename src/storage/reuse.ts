@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { hash } from 'node:crypto'
 import type { ArchiveFingerprint } from '../runtime/types.js'
 import type { BlobRef, StorageBackend, UserIndex, UserManifest } from './types.js'
 import { isEmptyWorkspace, mapArchiveBatches, matchesStoredBlob } from './user-state.js'
@@ -13,10 +13,6 @@ interface ReusableArchives {
   dsh?: { ref: BlobRef; sessionBlobs: BlobRef[]; sessions: UserIndex['sessions'] }
 }
 
-function sha256(data: Buffer | string) {
-  return createHash('sha256').update(data).digest('hex')
-}
-
 // A fresh restore has no checkpoint. Return null only when the entire sync can be skipped.
 export async function reusableArchives(
   storage: StorageBackend,
@@ -25,7 +21,7 @@ export async function reusableArchives(
   fp: ArchiveFingerprint,
   options: { restic: boolean; periodicUnchangedAlarm: boolean; sessionPersist?: boolean; backupEnabled?: boolean },
 ): Promise<ReusableArchives | null> {
-  if (!checkpoint || checkpoint.manifestHash !== sha256(JSON.stringify(manifest))) return {}
+  if (!checkpoint || checkpoint.manifestHash !== hash('sha256', JSON.stringify(manifest))) return {}
   const persist = options.sessionPersist !== false
   const disabled = options.backupEnabled === false
   // Fingerprints describe files, not policies. On a policy change publish a new
@@ -52,7 +48,7 @@ export async function reusableArchives(
   if (indexOk && workspaceOk && dshOk) return null
   if (!workspaceOk && !dshOk) return {}
   const raw = await storage.get(manifest.indexBlob.key)
-  if (!raw || sha256(raw) !== manifest.indexBlob.sha256) return {}
+  if (!raw || hash('sha256', raw) !== manifest.indexBlob.sha256) return {}
   const index = JSON.parse(raw.toString('utf8')) as UserIndex
   if (index.revision !== manifest.revision || !Array.isArray(index.files) || !Array.isArray(index.sessions)) return {}
   if (options.periodicUnchangedAlarm && workspaceOk && dshOk) return null

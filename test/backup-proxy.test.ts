@@ -199,6 +199,7 @@ test('existing Restic tickets and renewed grants target the same named sandbox o
   assert.equal((await call('backup', 'GET', '/alice/config', '', ambiguous)).status, 401)
   assert.equal((await call('backup', 'POST', '/ws-old/' + snapshotPath, snapshot, renewed)).status, 200)
   assert.equal(objects.get(prefix + snapshotPath)?.toString(), snapshot)
+  assert.equal((await call('backup', 'POST', '/ws-old/commit/' + hash(snapshot), '', renewed)).status, 200)
   assert.equal(db.prepare("SELECT last_snapshot_id FROM sandboxes WHERE sandbox_id='ws-old'").get()?.last_snapshot_id, hash(snapshot))
   assert.equal(row().last_snapshot_id, null)
 })
@@ -250,6 +251,8 @@ test('v1/v2 pagination, streaming, ranges, data sharding, conditional PUT and lo
   assert.equal(list.headers['content-type'], accept)
   assert.deepEqual(JSON.parse(list.content), [{ name: id, size: data.length }, { name: id2, size: 5 }])
   assert.equal((await call('backup', 'POST', snapshotPath, snapshot)).status, 200)
+  assert.equal(row().last_snapshot_id, null)
+  assert.equal((await call('backup', 'POST', 'commit/' + hash(snapshot))).status, 200)
   assert.equal(row().last_snapshot_id, hash(snapshot))
   for (const target of ['config', path, snapshotPath, keyPath, 'index/' + id, 'locks/']) {
     assert.equal((await call('backup', 'DELETE', target)).status, 403)
@@ -258,6 +261,25 @@ test('v1/v2 pagination, streaming, ranges, data sharding, conditional PUT and lo
   assert.equal((await call('restore', 'POST', lockPath, 'lock')).status, 200)
   assert.equal((await call('restore', 'DELETE', lockPath)).status, 200)
   assert.equal(objects.has(root + lockPath), false)
+})
+
+test('unconfirmed uploads and invalid commits leave the last complete snapshot intact', async t => {
+  const { initialized, db, call, row } = await fixture(t)
+  initialized()
+  db.prepare('UPDATE sandboxes SET last_snapshot_id=?').run(hash('original'))
+  const target = 'commit/' + hash(snapshot)
+  assert.equal((await call('backup', 'POST', target)).status, 404)
+  assert.equal((await call('backup', 'POST', snapshotPath, snapshot)).status, 200)
+  assert.equal(row().last_snapshot_id, hash('original'))
+  assert.equal((await call('backup', 'GET', 'commit')).content, hash('original'))
+  assert.equal((await call('backup', 'POST', target)).status, 409)
+  assert.equal((await call('restore', 'POST', target)).status, 403)
+  const expected = { 'x-previous-snapshot': hash('original') }
+  for (let attempt = 0; attempt < 2; attempt++)
+    assert.equal((await call('backup', 'POST', target, '', expected)).status, 200)
+  db.exec("UPDATE sandboxes SET lease_epoch='8'")
+  assert.equal((await call('backup', 'POST', target)).status, 409)
+  assert.equal(row().last_snapshot_id, hash(snapshot))
 })
 
 test('digest mismatch, upload failure and epoch race cannot publish a snapshot', async t => {
@@ -297,7 +319,7 @@ test('single-file export binds sandbox, owner, canonical home path and full snap
 // Run against an installed CLI offline with ARES_TEST_RESTIC_BIN=/path/to/restic.
 const binary = process.env.ARES_TEST_RESTIC_BIN
 if (binary) test('real restic client can initialize, back up, check and restore the recorded snapshot', async t => {
-  const { row, origin, objects, endpoint, db } = await fixture(t)
+  const { row, origin, objects, endpoint, db, call } = await fixture(t)
   const cwd = mkdtempSync(join(tmpdir(), 'ac-restic-client-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const run = async (scope: ResticScope, ...args: string[]) => {
@@ -305,7 +327,7 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     const target = new URL(repo.slice(5))
     target.protocol = 'http:' // loopback fixture only
     target.host = new URL(origin).host
-    await promisify(execFile)(binary, ['--no-cache', ...args], {
+    return promisify(execFile)(binary, ['--no-cache', ...args], {
       cwd, timeout: 20_000, windowsHide: true,
       env: { RESTIC_REPOSITORY: 'rest:' + target.href, RESTIC_PASSWORD: 'isolated-test-only' },
     })
@@ -314,7 +336,9 @@ if (binary) test('real restic client can initialize, back up, check and restore 
   assert.equal(row().repo_initialized, 1)
   mkdirSync(join(cwd, 'workspace/project'), { recursive: true })
   writeFileSync(join(cwd, 'workspace/project/source.txt'), 'persist me')
-  await run('backup', 'backup', '--host', 'alice', 'workspace')
+  const { stdout } = await run('backup', '--json', 'backup', '--host', 'alice', 'workspace')
+  const summary = JSON.parse(stdout.trim().split('\n').at(-1)!)
+  assert.equal((await call('backup', 'POST', 'commit/' + summary.snapshot_id)).status, 200)
   const id = String(row().last_snapshot_id)
   assert.match(id, /^[a-f0-9]{64}$/)
   await run('restore', 'check', '--read-data')
@@ -341,4 +365,14 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     DUMP_S3_ACCESS_KEY: 'test-reader', DUMP_S3_SECRET_KEY: 'test-read-secret',
   })
   assert.equal(out.read().toString(), 'persist me')
+
+  if (process.getuid?.()) {
+    // A non-root Restic really uploads a partial snapshot before reporting unreadable input.
+    const snapshots = () => [...objects.keys()].filter(path => path.includes('/snapshots/'))
+    const before = snapshots().length
+    writeFileSync(join(cwd, 'workspace/project/unreadable'), 'not backed up', { mode: 0 })
+    await assert.rejects(run('backup', '--json', 'backup', '--host', 'alice', 'workspace'), { code: 3 })
+    assert.equal(snapshots().length, before + 1)
+    assert.equal(row().last_snapshot_id, id)
+  }
 })

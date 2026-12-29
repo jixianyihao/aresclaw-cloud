@@ -147,14 +147,20 @@ function buildDshEnv() {
   return env
 }
 
+function clearDsh(child) {
+  if (dshChild !== child) return
+  dshChild = null
+  dshReady = false
+  dshExiting = false
+  dshPort = null
+  launchPath = null
+}
+
 function spawnDsh() {
   if (dshChild && dshChild.exitCode === null && dshChild.signalCode === null) {
     return { started: false, pid: dshChild.pid ?? null }
   }
-  dshPort = null
-  launchPath = null
-  dshReady = false
-  dshExiting = false
+  clearDsh(dshChild)
   dshStderrTail = ''
 
   const args = [
@@ -187,6 +193,7 @@ function spawnDsh() {
   let stdoutBuf = ''
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', (chunk) => {
+    if (dshChild !== child) return
     stdoutBuf += chunk
     while (true) {
       const idx = stdoutBuf.indexOf('\n')
@@ -205,30 +212,19 @@ function spawnDsh() {
 
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', (chunk) => {
+    if (dshChild !== child) return
     const sanitized = chunk.replace(/token=[A-Za-z0-9_-]+/g, 'token=[redacted]')
     dshStderrTail = (dshStderrTail + sanitized).slice(-2000)
   })
 
   child.once('error', (err) => {
     console.error('DSH_SPAWN_ERROR', err.message)
-    if (dshChild === child) {
-      dshChild = null
-      dshReady = false
-      dshExiting = false
-      dshPort = null
-      launchPath = null
-    }
+    clearDsh(child)
   })
 
   child.once('exit', (code, signal) => {
-    dshLastExitCode = code ?? (signal ? 128 : 0)
-    if (dshChild === child) {
-      dshChild = null
-      dshReady = false
-      dshExiting = false
-      dshPort = null
-      launchPath = null
-    }
+    if (dshChild === child) dshLastExitCode = code ?? (signal ? 128 : 0)
+    clearDsh(child)
     console.log(`DSH_EXIT ${JSON.stringify({ code, signal })}`)
   })
 
@@ -238,11 +234,7 @@ function spawnDsh() {
 async function stopDsh() {
   const child = dshChild
   if (!child || child.exitCode !== null || child.signalCode !== null) {
-    dshChild = null
-    dshReady = false
-    dshExiting = false
-    dshPort = null
-    launchPath = null
+    clearDsh(child)
     return { exited: true, code: dshLastExitCode ?? 0 }
   }
   dshReady = false

@@ -10,6 +10,7 @@ export type BackupControl = Pick<GuestBackup, 'start' | 'stop' | 'refresh' | 'sn
 export class SandboxRun {
   private reservation?: Reservation
   private slot?: { release(): Promise<void> }
+  private backupUnconfirmed = false
   skippedLargeFiles = 0
 
   constructor(
@@ -20,19 +21,10 @@ export class SandboxRun {
   ) {}
 
   get timing() {
-    const base = lifecycleTiming(this.row)
-    if (!this.profile || this.row.idlePolicy !== 'pause') return base
-    const idleMs = this.profile.idlePauseSec != null ? this.profile.idlePauseSec * 1000 : base.idleMs
-    const pauseRetentionMs = this.profile.pauseRetentionSec != null ? this.profile.pauseRetentionSec * 1000 : base.pauseRetentionMs
-    return {
-      ...base,
-      idleMs,
-      pauseRetentionMs,
-      timeoutSeconds: idleMs ? Math.max(base.timeoutSeconds, Math.ceil(idleMs / 1000) + 300) : base.timeoutSeconds,
-    }
+    return lifecycleTiming(this.row, this.row.idlePolicy === 'pause' ? this.profile : undefined)
   }
   get ttlMs() { return this.timing.timeoutSeconds * 1000 }
-  get protectedPause() { return this.row.idlePolicy === 'pause' && !this.row.backupEnabled }
+  get protectedPause() { return this.row.state === 'paused' && !this.row.backupEnabled }
   get profilePersist() { return this.profile ? this.profile.profilePersist : true }
 
   private requireBackup() {
@@ -55,8 +47,8 @@ export class SandboxRun {
   }
 
   async beginCreation() {
-    const { sandboxId, leaseEpoch, cubeSandboxId, state } = this.row
-    if (state === 'paused' && this.protectedPause) throw Error('sandbox-pause-unavailable')
+    const { sandboxId, leaseEpoch, cubeSandboxId } = this.row
+    if (this.protectedPause) throw Error('sandbox-pause-unavailable')
     if (cubeSandboxId) {
       await this.end('lost')
       await this.reserve()
@@ -84,37 +76,66 @@ export class SandboxRun {
     await backup.start(handle, leaseEpoch, sessionPersist, this.profilePersist)
   }
 
+  async bind(handle: SandboxHandle) {
+    if (!this.reservation) await this.reserve()
+    await this.reservation!.bind(handle.cubeSandboxId ?? handle.id)
+  }
+
   async running(
     handle: SandboxHandle,
     runtime: SandboxRuntime,
-    secrets?: { trafficTokenEnc?: string | null; dshCookieEnc?: string | null; envdTokenEnc?: string | null },
+    options: { clock: () => number; restartingDsh: boolean; ttlMs?: number; trafficTokenEnc?: string | null; dshCookieEnc?: string | null },
   ) {
-    if (handle.ttlMs !== this.ttlMs) {
-      handle.ttlMs = this.ttlMs
+    const { clock, restartingDsh, ttlMs, ...secrets } = options
+    const desiredTtlMs = ttlMs ?? this.ttlMs
+    if (handle.ttlMs !== desiredTtlMs) {
+      handle.ttlMs = desiredTtlMs
       if (!await runtime.extend(handle)) throw Error('sandbox-lost')
     }
-    if (!this.reservation) await this.reserve()
+    await this.bind(handle)
     const cubeSandboxId = handle.cubeSandboxId ?? handle.id
-    await this.reservation!.bind(cubeSandboxId)
-    if (this.row.backupEnabled) await this.startBackup(handle)
+    // After a failed stop checkpoint, keep DSH recoverable even if backup-proxy is down.
+    // Re-start backup whenever this is a new run or a previous rollback left backup unconfirmed.
+    const sameRun = restartingDsh && this.row.state === 'running' && this.row.cubeSandboxId === cubeSandboxId
+    if (this.row.backupEnabled && (!sameRun || this.backupUnconfirmed)) {
+      if (sameRun) {
+        try {
+          await this.startBackup(handle)
+          this.backupUnconfirmed = false
+        } catch {
+          this.backupUnconfirmed = true
+        }
+      } else {
+        await this.startBackup(handle)
+        this.backupUnconfirmed = false
+      }
+    }
     this.row = await this.store.update(this.row.sandboxId, this.row.leaseEpoch, {
       state: 'running',
+      activatedAt: this.row.state === 'running' ? undefined : clock(),
       cubeSandboxId,
       templateId: String(handle.meta?.cubeTemplate ?? ''),
-      ...(secrets?.trafficTokenEnc !== undefined ? { trafficTokenEnc: secrets.trafficTokenEnc } : {}),
-      ...(secrets?.dshCookieEnc !== undefined ? { dshCookieEnc: secrets.dshCookieEnc } : {}),
-      ...(secrets?.envdTokenEnc !== undefined ? { envdTokenEnc: secrets.envdTokenEnc } : {}),
+      ...secrets,
     })
     this.slot = undefined
   }
 
   async refresh(handle: SandboxHandle) {
-    if (this.row.backupEnabled)
-      await this.requireBackup().refresh(handle, this.row.leaseEpoch, this.row.sessionPersist, this.profilePersist)
+    if (!this.row.backupEnabled) return
+    if (this.backupUnconfirmed) {
+      await this.startBackup(handle)
+      this.backupUnconfirmed = false
+      return
+    }
+    await this.requireBackup().refresh(handle, this.row.leaseEpoch, this.row.sessionPersist, this.profilePersist)
   }
 
   async snapshot(handle: SandboxHandle, periodic: boolean) {
     if (!this.row.backupEnabled) return
+    if (this.backupUnconfirmed) {
+      await this.startBackup(handle)
+      this.backupUnconfirmed = false
+    }
     const { sandboxId, leaseEpoch, sessionPersist } = this.row
     // The guest daemon debounces normal writes. Only force a snapshot at explicit barriers.
     if (periodic) {
@@ -149,8 +170,16 @@ export class SandboxRun {
       // Revert only the policy generation that failed. Never overwrite a later edit.
       this.row = await this.store.setPolicy(previous.sandboxId, previous, this.row.version, previous.leaseEpoch)
       handle.ttlMs = this.ttlMs
-      if (previous.backupEnabled) await this.startBackup(handle)
-      else if (policy.backupEnabled) await this.requireBackup().stop(handle, previous.leaseEpoch)
+      if (previous.backupEnabled) {
+        try {
+          await this.startBackup(handle)
+          this.backupUnconfirmed = false
+        } catch {
+          this.backupUnconfirmed = true
+        }
+      } else if (policy.backupEnabled) {
+        await this.requireBackup().stop(handle, previous.leaseEpoch).catch(() => {})
+      }
       await runtime.extend(handle)
       throw error
     }
@@ -162,16 +191,16 @@ export class SandboxRun {
     await this.store.release(this.row.sandboxId, this.row.leaseEpoch, 'paused')
   }
 
-  async release(reason: string) {
+  async release(reason: string, scope?: 'unbound') {
     await this.slot?.release()
     this.slot = undefined
-    await this.reservation?.release(reason)
+    await this.reservation?.release(reason, scope)
     this.reservation = undefined
   }
 
   async end(reason: string) {
     const { sandboxId, leaseEpoch } = this.row
-    if (!(reason === 'lost' && this.protectedPause && this.row.state === 'paused'))
+    if (!(reason === 'lost' && this.protectedPause))
       this.row = await this.store.update(sandboxId, leaseEpoch, { state: 'terminated' })
     await this.store.release(sandboxId, leaseEpoch, reason)
     this.reservation = undefined

@@ -1,22 +1,22 @@
 import { matchesInstance } from './instance-compat.js'
-import { createHash } from 'node:crypto'
+import { hash } from 'node:crypto'
 import type { Restic } from '../storage/restic.js'
 import type { GatewayCache } from '../storage/redis.js'
 import { TaskBusy, hasNativeWork, nextAlarm, type NativePolicy } from '../agent/native.js'
-import { OwnerBusy, type Ownership } from '../agent/db.js'
+import type { Ownership } from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
-import type { SandboxProfile } from '../agent/templates.js'
+import { InvalidBusinessTemplate, type SandboxProfile } from '../agent/templates.js'
 import { boundProfileCode, type SandboxRecord, type Sandboxes } from '../agent/sandboxes.js'
 import { isEmptyWorkspace, loadUserState, userArchiveRoot } from '../storage/user-state.js'
 import { buildCheckpoint } from './checkpoint.js'
-import type { SandboxPolicy } from './lifecycle-policy.js'
+import { lifecycleTiming, type SandboxPolicy } from './lifecycle-policy.js'
 import { SandboxRun, type BackupControl } from './sandbox-run.js'
 import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
 import { DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
 import type { WebGrant } from '../auth/web-oauth.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 import { GovernanceObserver } from './governance-observer.js'
-import { pauseExpired, PoolGovernanceLoop } from './governance-loop.js'
+import { pauseExpired, PoolGovernanceLoop, REDIS_ACTIVITY_GRACE_MS } from './governance-loop.js'
 import { SandboxRouteCoordinator } from './route-cache.js'
 import { SandboxManager } from './sandbox-manager.js'
 import type {
@@ -25,6 +25,7 @@ import type {
   LifecycleEvent,
   PoolLifecycleObserver,
   SandboxStatusView,
+  SleepCommand,
 } from './pool-types.js'
 
 export type {
@@ -34,10 +35,6 @@ export type {
   SandboxStatusView,
   SandboxSummaryView,
 } from './pool-types.js'
-
-function sha256(buf: Buffer): string {
-  return createHash('sha256').update(buf).digest('hex')
-}
 
 export function userManifestKey(user: string, sandboxId?: string): string {
   return userArchiveRoot(user, sandboxId) + '/manifest.json'
@@ -132,7 +129,7 @@ export class AccountSandboxPool {
       idleTimeoutMs: this.idleTimeoutMs,
       clock: this.clock,
       getUserSessionState: this.getUserSessionState,
-      getSharedStatus: (u, sandboxId) => this.getSharedStatus(u, sandboxId),
+      getSharedStatus: (u, sandboxId) => this.getSharedStatus(u, sandboxId, 'summary'),
       invalidateRoute: (sandboxId) => this.invalidateRoute(sandboxId),
       withUserLock: (k, fn) => this.withUserLock(k, fn),
       withTransitionLock: (k, fn) => this.withTransitionLock(k, fn),
@@ -156,11 +153,12 @@ export class AccountSandboxPool {
       clock: this.clock,
       getUserSessionState: this.getUserSessionState,
       emit: (sandboxId, type, detail, elapsedMs) => this.emit(sandboxId, type, detail, elapsedMs),
-      effectiveTiming: (user, row, profile) => this.effectiveTiming(user, row, profile),
+      effectiveTiming: (user, row) => this.effectiveTiming(user, row),
       withUserLock: (key, fn) => this.withUserLock(key, fn),
       withTransitionLock: (key, fn) => this.withTransitionLock(key, fn),
       invalidateRoute: (sandboxId) => this.invalidateRoute(sandboxId),
       detachLocalEntry: (sandboxId, entry) => this.detachLocalEntry(sandboxId, entry),
+      recheckPause: async (id, entry) => (await this.validateLocalPause(id, entry, false)).current,
       forget: (sandboxId, entry, reason) => this.forget(sandboxId, entry, reason),
       finishDestroy: (entry, manifest, owner) => this.finishDestroy(entry, manifest, owner),
       discardDetachedLocked: (user, sandboxId, target, owner) => this.discardDetachedLocked(user, sandboxId, target, owner),
@@ -274,14 +272,24 @@ export class AccountSandboxPool {
 
   // ---- Profile, SandboxRecord CRUD & Policy Delegation ----
 
-  private resolveProfile(user: string, profileCode?: string) { return this.sandboxManager.resolveProfile(user, profileCode) }
+  private resolveProfile(user: string, profileCode?: string, mode?: 'inspect') {
+    return this.sandboxManager.resolveProfile(user, profileCode, mode)
+  }
   listProfiles() { return this.sandboxManager.listProfiles() }
   getUserGovernanceSummary(user: string) { return this.sandboxManager.getUserGovernanceSummary(user) }
-  private effectiveTiming(user: string, row?: SandboxRecord, profile?: SandboxProfile) {
-    return this.sandboxManager.effectiveTiming(user, row, profile)
+  private async effectiveTiming(user: string, row?: SandboxRecord) {
+    try {
+      return await this.sandboxManager.effectiveTiming(user, row)
+    } catch (error) {
+      if (row?.state !== 'running' && !(row?.state === 'paused' && error instanceof InvalidBusinessTemplate)) throw error
+      // Keep the existing VM alive. No idle action until its policy is known.
+      this.emit(row.sandboxId, 'error', 'policy-unavailable')
+      return { timeoutSeconds: lifecycleTiming(row).timeoutSeconds, idleMs: null, pauseRetentionMs: null, idlePolicy: 'none' as const }
+    }
   }
   assertOwnedSandbox(user: string, sandboxId: string) { return this.sandboxManager.assertOwnedSandbox(user, sandboxId) }
   listSandboxes(user: string) { return this.sandboxManager.listSandboxes(user) }
+  get supportsSandboxCreation() { return Boolean(this.sandboxes) }
   createSandbox(user: string, name: string, profileCode = 'standard') {
     return this.sandboxManager.createSandbox(user, name, profileCode)
   }
@@ -313,8 +321,24 @@ export class AccountSandboxPool {
     if (now > prev) this.pendingActivity.set(sandboxId, now)
     if (this.cache && now - (this.lastRedisActivity.get(sandboxId) ?? 0) >= 5_000) {
       this.lastRedisActivity.set(sandboxId, now)
-      void this.cache.touchActivity(sandboxId, now, 600)
+      void this.cache.touchActivity(sandboxId, now, 600, 'throw').catch(() => {
+        // Fall back to PG when Redis is cooling down or timed out so peers see fresh activity.
+        void this.sandboxes?.touch(new Map([[sandboxId, now]])).catch(() => {})
+      })
     }
+  }
+
+  private async touchSharedActivity(sandboxId: string): Promise<void> {
+    const now = this.clock()
+    const prev = this.pendingActivity.get(sandboxId) ?? 0
+    if (now > prev) this.pendingActivity.set(sandboxId, now)
+    this.lastRedisActivity.set(sandboxId, now)
+    const entry = this.entries.get(sandboxId)
+    if (entry?.run && entry.run.row.lastActiveAt < now) entry.run.row.lastActiveAt = now
+    await Promise.all([
+      this.cache?.touchActivity(sandboxId, now, 600).catch(() => {}),
+      this.sandboxes?.touch(new Map([[sandboxId, now]])).catch(() => {}),
+    ])
   }
 
   adjustWsCount(sandboxId: string, delta: number): void {
@@ -349,15 +373,26 @@ export class AccountSandboxPool {
     }
   }
 
-  async getSharedStatus(user: string, sandboxId = user): Promise<SandboxStatusView> {
+  async getSharedStatus(user: string, sandboxId = user, view: 'full' | 'summary' = 'full'): Promise<SandboxStatusView> {
+    const cached = this.entries.get(sandboxId)
+    if (cached?.paused && (cached.state === 'paused' || cached.pendingDestroy)) {
+      await this.validateLocalPause(sandboxId, cached, false)
+    }
     const local = this.getStatus(sandboxId)
+    if (view === 'summary') local.idleDeadline = null
     if (local.id) {
       if (this.sandboxes && local.state === 'running') {
         const row = await this.sandboxes.get(sandboxId)
         if (!row || row.ownerSub !== user || row.state !== 'running' || row.cubeSandboxId !== local.id) {
           const entry = this.entries.get(sandboxId)
-          if (entry) this.detachLocalEntry(sandboxId, entry)
+          if (entry !== cached || entry?.state !== 'running') return this.getStatus(sandboxId)
+          this.detachLocalEntry(sandboxId, entry)
         } else {
+          if (view === 'full' && this.governance && cached) {
+            const { idleMs } = await this.effectiveTiming(user, row)
+            const lastActive = Math.max(row.lastActiveAt, this.loop.lastActiveAt(cached))
+            local.idleDeadline = idleMs && lastActive > 0 ? lastActive + idleMs : null
+          }
           return local
         }
       } else {
@@ -367,15 +402,15 @@ export class AccountSandboxPool {
     if (this.sandboxes) {
       const row = await this.sandboxes.get(sandboxId)
       if (row && row.ownerSub === user && row.cubeSandboxId && (row.state === 'running' || row.state === 'paused')) {
-        const timing = await this.effectiveTiming(user, row)
-        const redisActive = await this.cache?.getActivity(sandboxId)
-        const lastActive = Math.max(row.lastActiveAt, redisActive ?? 0, this.pendingActivity.get(sandboxId) ?? 0)
+        const idleMs = view === 'full' && row.state === 'running' ? (await this.effectiveTiming(user, row)).idleMs : null
+        const redisActive = idleMs ? await this.cache?.getActivity(sandboxId) : null
+        const lastActive = this.loop.sharedActivityAt(row, redisActive)
         return {
           ...this.getStatus(sandboxId),
           id: row.cubeSandboxId,
           provider: this.runtime.provider,
           state: row.state,
-          idleDeadline: row.state === 'running' && timing.idleMs && lastActive > 0 ? lastActive + timing.idleMs : null,
+          idleDeadline: idleMs && lastActive > 0 ? lastActive + idleMs : null,
         }
       }
       return this.getStatus(sandboxId)
@@ -444,15 +479,26 @@ export class AccountSandboxPool {
     this.runtime.detach?.(entry.handle)
   }
 
-  private matchesPause(entry: ActiveEntry, current: SandboxRecord | null): boolean {
+  private matchesPause(entry: Pick<ActiveEntry, 'run' | 'handle'>, current: SandboxRecord | null): boolean {
     const cached = entry.run?.row
     return !!cached && current?.state === 'paused' && current.ownerSub === entry.handle.user &&
       current.cubeSandboxId === entry.handle.id && current.leaseEpoch === cached.leaseEpoch &&
       current.pausedAt === cached.pausedAt
   }
 
+  private async validateLocalPause(sandboxId: string, entry: ActiveEntry, locked = true) {
+    if (!this.sandboxes || (!locked && this.busyUsers.has(sandboxId))) return { valid: true }
+    const pause = entry.paused
+    const current = await this.sandboxes.get(sandboxId)
+    if (this.entries.get(sandboxId) !== entry || entry.paused !== pause || entry.state === 'waking') return { valid: false }
+    if ((!locked && this.busyUsers.has(sandboxId)) || this.matchesPause(entry, current)) return { valid: true }
+    this.detachLocalEntry(sandboxId, entry)
+    return { valid: false, current }
+  }
+
   async turnCompleted(sandboxId: string) {
-    const local = this.entries.get(sandboxId)
+    let local = this.entries.get(sandboxId)
+    if (local?.paused && !(await this.validateLocalPause(sandboxId, local, false)).valid) local = this.entries.get(sandboxId)
     let ephemeral = local?.run?.row.ephemeral
     let cubeSandboxId = local?.handle.id
     let ownerSub = local?.handle.user ?? sandboxId
@@ -489,16 +535,21 @@ export class AccountSandboxPool {
   ): Promise<T> {
     this.pins.set(sandboxId, (this.pins.get(sandboxId) ?? 0) + 1)
     try {
-      const active = await this.wake(user, undefined, sandboxId)
       this.recordActivity(sandboxId)
+      const active = await this.wake(user, undefined, sandboxId)
+      await this.touchSharedActivity(sandboxId)
+      const beatMs = Math.min(30_000, Math.max(1_000, Math.floor(this.idleTimeoutMs / 3)))
+      const heartbeat = setInterval(() => { void this.touchSharedActivity(sandboxId) }, beatMs)
+      heartbeat.unref()
       try {
         return await action(active)
       } finally {
+        clearInterval(heartbeat)
         const entry = this.entries.get(sandboxId)
         if (keepWarm && entry?.handle === active.handle && !this.getUserSessionState(user).activeCount) {
           entry.protectUntil = Math.max(entry.protectUntil, this.clock() + this.idleTimeoutMs)
         }
-        this.recordActivity(sandboxId)
+        await this.touchSharedActivity(sandboxId)
       }
     } finally {
       const count = (this.pins.get(sandboxId) ?? 1) - 1
@@ -516,7 +567,7 @@ export class AccountSandboxPool {
       return this.restic.restore(user, ref)
     }
     const archive = await this.storage.get(ref.key)
-    if (!archive || sha256(archive) !== ref.sha256) throw new Error('Workspace archive checksum mismatch')
+    if (!archive || hash('sha256', archive) !== ref.sha256) throw new Error('Workspace archive checksum mismatch')
     return archive
   }
 
@@ -526,7 +577,8 @@ export class AccountSandboxPool {
     owner: Ownership | undefined,
     opts: { expectedId?: string; bumpEpoch: boolean },
   ): Promise<ActiveEntry | null> {
-    const existing = this.entries.get(sandboxId)
+    let existing = this.entries.get(sandboxId)
+    if (existing?.paused && !(await this.validateLocalPause(sandboxId, existing)).valid) existing = undefined
     if (existing) {
       if (existing.state === 'running' && this.sandboxes && owner) {
         const current = await this.sandboxes.get(sandboxId)
@@ -553,28 +605,36 @@ export class AccountSandboxPool {
       if (opts.expectedId && row.cubeSandboxId !== opts.expectedId) return null
     }
     const handle = await this.runtime.attachRunning(sandboxId, opts.expectedId ?? row?.cubeSandboxId ?? undefined, user)
+    if (!handle && row) throw new TaskBusy()
     if (!handle) return null
-    const profile = await this.resolveProfile(user, boundProfileCode(row))
-    applyProfile(handle, profile)
-    let run: SandboxRun | undefined
-    if (this.sandboxes && owner && row) {
-      const claimed = await this.sandboxes.claim(sandboxId, owner.holder, undefined, {
-        bumpEpoch: opts.bumpEpoch, ownerSub: user, profile,
-      })
-      run = new SandboxRun(this.sandboxes, claimed, this.guestBackup, profile)
+    try {
+      // An already-running VM must remain manageable even after its business template is disabled.
+      const profile = await this.resolveProfile(user, boundProfileCode(row), 'inspect')
+      applyProfile(handle, profile)
+      let run: SandboxRun | undefined
+      if (this.sandboxes && owner && row) {
+        const claimed = await this.sandboxes.claim(sandboxId, owner.holder, undefined, {
+          bumpEpoch: opts.bumpEpoch, ownerSub: user, profile,
+        })
+        run = new SandboxRun(this.sandboxes, claimed, this.guestBackup, profile)
+      }
+      const launch = await this.control.startDshAndWait(handle)
+      const savedCookie = row ? this.router.openCookie(row.dshCookieEnc, sandboxId, handle.id) : undefined
+      const cachedCookie = this.router.getCachedStatelessCookie(sandboxId, handle.id)
+      const entry: ActiveEntry = {
+        sandboxId, run, profile, liveHandoff: true, launchPath: launch.launchPath ?? undefined,
+        protectUntil: 0, runningSince: row ? Math.min(row.lastActiveAt, this.clock()) : this.clock(),
+        handle, dshCookie: savedCookie ?? cachedCookie ?? '',
+        webCookies: new WeakMap(), state: 'running', lastSyncedAt: null, lastSyncReason: null,
+        lastSyncAttemptAt: this.clock(), wsConnections: 0, syncError: null, syncFailures: 0,
+        retryAfter: 0, lastError: null,
+      }
+      this.entries.set(sandboxId, entry)
+      return entry
+    } catch (error) {
+      this.runtime.detach?.(handle)
+      throw error
     }
-    const launch = await this.control.startDshAndWait(handle)
-    const savedCookie = row ? this.router.openCookie(row.dshCookieEnc, sandboxId, handle.id) : undefined
-    const cachedCookie = this.router.getCachedStatelessCookie(sandboxId, handle.id)
-    const entry: ActiveEntry = {
-      sandboxId, run, profile, liveHandoff: true, launchPath: launch.launchPath ?? undefined,
-      protectUntil: 0, runningSince: this.clock(), handle, dshCookie: savedCookie ?? cachedCookie ?? '',
-      webCookies: new WeakMap(), state: 'running', lastSyncedAt: null, lastSyncReason: null,
-      lastSyncAttemptAt: this.clock(), wsConnections: 0, syncError: null, syncFailures: 0,
-      retryAfter: 0, lastError: null,
-    }
-    this.entries.set(sandboxId, entry)
-    return entry
   }
 
   private async markRunning(entry: ActiveEntry, owner?: Ownership, pausedRevision?: number) {
@@ -586,7 +646,12 @@ export class AccountSandboxPool {
       ? this.router.seal(entry.dshCookie, 'dsh:' + sandboxId + ':' + entry.handle.id)
       : null
     const secrets = (trafficTokenEnc !== null || dshCookieEnc !== null) ? { trafficTokenEnc, dshCookieEnc } : undefined
-    await entry.run?.running(entry.handle, this.runtime, secrets)
+    const ttlMs = this.governance && entry.run
+      ? (await this.effectiveTiming(entry.handle.user, entry.run.row)).timeoutSeconds * 1000
+      : undefined
+    await entry.run?.running(entry.handle, this.runtime, {
+      clock: this.clock, restartingDsh: entry.state === 'syncing', ttlMs, ...secrets,
+    })
     if ((!entry.liveHandoff || pausedRevision !== undefined) && owner && this.runtime.saveRunning && this.runtime.detach) {
       await owner.check()
       entry.liveHandoff = await this.runtime.saveRunning(entry.handle, pausedRevision)
@@ -599,11 +664,25 @@ export class AccountSandboxPool {
     await this.router.publishRouteCache(sandboxId, entry)
   }
 
+  private async reserveForWake(run: SandboxRun) {
+    try {
+      await run.reserve()
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'sandbox-quota-exceeded') throw error
+      if (!await this.evictOldestIdleSandbox(run.row.ownerSub, run.row.sandboxId)) throw error
+      await run.reserve()
+    }
+  }
+
   private async evictOldestIdleSandbox(ownerSub: string, excludeSandboxId: string): Promise<boolean> {
     if (!this.sandboxes || !this.runtime.pause || !this.runtime.connect) return false
     const candidates = await this.sandboxes.findEvictableRunning(ownerSub, excludeSandboxId)
     for (const candidate of candidates) {
       if (!candidate.cubeSandboxId || this.pins.has(candidate.sandboxId)) continue
+      const policy = this.governance
+        ? (await this.effectiveTiming(ownerSub, candidate)).idlePolicy
+        : candidate.idlePolicy
+      if (policy !== 'pause') continue
       try {
         await this.sleep(ownerSub, 'idle', { id: candidate.cubeSandboxId, action: 'pause' }, candidate.sandboxId)
         return true
@@ -614,18 +693,27 @@ export class AccountSandboxPool {
 
   // ---- Wake / Open State Machine (decomposed into clean stage helpers) ----
 
-  wake(user: string, grant?: WebGrant, sandboxId = user) {
-    return this.open(user, grant, undefined, sandboxId)
+  private async reuseRunning(user: string, entry: ActiveEntry, grant?: WebGrant) {
+    if (entry.handle.user !== user) throw Error('Unexpected sandbox owner')
+    if (!await this.router.validateLocalRunning(entry)) return null
+    const active = await this.router.bindDsh(entry, grant)
+    await this.router.publishRouteCache(entry.sandboxId, entry)
+    return active
   }
 
-  private async validateLocalRunning(user: string, sandboxId: string, existing: ActiveEntry): Promise<boolean> {
-    if (!this.sandboxes) return true
-    const row = await this.sandboxes.get(sandboxId)
-    if (!row || row.ownerSub !== user || row.state !== 'running' || row.cubeSandboxId !== existing.handle.id) {
-      this.detachLocalEntry(sandboxId, existing)
-      return false
+  private async rollbackResume(entry: Pick<ActiveEntry, 'run' | 'handle' | 'sandboxId'>, owner?: Ownership) {
+    const { run, handle, sandboxId } = entry
+    if (!owner || !run || !this.matchesPause(entry, run.row)) return
+    try {
+      await owner.check()
+      // A failed DSH probe may precede running(). Keep the quota until pause is confirmed.
+      await run.bind(handle)
+      if (!this.matchesPause(entry, await run.store.get(sandboxId))) return
+      if (await this.runtime.pause?.(handle)) await run.release('resume-rolled-back')
+      else this.emit(sandboxId, 'error', 'pause-unconfirmed')
+    } catch {
+      this.emit(sandboxId, 'error', 'pause-unconfirmed')
     }
-    return true
   }
 
   private async tryResumeLocalPaused(
@@ -645,16 +733,7 @@ export class AccountSandboxPool {
         existing.run.row = await this.sandboxes.claim(sandboxId, owner.holder, undefined, {
           bumpEpoch: false, ownerSub: user,
         })
-        try {
-          await existing.run.reserve()
-        } catch (err) {
-          if (err instanceof Error && err.message === 'sandbox-quota-exceeded' &&
-              await this.evictOldestIdleSandbox(user, sandboxId)) {
-            await existing.run.reserve()
-          } else {
-            throw err
-          }
-        }
+        await this.reserveForWake(existing.run)
       }
       const elapsed = await this.runtime.connect(existing.handle)
       if (elapsed) {
@@ -682,7 +761,11 @@ export class AccountSandboxPool {
         return active
       }
     } catch (error) {
-      if (!connectedVm) await existing.run?.release('connect-failed')
+      if (connectedVm || (error instanceof Error && (error as { resumeUnconfirmed?: boolean }).resumeUnconfirmed)) {
+        await this.rollbackResume(existing, owner)
+      } else {
+        await existing.run?.release('connect-failed', 'unbound')
+      }
       existing.state = 'paused'
       existing.lastError = 'resume-unconfirmed'
       this.emit(sandboxId, 'error', existing.lastError)
@@ -699,29 +782,28 @@ export class AccountSandboxPool {
     sandboxId: string,
     preRow: SandboxRecord | null,
     profile: SandboxProfile | undefined,
-    expectedRunningId: string | undefined,
     grant: WebGrant | undefined,
     owner: Ownership | undefined,
   ): Promise<{ handle: SandboxHandle; dshCookie: string } | null> {
     if (!this.runtime.attachRunning || (this.sandboxes && preRow?.state !== 'running')) return null
-    const attached = await this.runtime.attachRunning(sandboxId, expectedRunningId ?? preRow?.cubeSandboxId ?? undefined, user)
+    const attached = await this.runtime.attachRunning(sandboxId, preRow?.cubeSandboxId ?? undefined, user)
     if (!attached) return null
-    applyProfile(attached, profile)
-    const launch = await this.control.startDshAndWait(attached)
-    let attachedRun: SandboxRun | undefined
-    if (this.sandboxes && owner && preRow) {
-      const claimed = await this.sandboxes.claim(sandboxId, owner.holder, undefined, { bumpEpoch: false, ownerSub: user, profile })
-      attachedRun = new SandboxRun(this.sandboxes, claimed, this.guestBackup, profile)
-    }
-    const entry: ActiveEntry = {
-      sandboxId, run: attachedRun, profile, liveHandoff: true, oauthOnly: Boolean(grant),
-      launchPath: launch.launchPath ?? undefined, protectUntil: 0, runningSince: this.clock(), handle: attached,
-      dshCookie: preRow ? (this.router.openCookie(preRow.dshCookieEnc, sandboxId, attached.id) ?? '') : '',
-      webCookies: new WeakMap(), state: 'waking', lastSyncedAt: null, lastSyncReason: null,
-      lastSyncAttemptAt: this.clock(), wsConnections: 0, syncError: null, syncFailures: 0,
-      retryAfter: 0, lastError: null,
-    }
     try {
+      applyProfile(attached, profile)
+      const launch = await this.control.startDshAndWait(attached)
+      let attachedRun: SandboxRun | undefined
+      if (this.sandboxes && owner && preRow) {
+        const claimed = await this.sandboxes.claim(sandboxId, owner.holder, undefined, { bumpEpoch: false, ownerSub: user, profile })
+        attachedRun = new SandboxRun(this.sandboxes, claimed, this.guestBackup, profile)
+      }
+      const entry: ActiveEntry = {
+        sandboxId, run: attachedRun, profile, liveHandoff: true, oauthOnly: Boolean(grant),
+        launchPath: launch.launchPath ?? undefined, protectUntil: 0, runningSince: this.clock(), handle: attached,
+        dshCookie: preRow ? (this.router.openCookie(preRow.dshCookieEnc, sandboxId, attached.id) ?? '') : '',
+        webCookies: new WeakMap(), state: 'waking', lastSyncedAt: null, lastSyncReason: null,
+        lastSyncAttemptAt: this.clock(), wsConnections: 0, syncError: null, syncFailures: 0,
+        retryAfter: 0, lastError: null,
+      }
       const active = await this.router.bindDsh(entry, grant)
       await hasNativeWork(active)
       entry.state = 'running'
@@ -740,39 +822,33 @@ export class AccountSandboxPool {
     }
   }
 
-  private async open(user: string, grant?: WebGrant, expectedRunningId?: string, sandboxId = user) {
+  async wake(user: string, grant?: WebGrant, sandboxId = user) {
     if (grant && grant.user !== user) throw new Error('OAuth account mismatch')
-    await this.assertOwnedSandbox(user, sandboxId)
+    const row = await this.assertOwnedSandbox(user, sandboxId)
+    const active = this.pendingActivity.get(sandboxId)
+    // Reusing a live VM skips the running transition. Peers cannot wait for the next activity flush.
+    if (this.sandboxes && row?.state === 'running' && active && active > row.lastActiveAt) {
+      await this.sandboxes.touch(new Map([[sandboxId, active]]))
+    }
     return this.withUserLock(sandboxId, async () => {
-      let existing = this.entries.get(sandboxId)
-      if (!expectedRunningId && existing && existing.state === 'running' && !existing.pendingDestroy) {
-        if (await this.validateLocalRunning(user, sandboxId, existing)) {
-          const active = await this.router.bindDsh(existing, grant)
-          await this.router.publishRouteCache(sandboxId, existing)
-          return active
-        }
-        existing = undefined
+      const local = this.entries.get(sandboxId)
+      if (local?.state === 'running' && !local.pendingDestroy) {
+        const active = await this.reuseRunning(user, local, grant)
+        if (active) return active
       }
 
       return this.withTransitionLock(sandboxId, async (owner) => {
-        existing = this.entries.get(sandboxId)
-        if (expectedRunningId && existing) throw new OwnerBusy()
+        let existing = this.entries.get(sandboxId)
         if (existing?.pendingDestroy) {
           await this.finishDestroy(existing, existing.pendingDestroy.manifest, owner)
           existing = undefined
         }
-        if (existing && existing.state === 'running') {
-          if (await this.validateLocalRunning(user, sandboxId, existing)) {
-            const active = await this.router.bindDsh(existing, grant)
-            await this.router.publishRouteCache(sandboxId, existing)
-            return active
-          }
+        if (existing?.state === 'running') {
+          const active = await this.reuseRunning(user, existing, grant)
+          if (active) return active
           existing = undefined
         }
-        if (existing?.paused && this.sandboxes && !this.matchesPause(existing, await this.sandboxes.get(sandboxId))) {
-          this.detachLocalEntry(sandboxId, existing)
-          existing = undefined
-        }
+        if (existing?.paused && !(await this.validateLocalPause(sandboxId, existing)).valid) existing = undefined
         if (existing?.paused) {
           const resumed = await this.tryResumeLocalPaused(user, sandboxId, existing, grant, owner)
           if (resumed) return resumed
@@ -781,11 +857,18 @@ export class AccountSandboxPool {
         }
 
         const preRow = this.sandboxes ? await this.sandboxes.get(sandboxId) : null
+        if (preRow?.state === 'running') {
+          const runningProfile = await this.resolveProfile(user, boundProfileCode(preRow), 'inspect')
+          const fastAttached = await this.tryFastAttachRunning(user, sandboxId, preRow, runningProfile, grant, owner)
+          if (fastAttached) return fastAttached
+        }
         const profile = await this.resolveProfile(user, boundProfileCode(preRow))
-        const fastAttached = await this.tryFastAttachRunning(user, sandboxId, preRow, profile, expectedRunningId, grant, owner)
-        if (fastAttached) return fastAttached
+        if (!preRow) {
+          const fastAttached = await this.tryFastAttachRunning(user, sandboxId, preRow, profile, grant, owner)
+          if (fastAttached) return fastAttached
+        }
 
-        return this.bootFreshOrRecovered(user, sandboxId, profile, expectedRunningId, grant, owner)
+        return this.bootFreshOrRecovered(user, sandboxId, profile, grant, owner)
       })
     })
   }
@@ -794,42 +877,35 @@ export class AccountSandboxPool {
     user: string,
     sandboxId: string,
     profile: SandboxProfile | undefined,
-    expectedRunningId: string | undefined,
     grant: WebGrant | undefined,
     owner: Ownership | undefined,
   ): Promise<{ handle: SandboxHandle; dshCookie: string }> {
     this.emit(sandboxId, 'wake')
     const began = this.clock()
     let run: SandboxRun | undefined
+    let resumed = false
     const releaseOnFailure = async (error: unknown): Promise<never> => {
-      if (run && run.row.state !== 'running') await run.release('startup-failed')
+      if (!resumed && run && run.row.state !== 'running') await run.release('startup-failed', 'unbound')
       throw error
     }
     if (this.sandboxes && owner) {
       const row = await this.sandboxes.claim(sandboxId, owner.holder, undefined, { ownerSub: user, profile }).catch(releaseOnFailure)
       run = new SandboxRun(this.sandboxes, row, this.guestBackup, profile)
-      try {
-        await run.reserve()
-      } catch (err) {
-        if (err instanceof Error && err.message === 'sandbox-quota-exceeded' &&
-            await this.evictOldestIdleSandbox(user, sandboxId)) {
-          await run.reserve().catch(releaseOnFailure)
-        } else {
-          return releaseOnFailure(err)
-        }
-      }
+      await this.reserveForWake(run).catch(releaseOnFailure)
     }
     const running = owner && this.runtime.recoverRunning
-      ? await this.runtime.recoverRunning(sandboxId, expectedRunningId, user).catch(releaseOnFailure)
+      ? await this.runtime.recoverRunning(sandboxId, undefined, user).catch(releaseOnFailure)
       : null
-    if (expectedRunningId && !running) return releaseOnFailure(Error('Running CubeSandbox binding changed'))
     const manifestKey = userManifestKey(user, sandboxId)
     const manifest = running ? null : await this.storage.getJson<UserManifest>(manifestKey).catch(releaseOnFailure)
     const manifestRead = this.clock()
     if (manifest && manifest.user !== user) return releaseOnFailure(Error('Unexpected archive owner'))
     if (!running && owner && this.runtime.recoverPaused) await owner.check().catch(releaseOnFailure)
     const recovered = running ?? (owner && this.runtime.recoverPaused
-      ? await this.runtime.recoverPaused(sandboxId, manifest, user).catch(releaseOnFailure)
+      ? await this.runtime.recoverPaused(sandboxId, manifest, user, handle => {
+          resumed = true
+          return this.rollbackResume({ run, sandboxId, handle }, owner)
+        }).catch(releaseOnFailure)
       : null)
     if (!recovered) await run?.beginCreation().catch(releaseOnFailure)
     const handle = recovered ?? await this.runtime.create(user, {
@@ -870,11 +946,11 @@ export class AccountSandboxPool {
         })
         return active
       } catch (error) {
-        this.entries.delete(sandboxId)
-        this.runtime.detach!(handle)
+        if (!running) await this.rollbackResume(entry, owner)
+        this.detachLocalEntry(sandboxId, entry)
         this.emit(sandboxId, 'error', 'resume-unconfirmed')
         await this.notify('onError', { user, sandboxId, error: 'resume-unconfirmed', at: this.clock() })
-        return releaseOnFailure(error)
+        throw error
       }
     }
 
@@ -955,16 +1031,12 @@ export class AccountSandboxPool {
 
   // ---- Sync, Pause & Destroy ----
 
-  private async ensureDshCookieForControl(entry: ActiveEntry): Promise<void> {
-    if (entry.dshCookie) return
-    await this.router.bindDsh(entry, this.activeGrant?.(entry.handle.user))
-  }
-
   private async syncEntry(
     entry: ActiveEntry,
     reason: SyncReason,
     mode: 'live' | 'pause' | 'stop',
     owner?: Ownership,
+    grant?: WebGrant,
   ): Promise<UserManifest | null> {
     const user = entry.handle.user
     const sandboxId = entry.sandboxId
@@ -974,7 +1046,9 @@ export class AccountSandboxPool {
     await owner?.check()
     const prevManifest = await this.storage.getJson<UserManifest>(manifestKey)
     if (prevManifest && prevManifest.user !== user) throw new Error('Unexpected archive owner')
-    if (this.native) await this.ensureDshCookieForControl(entry)
+    if (this.native && !entry.dshCookie) {
+      await this.router.bindDsh(entry, grant ?? await this.activeGrant?.(user))
+    }
     let allowSchedule = Boolean(this.native)
     if (allowSchedule && this.governance) {
       const eff = await this.governance.resolveEffectivePolicy(user, entry.profile).catch(() => null)
@@ -994,11 +1068,10 @@ export class AccountSandboxPool {
     }
     const fp = await this.control.fingerprint(entry.handle)
     const guestSnapshot = await entry.run?.snapshot(entry.handle, reason === 'periodic')
-    if (entry.run && fp.oversizedFiles?.length) {
-      entry.run.skippedLargeFiles = Math.max(entry.run.skippedLargeFiles, fp.oversizedFiles.length)
-    }
-    // A paused VM can expire later without another sync. Keep the live copy on incomplete backup.
-    if (mode !== 'live' && entry.run?.row.backupEnabled && entry.run.skippedLargeFiles > 0) {
+    const skipped = Math.max(entry.run?.skippedLargeFiles ?? 0, fp.oversizedFiles?.length ?? 0)
+    if (entry.run) entry.run.skippedLargeFiles = skipped
+    // Unmanaged runtimes also discard the live workspace after the final archive.
+    if (mode !== 'live' && entry.run?.row.backupEnabled !== false && skipped > 0) {
       throw Error('sandbox-backup-incomplete-large-files')
     }
     const updatedAt = this.clock()
@@ -1037,7 +1110,7 @@ export class AccountSandboxPool {
     return manifest
   }
 
-  async sync(user: string, reason: SyncReason = 'manual', sandboxId = user): Promise<UserManifest | null> {
+  async sync(user: string, reason: SyncReason = 'manual', sandboxId = user, grant?: WebGrant): Promise<UserManifest | null> {
     await this.assertOwnedSandbox(user, sandboxId)
     return this.withUserLock(sandboxId, async () => {
       return this.withTransitionLock(sandboxId, async (owner) => {
@@ -1046,7 +1119,7 @@ export class AccountSandboxPool {
         if (entry.pendingDestroy) return entry.pendingDestroy.manifest
         if (entry.paused) return entry.paused.manifest
         try {
-          return await this.syncEntry(entry, reason, 'live', owner)
+          return await this.syncEntry(entry, reason, 'live', owner, grant)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           entry.syncError = msg
@@ -1059,12 +1132,29 @@ export class AccountSandboxPool {
     })
   }
 
+  private async checkIdleReady(user: string, row: SandboxRecord) {
+    const timing = await this.effectiveTiming(user, row)
+    // Attaching here is maintenance, not user activity. Apply a grace window if Redis is down.
+    let redisActive: number | null = null
+    let redisUnavailable = false
+    if (this.cache) {
+      try { redisActive = await this.cache.getActivity(row.sandboxId, 'throw') }
+      catch { redisUnavailable = true }
+    }
+    const active = this.loop.sharedActivityAt(row, redisActive)
+    const graceMs = redisUnavailable ? REDIS_ACTIVITY_GRACE_MS : 0
+    if (timing.idleMs == null || this.clock() - active < timing.idleMs + graceMs) throw new TaskBusy()
+    return timing
+  }
+
   async sleep(
     user: string,
     reason: SyncReason = 'sleep',
-    command?: { id: string; action: 'pause' | 'destroy' | 'turn' | 'expire' },
+    target?: SleepCommand,
     sandboxId = user,
   ): Promise<UserManifest | null> {
+    const command = target?.action === 'idle' ? undefined : target
+    const expiring = command?.action === 'expire' ? this.entries.get(sandboxId)?.paused : undefined
     if (reason !== 'shutdown') await this.assertOwnedSandbox(user, sandboxId)
     return this.withUserLock(sandboxId, async () => {
       const manifestKey = userManifestKey(user, sandboxId)
@@ -1086,13 +1176,36 @@ export class AccountSandboxPool {
       }
 
       return this.withTransitionLock(sandboxId, async (owner) => {
-        const entry = await this.ensureAttachedRunning(user, sandboxId, owner, { expectedId: command?.id, bumpEpoch: false })
+        if (command?.action === 'expire') {
+          const paused = this.entries.get(sandboxId)
+          if (!paused?.paused || paused.paused !== expiring || paused.handle.id !== command.id || this.pins.has(sandboxId)) return null
+          if (!paused.run) return null
+          const timing = await this.effectiveTiming(user, paused.run.row)
+          if (!pauseExpired(paused.run.row, this.clock(), timing.pauseRetentionMs)) return null
+          return this.finishDestroy(paused, paused.paused.manifest, owner)
+        }
+        const wasLocal = this.entries.has(sandboxId)
+        if (!wasLocal && target?.action === 'idle' && this.sandboxes) {
+          const current = await this.sandboxes.get(sandboxId)
+          if (!current || current.ownerSub !== user || current.state !== 'running' ||
+              current.cubeSandboxId !== target.id || current.leaseEpoch !== target.epoch) throw new TaskBusy()
+          await this.checkIdleReady(user, current)
+        }
+        const entry = await this.ensureAttachedRunning(user, sandboxId, owner, { expectedId: target?.id, bumpEpoch: false })
+        const abortAttached = (): never => {
+          if (!wasLocal && entry && this.entries.get(sandboxId) === entry) this.detachLocalEntry(sandboxId, entry)
+          throw new TaskBusy()
+        }
         if (!entry && command?.action === 'destroy' && command.id) {
           return this.discardDetachedLocked(user, sandboxId, { id: command.id }, owner)
         }
-        if (command && (!entry || entry.handle.id !== command.id)) throw new TaskBusy()
-        if (command?.action === 'turn' && !entry?.run?.row.ephemeral) return null
-        if (command?.action === 'expire' && !entry?.paused) return null
+        if (target && (!entry || entry.handle.id !== target.id)) abortAttached()
+        if (target?.action === 'idle' && entry?.run?.row.leaseEpoch !== target.epoch) abortAttached()
+        if (command?.action === 'turn' && !entry?.run?.row.ephemeral) {
+          if (entry) entry.turnEnded = false
+          if (!wasLocal && entry && this.entries.get(sandboxId) === entry) this.detachLocalEntry(sandboxId, entry)
+          return null
+        }
         if (this.sandboxes && reason === 'logout') return entry?.paused?.manifest ?? null
         if (!entry && reason === 'logout' && this.runtime.discardPaused && this.native && owner) {
           const manifest = await this.storage.getJson<UserManifest>(manifestKey)
@@ -1107,21 +1220,43 @@ export class AccountSandboxPool {
         const explicit = command?.action === 'pause' || command?.action === 'destroy'
         if (this.pins.has(sandboxId) || (explicit && entry.wsConnections > 0) ||
             (command?.action === 'pause' && entry.pendingDestroy) ||
-            (!command && reason !== 'shutdown' && entry.protectUntil > this.clock())) throw new TaskBusy()
+            (!command && reason !== 'shutdown' && entry.protectUntil > this.clock())) abortAttached()
         await entry.renewing
         if (this.entries.get(sandboxId) !== entry) return this.storage.getJson<UserManifest>(manifestKey)
         if (entry.pendingDestroy) return this.finishDestroy(entry, entry.pendingDestroy.manifest, owner)
         if (entry.paused) {
           const { manifest } = entry.paused
-          if (reason === 'shutdown' || reason === 'logout' || command?.action === 'destroy' || command?.action === 'expire') {
+          if (reason === 'shutdown' || reason === 'logout' || command?.action === 'destroy') {
             return this.finishDestroy(entry, manifest, owner)
           }
           return manifest
         }
+        let idlePolicy = entry.run?.row.idlePolicy ?? 'pause'
+        // Both user interfaces request sleep. Neither implicitly authorizes losing persistent files.
+        if (reason === 'sleep' && entry.run && !entry.run.row.ephemeral && !entry.run.row.backupEnabled) {
+          idlePolicy = 'pause'
+        }
+        if (reason === 'idle' && command?.action === 'pause' && entry.run) {
+          // Quota eviction may choose an LRU candidate, but must respect the effective policy.
+          const effectivePolicy = this.governance
+            ? (await this.effectiveTiming(user, entry.run.row)).idlePolicy
+            : entry.run.row.idlePolicy
+          if (effectivePolicy !== 'pause') abortAttached()
+        }
+        if (!command && reason === 'idle' && entry.run) {
+          let timing
+          try {
+            timing = await this.checkIdleReady(user, entry.run.row)
+          } catch (err) {
+            if (err instanceof TaskBusy) abortAttached()
+            throw err
+          }
+          if (!entry.run.row.ephemeral) idlePolicy = timing.idlePolicy
+        }
         const wantsPause = command ? command.action === 'pause'
-          : (reason === 'sleep' || reason === 'idle') && (!entry.run || entry.run.row.idlePolicy === 'pause')
+          : (reason === 'sleep' || reason === 'idle') && idlePolicy === 'pause'
         const pause = wantsPause && this.runtime.connect ? this.runtime.pause?.bind(this.runtime) : undefined
-        if (wantsPause && !pause && (command || entry.run)) throw new TaskBusy()
+        if (wantsPause && !pause && (command || entry.run)) abortAttached()
 
         let manifest: UserManifest | null
         try {
@@ -1143,7 +1278,7 @@ export class AccountSandboxPool {
             const restarted = await this.control.startDshAndWait(entry.handle)
             if (!restarted.launchPath) throw new Error('DSH restarted without launchPath')
             entry.webCookies = new WeakMap()
-            await this.router.bindDsh(entry, this.activeGrant?.(user), restarted.launchPath)
+            await this.router.bindDsh(entry, await this.activeGrant?.(user), restarted.launchPath)
             await this.markRunning(entry, owner)
           } catch (restartErr) {
             entry.state = 'error'
@@ -1206,8 +1341,17 @@ export class AccountSandboxPool {
       entry.run.row = await this.sandboxes.claim(sandboxId, owner.holder, undefined, {
         bumpEpoch: false, ownerSub: entry.handle.user,
       })
+    } else if (entry.pendingDestroy && this.sandboxes) {
+      if (!owner || !entry.run || !entry.pendingDestroy.holder) throw new TaskBusy()
+      const row = await this.sandboxes.reclaimDestroy(entry.run.row, entry.pendingDestroy.holder, owner.holder)
+      if (!row) {
+        await owner.check()
+        this.detachLocalEntry(sandboxId, entry)
+        return null
+      }
+      entry.run.row = row
     }
-    entry.pendingDestroy = { manifest }
+    entry.pendingDestroy = { manifest, holder: owner?.holder }
     await this.invalidateRoute(sandboxId)
     try {
       await owner?.check()

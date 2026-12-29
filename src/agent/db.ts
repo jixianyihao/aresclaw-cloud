@@ -48,6 +48,9 @@ const schema = [
     account TEXT PRIMARY KEY, holder TEXT, expires_ms BIGINT NOT NULL DEFAULT 0,
     next_ms BIGINT, retry_ms BIGINT NOT NULL DEFAULT 0, revision BIGINT NOT NULL DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS ac_next_wake ON ac_environments (next_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_session_creates (
+    owner TEXT NOT NULL, ticket TEXT NOT NULL, sandbox_id TEXT NOT NULL,
+    preparing_until_ms BIGINT, session_id TEXT, synced BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY(owner,ticket))`,
   `CREATE TABLE IF NOT EXISTS ac_runs (
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, ticket TEXT NOT NULL,
     payload TEXT NOT NULL, state TEXT NOT NULL, schedule_id TEXT, session_id TEXT,
@@ -143,6 +146,13 @@ export async function openDatabase(dir: string, url?: string): Promise<Database>
     await db.close()
     throw error
   }
+}
+
+export async function purgeExpiredCommands(db: Pick<Database, 'rows'>) {
+  // Recheck expiry if a concurrent completion has extended the result's lifetime.
+  await db.rows(`DELETE FROM ac_sandbox_jobs WHERE expires_ms<=db_now_ms() AND job_id IN (
+    SELECT job_id FROM ac_sandbox_jobs WHERE expires_ms<=db_now_ms() ORDER BY expires_ms LIMIT 100
+  )`)
 }
 
 export class OwnerBusy extends Error {
