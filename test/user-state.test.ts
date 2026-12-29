@@ -88,7 +88,7 @@ it('keeps disabled sessions out of storage, summaries and legacy restores, and f
   assert.ok(isEmptyWorkspace(manifest.workspaceBlob))
   const fp = await fingerprint(work, home)
   const checkpoint = { fp, manifestHash: createHash('sha256').update(JSON.stringify(manifest)).digest('hex') }
-  const opts = { sessionPersist: false, backupEnabled: false, restic: false, periodicUnchangedAlarm: true }
+  const opts = { sessionPersist: false, backupEnabled: false, periodicUnchangedAlarm: true }
   assert.equal(await reusableArchives(storage, manifest, checkpoint, fp, opts), null)
   for (const change of [{ sessionPersist: true }, { backupEnabled: true }]) {
     assert.deepEqual(await reusableArchives(storage, manifest, checkpoint, fp, { ...opts, ...change }), {})

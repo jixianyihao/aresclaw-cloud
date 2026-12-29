@@ -13,7 +13,6 @@
     "start": "node dist/index.js",
     "test": "node --import tsx --test test/*.test.ts",
     "verify:local": "tsx scripts/verify-local-e2e.ts",
-    "verify:aliyun": "tsx scripts/verify-aliyun-e2b.ts",
     "verify:services": "sh scripts/verify-services.sh",
     "setup:local": "npm install --prefix template --no-audit --no-fund"
   },

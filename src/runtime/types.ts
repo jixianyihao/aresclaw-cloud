@@ -1,7 +1,7 @@
 import type { SavedUserState } from '../storage/user-state.js'
 import type { StorageBackend, UserManifest } from '../storage/types.js'
 
-export type SandboxProvider = 'local' | 'aliyun-e2b' | 'cubesandbox'
+export type SandboxProvider = 'local' | 'cubesandbox'
 
 export interface SandboxCreateOptions {
   ttlMs?: number

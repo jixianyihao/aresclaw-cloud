@@ -1,4 +1,3 @@
-import type { Restic } from '../storage/restic.js'
 import type { GatewayCache } from '../storage/redis.js'
 import type { NativePolicy } from '../agent/native.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
@@ -179,7 +178,6 @@ export interface AccountPoolOptions {
   syncIntervalMs: number
   renewIntervalMs: number
   onSandboxDestroyed?: (handle: SandboxHandle) => void
-  restic?: Restic
   native?: NativePolicy
   clock?: () => number
 }

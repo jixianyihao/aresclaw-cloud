@@ -22,29 +22,13 @@ it('intranet DSH mode ignores host model settings and preserves explicit network
   const before = process.env
   try {
     process.env = { ...before, ARES_MODE: 'cubesandbox', ARES_DSH_PLUGIN_MODE: '1', CUBE_API_KEY: 'test',
-      CUBE_ALLOW_OUT: 'service.internal:443:tcp,10.2.0.50/32', MINIMAX_CN_API_KEY: 'legacy', DEEPSEEK_API_KEY: 'legacy',
-      ARES_CUBE_MINIMAX_DIRECT_USER: 'alice' }
+      CUBE_ALLOW_OUT: 'service.internal:443:tcp,10.2.0.50/32', MINIMAX_CN_API_KEY: 'legacy', DEEPSEEK_API_KEY: 'legacy' }
     const cfg = loadConfig()
     assert.deepEqual(cfg.cube?.allowOut, ['service.internal:443:tcp', '10.2.0.50/32'])
     assert.ok(cfg.cube?.pluginMode)
-    assert.equal(cfg.cube.directMinimax, undefined)
     assert.equal(cfg.upstreamMinimaxApiKey, undefined)
     assert.equal(cfg.upstreamModelApiKey, undefined)
     assert.equal(cfg.useHostDshCredentials, false)
-  } finally { process.env = before }
-})
-
-it('selects direct MiniMax for a named local owner without starting an M4 proxy', () => {
-  const before = process.env
-  try {
-    process.env = { ARES_MODE: 'cubesandbox', CUBE_API_KEY: 'test', ARES_CUBE_MINIMAX_DIRECT_USER: 'alice' }
-    assert.throws(loadConfig, /MINIMAX_CN_API_KEY/)
-    process.env.MINIMAX_CN_API_KEY = 'fixture-only'
-    const cfg = loadConfig()
-    assert.deepEqual(cfg.cube?.directMinimax, { user: 'alice', apiKey: 'fixture-only' })
-    assert.equal(cfg.upstreamMinimaxApiKey, undefined)
-    process.env.ARES_CUBE_MODEL_PROXY_URL = 'http://proxy.internal'
-    assert.throws(loadConfig, /mutually exclusive/)
   } finally { process.env = before }
 })
 

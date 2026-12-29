@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto'
 import { inspectWorkspaceTarZst, parseDshStateTarZst } from '../storage/archive.js'
-import type { Restic } from '../storage/restic.js'
 import { reusableArchives, type ArchiveCheckpoint } from '../storage/reuse.js'
 import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
 import { emptyWorkspaceRef, saveUserState, userArchiveRoot } from '../storage/user-state.js'
@@ -11,7 +10,6 @@ interface CheckpointInput {
   storage: StorageBackend
   control: GuestControl
   handle: SandboxHandle
-  restic?: Restic
   checkpoint?: ArchiveCheckpoint
   fp: ArchiveFingerprint
   reason: SyncReason
@@ -25,7 +23,7 @@ interface CheckpointInput {
 
 /** Stage immutable objects. The pool rechecks ownership before publishing by CAS. */
 export async function buildCheckpoint(input: CheckpointInput) {
-  const { storage, control, handle, restic, checkpoint, fp, reason, prevManifest, nextWakeAt, updatedAt, policy } = input
+  const { storage, control, handle, checkpoint, fp, reason, prevManifest, nextWakeAt, updatedAt, policy } = input
   const user = handle.user
   const sandboxId = handle.sandboxId ?? user
   const profilePersist = input.profilePersist ?? handle.profilePersist ?? true
@@ -33,7 +31,6 @@ export async function buildCheckpoint(input: CheckpointInput) {
   const guestSnapshot = policy?.backupEnabled === false ? undefined : input.guestSnapshot
   const saveWorkspace = !guestSnapshot && policy?.backupEnabled !== false
   const reuse = prevManifest ? await reusableArchives(storage, prevManifest, checkpoint, fp, {
-    restic: !!restic,
     sessionPersist: policy?.sessionPersist,
     backupEnabled: saveWorkspace,
     periodicUnchangedAlarm: reason === 'periodic' && prevManifest.nextWakeAt === nextWakeAt &&
@@ -50,7 +47,7 @@ export async function buildCheckpoint(input: CheckpointInput) {
     if (reuse.workspace) return reuse.workspace
     const data = await control.exportArchive(handle, 'workspace')
     const files = inspectWorkspaceTarZst(data)
-    const ref = restic ? await restic.backup(user, data) : await storage.put(`${revPrefix}/workspace.tar.zst`, data)
+    const ref = await storage.put(`${revPrefix}/workspace.tar.zst`, data)
     return { ref, files }
   }
   const state = async () => {

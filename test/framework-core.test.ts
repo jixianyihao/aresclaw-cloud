@@ -19,7 +19,7 @@ describe('Core sandbox allocation & connection framework', () => {
     const registry = new ClusterRuntimeRegistry()
     const clock = () => Date.now()
     const r1 = makeFakeRuntime('http://127.0.0.1:1', clock, 'cubesandbox').runtime
-    const r2 = makeFakeRuntime('http://127.0.0.1:2', clock, 'aliyun-e2b').runtime
+    const r2 = makeFakeRuntime('http://127.0.0.1:2', clock, 'local').runtime
 
     assert.throws(() => registry.register('Invalid_Upper', r1), /Invalid clusterId/)
     assert.throws(() => registry.register('../escape', r1), /Invalid clusterId/)
@@ -37,7 +37,7 @@ describe('Core sandbox allocation & connection framework', () => {
     assert.equal(listed.length, 2)
     assert.equal(listed.find((c) => c.clusterId === 'zone-a')?.defaultCluster, false)
     assert.equal(listed.find((c) => c.clusterId === 'zone-b')?.defaultCluster, true)
-    assert.equal(listed.find((c) => c.clusterId === 'zone-b')?.provider, 'aliyun-e2b')
+    assert.equal(listed.find((c) => c.clusterId === 'zone-b')?.provider, 'local')
   })
 
   it('StandbySandboxPool scales to N, skips dead spares cleanly, and drains on stop', async () => {

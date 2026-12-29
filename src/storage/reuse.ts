@@ -19,7 +19,7 @@ export async function reusableArchives(
   manifest: UserManifest,
   checkpoint: ArchiveCheckpoint | undefined,
   fp: ArchiveFingerprint,
-  options: { restic: boolean; periodicUnchangedAlarm: boolean; sessionPersist?: boolean; backupEnabled?: boolean },
+  options: { periodicUnchangedAlarm: boolean; sessionPersist?: boolean; backupEnabled?: boolean },
 ): Promise<ReusableArchives | null> {
   if (!checkpoint || checkpoint.manifestHash !== hash('sha256', JSON.stringify(manifest))) return {}
   const persist = options.sessionPersist !== false
@@ -34,7 +34,7 @@ export async function reusableArchives(
   if (!fp.workspaceFingerprint && !fp.dshFingerprint) {
     return options.periodicUnchangedAlarm && fp.fingerprint === previous.fingerprint ? null : {}
   }
-  const workspace = disabled || (!options.restic && fp.workspaceFingerprint && fp.workspaceFingerprint === previous.workspaceFingerprint)
+  const workspace = disabled || Boolean(fp.workspaceFingerprint && fp.workspaceFingerprint === previous.workspaceFingerprint)
   const dsh = fp.dshFingerprint && fp.dshFingerprint === previous.dshFingerprint
   if (!workspace && !dsh) return {}
 

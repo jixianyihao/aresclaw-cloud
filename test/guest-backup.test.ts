@@ -125,7 +125,7 @@ it('rejects stale or mismatched VM bindings and ambiguous restore inputs before 
     await assert.rejects(service.restore(handle, 42, snapshot), /full restic snapshot ID/)
   }
   for (const mismatch of [{ user: 'bob' }, { sandboxId: 'ws-another' }, { cubeSandboxId: 'other' }, { serviceUrl: 'https://other.test' },
-    { serviceToken: '' }, { id: 'other' }, { provider: 'aliyun-e2b' as const }]) {
+    { serviceToken: '' }, { id: 'other' }, { provider: 'local' as const }]) {
     await assert.rejects(service.start({ ...handle, ...mismatch }, 42), /binding/)
   }
   for (const record of [null, { ...key, revoked_ms: 42 }, { ...key, envd_token: '' }]) {

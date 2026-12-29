@@ -203,26 +203,6 @@ it('issues an instance-bound relay token for a batch Cube without a resume store
   assert.equal(attach.mock.calls[0]!.arguments[2].MINIMAX_CN_API_KEY, expected)
 })
 
-it('configures M4 on creation only for the direct owner, without putting the key in the patch or handle', async t => {
-  const { cfg, state, user } = await fixture(t, false)
-  const directMinimax = { user, apiKey: 'direct-key-fixture' }
-  const runtime = new CubeSandboxRuntime({ ...cfg, pluginMode: false, directMinimax }, 360000, path.resolve('guest'))
-  const attach = t.mock.method(runtime.control, 'attach')
-  const owner = await runtime.create(user, { sandboxId: 'ws-owner' })
-  t.after(() => runtime.detach(owner))
-  assert.deepEqual(attach.mock.calls[0]!.arguments[2], {
-    MINIMAX_CN_BASE_URL: 'https://api.minimaxi.com/anthropic', MINIMAX_CN_API_KEY: directMinimax.apiKey,
-  })
-  assert.match(state.patch, /model: MiniMax-M4/)
-  assert.doesNotMatch(state.patch, /id: api-remotes\s+disabled: true/)
-  assert.doesNotMatch(state.patch + JSON.stringify(owner), /direct-key-fixture/)
-  state.patch = ''
-  const other = await runtime.create('other', {})
-  t.after(() => runtime.detach(other))
-  assert.equal(attach.mock.calls[1]!.arguments[2].MINIMAX_CN_API_KEY, undefined)
-  assert.equal(state.patch, '')
-})
-
 it('takes over a fresh live VM before its first archive, including when storage is down', async t => {
   const { processPool, state, user, id, store, storage, db } = await fixture(t, false)
   const first = processPool(1, true)

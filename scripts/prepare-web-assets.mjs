@@ -4,19 +4,15 @@ import { gzipSync } from 'node:zlib'
 import { mkdirSync, writeFileSync, renameSync } from 'node:fs'
 import path from 'node:path'
 import { loadConfig } from '../dist/config.js'
-import { AliyunE2BRuntime } from '../dist/runtime/aliyun-e2b.js'
 import { CubeSandboxRuntime } from '../dist/runtime/cubesandbox.js'
 import { serviceHeaders } from '../dist/proxy/sandbox-service.js'
 import { authenticateDsh } from '../dist/proxy/dsh-client.js'
 
-const { e2b, cube, guestDir } = loadConfig()
+const { cube, guestDir } = loadConfig()
 const dir = process.env.ARES_WEB_ASSETS
-const template = (cube ?? e2b)?.template
-if (!dir || !template || template === 'code-interpreter-v1') throw Error('Specify a prebuilt template and ARES_WEB_ASSETS')
-const runtime = cube ? new CubeSandboxRuntime(cube, 120000, guestDir) : new AliyunE2BRuntime({
-  config: { ...e2b, deepseekApiKey: undefined, minimaxApiKey: undefined },
-  ttlMs: 90_000, guestDir,
-})
+const template = cube?.template
+if (!dir || !cube || !template) throw Error('Specify ARES_MODE=cubesandbox, CUBE_TEMPLATE and ARES_WEB_ASSETS')
+const runtime = new CubeSandboxRuntime(cube, 120000, guestDir)
 const handle = await runtime.create('template-assets', { deferStart: false })
 try {
   const { launchPath } = await runtime.control.startDshAndWait(handle)

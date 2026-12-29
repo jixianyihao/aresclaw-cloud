@@ -1,5 +1,4 @@
 import { AresClaw } from '../sdk/aresclaw.js'
-import { Restic } from '../src/storage/restic.js'
 import { Files } from '../src/agent/files.js'
 import { Clients } from '../src/agent/auth.js'
 import { AgentApi } from '../src/agent/http.js'
@@ -246,7 +245,6 @@ async function main(): Promise<void> {
   const database = await openDatabase(tmpData, process.env.ARES_TEST_PG)
   const environments = new Environments(database, 300000)
   const pool = new AccountSandboxPool({
-    restic: process.env.ARES_TEST_RESTIC ? new Restic(process.env.ARES_TEST_RESTIC) : undefined,
     native: { environments, enabled: (user) => accounts.has(user), earlyMs: 4500, batchSize: 5 },
     runtime,
     storage,
@@ -608,12 +606,6 @@ async function main(): Promise<void> {
     const planned = await done(batchToken, fired)
     assert.equal(planned.text, 'E2E Workspace Ready')
     console.log('SDK_BATCH_SCHEDULE_OK')
-    if (process.env.ARES_TEST_RESTIC) {
-      const manifest = await storage.getJson<{ workspaceBlob: { key: string } }>('users/demo1/manifest.json')
-      assert.match(manifest!.workspaceBlob.key, /^restic:[a-f0-9]{64}$/)
-      assert.ok(!(await storage.list('users/demo1/')).some((key) => key.endsWith('workspace.tar.zst')))
-      console.log('RESTIC_RESTORE_WITHOUT_DUPLICATE_WORKSPACE_OK')
-    }
     const task = await rpc('schedule/create', {
       title: 'Native offline wake',
       prompt: 'Read the project summary.',

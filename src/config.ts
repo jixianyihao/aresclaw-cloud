@@ -5,7 +5,7 @@ import { loadRedisConfig, type RedisConfig } from './storage/redis.js'
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-export type RuntimeMode = 'local' | 'aliyun-e2b' | 'cubesandbox'
+export type RuntimeMode = 'local' | 'cubesandbox'
 export type StorageMode = 'local-fs' | 's3'
 
 export interface S3Config {
@@ -18,18 +18,6 @@ export interface S3Config {
   forcePathStyle: boolean
 }
 
-export interface E2BConfig {
-  apiKey: string
-  domain: string
-  apiUrl: string
-  template: string
-  runtimeBundlePath?: string
-  deepseekApiKey?: string
-  deepseekBaseUrl: string
-  minimaxApiKey?: string
-  minimaxBaseUrl: string
-}
-
 export interface CubeConfig {
   domain?: string
   apiUrl: string
@@ -38,7 +26,6 @@ export interface CubeConfig {
   template: string
   pluginMode?: boolean
   modelProxyUrl?: string
-  directMinimax?: { user: string; apiKey: string }
   allowOut?: string[]
 }
 
@@ -55,7 +42,6 @@ export interface AppConfig {
   dataDir: string
   s3?: S3Config
   redis?: RedisConfig
-  e2b?: E2BConfig
   cube?: CubeConfig
   idleTimeoutMs: number
   syncIntervalMs: number
@@ -113,7 +99,7 @@ function detectLocalRuntimeBinary(name: 'dsh' | 'node'): string {
 
 export function loadConfig(): AppConfig {
   const modeRaw = process.env.ARES_MODE || 'local'
-  if (modeRaw !== 'local' && modeRaw !== 'aliyun-e2b' && modeRaw !== 'cubesandbox') {
+  if (modeRaw !== 'local' && modeRaw !== 'cubesandbox') {
     throw new Error(`Unsupported ARES_MODE: ${modeRaw}`)
   }
   const mode: RuntimeMode = modeRaw
@@ -169,10 +155,6 @@ export function loadConfig(): AppConfig {
     if (!/^[a-z0-9.-]+$/i.test(domain)) throw Error('Invalid CubeSandbox domain')
     const pluginMode = process.env.ARES_DSH_PLUGIN_MODE === '1'
     const rawModelProxy = !pluginMode ? process.env.ARES_CUBE_MODEL_PROXY_URL?.trim() : undefined
-    const directUser = !pluginMode && process.env.ARES_CUBE_MINIMAX_DIRECT_USER?.trim()
-    const directKey = process.env.MINIMAX_CN_API_KEY?.trim()
-    if (directUser && rawModelProxy) throw Error('Direct MiniMax and ARES_CUBE_MODEL_PROXY_URL are mutually exclusive')
-    if (directUser && !directKey) throw Error('Direct MiniMax requires MINIMAX_CN_API_KEY')
     cube = {
       apiKey, domain,
       apiUrl: origin(process.env.CUBE_API_URL || 'http://ac-cube-api:3000'),
@@ -180,27 +162,7 @@ export function loadConfig(): AppConfig {
       template: process.env.CUBE_TEMPLATE || 'ac-dsh-web',
       pluginMode,
       ...(rawModelProxy ? { modelProxyUrl: origin(rawModelProxy) } : {}),
-      ...(directUser && directKey ? { directMinimax: { user: directUser, apiKey: directKey } } : {}),
       allowOut: (process.env.CUBE_ALLOW_OUT ?? '').split(',').map(v => v.trim()).filter(Boolean),
-    }
-  }
-  let e2b: E2BConfig | undefined
-  if (mode === 'aliyun-e2b') {
-    const apiKey = process.env.E2B_API_KEY
-    if (!apiKey) {
-      throw new Error('E2B_API_KEY is required when ARES_MODE=aliyun-e2b')
-    }
-    const domain = process.env.E2B_DOMAIN || 'cn-beijing.sandbox.aliyuncs.com'
-    e2b = {
-      apiKey,
-      domain,
-      apiUrl: process.env.E2B_API_URL || `https://api.${domain}`,
-      template: process.env.E2B_TEMPLATE || 'code-interpreter-v1',
-      runtimeBundlePath: process.env.ARES_RUNTIME_BUNDLE || undefined,
-      deepseekApiKey: process.env.DEEPSEEK_API_KEY || undefined,
-      deepseekBaseUrl: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/anthropic',
-      minimaxApiKey: process.env.MINIMAX_CN_API_KEY || process.env.MINIMAX_API_KEY || undefined,
-      minimaxBaseUrl: process.env.MINIMAX_CN_BASE_URL || 'https://api.minimaxi.com/anthropic',
     }
   }
 
@@ -217,7 +179,6 @@ export function loadConfig(): AppConfig {
     dataDir,
     s3,
     redis: loadRedisConfig(),
-    e2b,
     cube,
     idleTimeoutMs: readInt('ARES_IDLE_TIMEOUT_MS', 5 * 60 * 1000),
     syncIntervalMs: readInt('ARES_SYNC_INTERVAL_MS', 60_000),
@@ -237,7 +198,7 @@ export function loadConfig(): AppConfig {
     upstreamModelBaseUrl: cube?.pluginMode ? undefined : process.env.DEEPSEEK_BASE_URL || (process.env.DEEPSEEK_API_KEY ? 'https://api.deepseek.com/anthropic' : undefined),
     upstreamModelApiKey: cube?.pluginMode ? undefined : process.env.DEEPSEEK_API_KEY || undefined,
     upstreamMinimaxBaseUrl: cube?.pluginMode ? undefined : process.env.MINIMAX_CN_BASE_URL || 'https://api.minimaxi.com/anthropic',
-    upstreamMinimaxApiKey: cube?.pluginMode || cube?.directMinimax ? undefined : process.env.MINIMAX_CN_API_KEY || process.env.MINIMAX_API_KEY || undefined,
+    upstreamMinimaxApiKey: cube?.pluginMode ? undefined : process.env.MINIMAX_CN_API_KEY || process.env.MINIMAX_API_KEY || undefined,
     useHostDshCredentials: mode === 'local' && process.env.ARES_USE_HOST_DSH_CREDENTIALS !== '0',
     sessionTtlMs: readInt('ARES_SESSION_TTL_MS', 12 * 3600 * 1000),
     cookieSecure,

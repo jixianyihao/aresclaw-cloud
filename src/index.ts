@@ -1,4 +1,3 @@
-import { Restic } from './storage/restic.js'
 import { RedisCache, RedisClient } from './storage/redis.js'
 import { Sandboxes } from './agent/sandboxes.js'
 import { GatewayLifecycle } from './server/lifecycle.js'
@@ -24,7 +23,6 @@ import { LocalFsStorage } from './storage/local-fs.js'
 import { S3Storage } from './storage/s3.js'
 import type { StorageBackend } from './storage/types.js'
 import { LocalRuntime } from './runtime/local.js'
-import { AliyunE2BRuntime } from './runtime/aliyun-e2b.js'
 import { CubeSandboxRuntime } from './runtime/cubesandbox.js'
 import { ClusterRuntimeRegistry } from './runtime/factory.js'
 import type { SandboxRuntime } from './runtime/types.js'
@@ -53,7 +51,8 @@ function buildAccountStore(config: AppConfig): AccountStore {
     )
     return store
   }
-  throw new Error('No accounts configured. Set ARES_ACCOUNTS_FILE or ARES_ACCOUNTS.')
+  if (process.env.ARES_WEB_OAUTH_USER_CLAIM?.trim()) return new AccountStore()
+  throw new Error('No accounts configured. Set ARES_ACCOUNTS_FILE, ARES_ACCOUNTS, or ARES_WEB_OAUTH_USER_CLAIM.')
 }
 
 function buildStorage(config: AppConfig): StorageBackend {
@@ -93,67 +92,54 @@ async function main(): Promise<void> {
   await sandboxKeys.protectExisting()
 
   let modelProxy: ModelProxy | undefined
-  let runtime: SandboxRuntime
   let configuredProviders: string[] = []
-  if (config.mode === 'aliyun-e2b') {
-    if (!config.e2b) throw new Error('Missing E2B config')
-    if (config.e2b.deepseekApiKey) configuredProviders.push('deepseek')
-    if (config.e2b.minimaxApiKey) configuredProviders.push('minimax-cn')
-    runtime = new AliyunE2BRuntime({
-      config: config.e2b,
-      ttlMs: config.sandboxTtlMs,
-      guestDir: config.guestDir,
-    })
-  } else {
-    const hostCreds = config.useHostDshCredentials ? loadHostDshCredentials() : {}
-    const deepseekKey = config.upstreamModelApiKey ?? hostCreds.DEEPSEEK_API_KEY
-    const minimaxKey = config.upstreamMinimaxApiKey ?? hostCreds.MINIMAX_CN_API_KEY
+  const hostCreds = config.useHostDshCredentials ? loadHostDshCredentials() : {}
+  const deepseekKey = config.upstreamModelApiKey ?? hostCreds.DEEPSEEK_API_KEY
+  const minimaxKey = config.upstreamMinimaxApiKey ?? hostCreds.MINIMAX_CN_API_KEY
 
-    const providers: Record<string, UpstreamProviderConfig> = {}
-    if (deepseekKey) {
-      providers.deepseek = {
-        upstreamBaseUrl: config.upstreamModelBaseUrl || 'https://api.deepseek.com/anthropic',
-        upstreamApiKey: deepseekKey,
-      }
+  const providers: Record<string, UpstreamProviderConfig> = {}
+  if (deepseekKey) {
+    providers.deepseek = {
+      upstreamBaseUrl: config.upstreamModelBaseUrl || 'https://api.deepseek.com/anthropic',
+      upstreamApiKey: deepseekKey,
     }
-    if (minimaxKey) {
-      providers['minimax-cn'] = {
-        upstreamBaseUrl: config.upstreamMinimaxBaseUrl || 'https://api.minimaxi.com/anthropic',
-        upstreamApiKey: minimaxKey,
-      }
-    }
-
-    let modelProxyUrl: string | undefined
-    let minimaxProxyUrl: string | undefined
-    if (Object.keys(providers).length > 0) {
-      modelProxy = new ModelProxy({ providers })
-      await modelProxy.start()
-      configuredProviders = modelProxy.listProviders()
-      if (providers.deepseek) modelProxyUrl = modelProxy.providerUrl('deepseek')
-      if (providers['minimax-cn']) minimaxProxyUrl = modelProxy.providerUrl('minimax-cn')
-    }
-    if (config.cube?.directMinimax) configuredProviders.push('minimax-cn')
-    const templates = config.cube
-      ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
-          process.env.ARES_ACCOUNT_TEMPLATES)
-      : undefined
-    const standbySize = process.env.CUBE_STANDBY_SIZE ? Number(process.env.CUBE_STANDBY_SIZE) : 1
-    if (!Number.isSafeInteger(standbySize) || standbySize < 1) throw new Error('Invalid CUBE_STANDBY_SIZE')
-    runtime = config.cube
-      ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys,
-          box ? new ResumeStore(database, box) : undefined,
-          templates, config.maxWorkspaceArchiveBytes, standbySize)
-      : new LocalRuntime({
-          dataDir: config.dataDir,
-          nodeBin: config.localNodeBin,
-          dshBin: config.localDshBin,
-          guestDir: config.guestDir,
-          maxArchiveBytes: config.maxWorkspaceArchiveBytes,
-          modelProxyUrl,
-          minimaxProxyUrl,
-          modelProxyTokenProvider: modelProxy ? (u, id) => modelProxy!.issueToken(u, id) : undefined,
-        })
   }
+  if (minimaxKey) {
+    providers['minimax-cn'] = {
+      upstreamBaseUrl: config.upstreamMinimaxBaseUrl || 'https://api.minimaxi.com/anthropic',
+      upstreamApiKey: minimaxKey,
+    }
+  }
+
+  let modelProxyUrl: string | undefined
+  let minimaxProxyUrl: string | undefined
+  if (Object.keys(providers).length > 0) {
+    modelProxy = new ModelProxy({ providers })
+    await modelProxy.start()
+    configuredProviders = modelProxy.listProviders()
+    if (providers.deepseek) modelProxyUrl = modelProxy.providerUrl('deepseek')
+    if (providers['minimax-cn']) minimaxProxyUrl = modelProxy.providerUrl('minimax-cn')
+  }
+  const templates = config.cube
+    ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
+        process.env.ARES_ACCOUNT_TEMPLATES)
+    : undefined
+  const standbySize = process.env.CUBE_STANDBY_SIZE ? Number(process.env.CUBE_STANDBY_SIZE) : 1
+  if (!Number.isSafeInteger(standbySize) || standbySize < 1) throw new Error('Invalid CUBE_STANDBY_SIZE')
+  const runtime: SandboxRuntime = config.cube
+    ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxKeys,
+        box ? new ResumeStore(database, box) : undefined,
+        templates, config.maxWorkspaceArchiveBytes, standbySize)
+    : new LocalRuntime({
+        dataDir: config.dataDir,
+        nodeBin: config.localNodeBin,
+        dshBin: config.localDshBin,
+        guestDir: config.guestDir,
+        maxArchiveBytes: config.maxWorkspaceArchiveBytes,
+        modelProxyUrl,
+        minimaxProxyUrl,
+        modelProxyTokenProvider: modelProxy ? (u, id) => modelProxy!.issueToken(u, id) : undefined,
+      })
 
   const positive = (key: string, fallback: number) => {
     const value = Number(process.env[key] ?? fallback)
@@ -185,7 +171,6 @@ async function main(): Promise<void> {
     cache,
     sealBox: box,
     guestBackup: sandboxes && process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
-    restic: !sandboxes && process.env.ARES_RESTIC_BIN ? new Restic(process.env.ARES_RESTIC_BIN) : undefined,
     native: {
       environments,
       enabled,
@@ -208,17 +193,10 @@ async function main(): Promise<void> {
 
   const tasks = new Tasks(database)
   const files = new Files(storage)
-  const batchTemplate = process.env.E2B_BATCH_TEMPLATE
   const batchRuntime = batch && config.cube
-    ? new CubeSandboxRuntime({ ...config.cube, template: batch, directMinimax: undefined }, 300_000, config.guestDir, modelProxy,
+    ? new CubeSandboxRuntime({ ...config.cube, template: batch }, 300_000, config.guestDir, modelProxy,
         sandboxKeys, undefined, undefined, config.maxWorkspaceArchiveBytes)
-    : batchTemplate && config.e2b
-      ? new AliyunE2BRuntime({
-          config: { ...config.e2b, template: batchTemplate },
-          ttlMs: config.sandboxTtlMs,
-          guestDir: config.guestDir,
-        })
-      : undefined
+    : undefined
   const worker = new AgentWorker({
     tasks,
     files,
@@ -239,7 +217,7 @@ async function main(): Promise<void> {
   worker.start()
   const clusters = new ClusterRuntimeRegistry()
   clusters.register('default', runtime, {
-    label: config.cube ? 'Primary CubeSandbox Cluster' : config.e2b ? 'Primary Aliyun E2B Cluster' : 'Local Runtime',
+    label: config.cube ? 'Primary CubeSandbox Cluster' : 'Local Runtime',
     isDefault: true,
   })
   let lastReadyCheck = { at: 0, ok: true }

@@ -2,8 +2,6 @@ import { it } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { once } from 'node:events'
-import { Sandbox } from 'e2b'
-import { AliyunE2BRuntime } from '../src/runtime/aliyun-e2b.js'
 import type { SandboxHandle } from '../src/runtime/types.js'
 import { EnvdControl } from '../src/runtime/envd-control.js'
 import { envdRelay, initEnvdAccess } from '../src/runtime/cubesandbox.js'
@@ -11,38 +9,19 @@ import { serviceHeaders } from '../src/proxy/sandbox-service.js'
 import { allowedWebPath } from '../src/proxy/reverse-proxy.js'
 
 const handle: SandboxHandle = {
-  id: 'fixture', user: 'demo', provider: 'aliyun-e2b',
+  id: 'fixture', cubeSandboxId: 'fixture', user: 'demo', provider: 'cubesandbox',
   serviceToken: 'traffic-token', serviceUrl: 'https://3081-example.invalid',
   workDir: '/workspace/project', dshHome: '/home/user/.dsh-cloud',
   createdAt: 0, renewedAt: 0,
 }
 
-it('preserves both Aliyun substitutions on a shared model endpoint and only passes aliases to the guest', async t => {
-  const runtime = new AliyunE2BRuntime({ guestDir: 'guest', ttlMs: 60_000, config: {
-    template: 'web', domain: 'test.invalid', apiKey: 'test', apiUrl: 'https://test.invalid',
-    deepseekApiKey: 'first-key', deepseekBaseUrl: 'https://models.invalid/ds',
-    minimaxApiKey: 'second-key', minimaxBaseUrl: 'https://models.invalid/mm',
-  } })
-  const create = t.mock.method(Sandbox, 'create', async () => ({
-    getHost: () => 'guest.invalid', sandboxId: 'test', trafficAccessToken: 'token',
-  }))
-  const attach = t.mock.method(runtime.control, 'attach')
-  await runtime.create('alice', {})
-  const { rules } = create.mock.calls[0]!.arguments[1].network
-  const env = attach.mock.calls[0]!.arguments[2]
-  const headers = rules['models.invalid:443'][0].transform.headers
-  assert.deepEqual(JSON.parse(headers['fc.sandbox.network.header-value-replacements']), [
-    { placeholder: env.DEEPSEEK_API_KEY, value: 'first-key' },
-    { placeholder: env.MINIMAX_CN_API_KEY, value: 'second-key' },
-  ])
-  assert.doesNotMatch(JSON.stringify(env), /first-key|second-key/)
-})
-
 it('authenticates the service independently from envd and refuses an unprotected endpoint', () => {
   assert.deepEqual(serviceHeaders(handle), {
+    'e2b-sandbox-id': 'fixture', 'e2b-sandbox-port': '3081',
     'e2b-traffic-access-token': 'traffic-token', origin: handle.serviceUrl, 'sec-fetch-site': 'same-origin',
   })
-  assert.throws(() => serviceHeaders({...handle, serviceToken: ''}), /Missing/)
+  assert.throws(() => serviceHeaders({ ...handle, serviceToken: '' }), /Missing/)
+  assert.deepEqual(serviceHeaders({ ...handle, provider: 'local' }), { 'x-ares-token': 'traffic-token' })
 })
 
 it('keeps CubeProxy HTTP and WebSocket requests on the DSH port', () => {

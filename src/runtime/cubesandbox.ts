@@ -59,11 +59,6 @@ export class CubeSandboxRuntime implements SandboxRuntime {
 
   private guestEnv(handle?: SandboxHandle, secret?: string): Record<string, string> {
     if (this.cfg.pluginMode) return {}
-    // Only the configured local owner may receive the credential. Standby VMs have no owner.
-    const direct = this.cfg.directMinimax
-    if (direct && handle?.user === direct.user) {
-      return { MINIMAX_CN_BASE_URL: 'https://api.minimaxi.com/anthropic', MINIMAX_CN_API_KEY: direct.apiKey }
-    }
     const proxyEnv = handle && this.proxy && this.cfg.modelProxyUrl
       ? this.modelEnv(handle, this.cfg.modelProxyUrl, secret) : {}
     return { RES_OPTIONS: 'attempts:0', ...proxyEnv }
@@ -172,7 +167,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         handle.meta = { cubeTemplate: info.templateId }
       }
       let secret: string | undefined
-      if (this.cfg.modelProxyUrl && this.proxy && this.keys && !this.cfg.pluginMode && this.cfg.directMinimax?.user !== user) {
+      if (this.cfg.modelProxyUrl && this.proxy && this.keys && !this.cfg.pluginMode) {
         // Batch VMs have instance credentials even though they never resume.
         const key = await this.keys.getActive(handle.id)
         if (!key?.envd_token || key.account !== user) throw Error('Missing CubeSandbox relay binding')

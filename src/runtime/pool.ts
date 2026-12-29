@@ -1,6 +1,5 @@
 import { matchesInstance } from './instance-compat.js'
 import { hash } from 'node:crypto'
-import type { Restic } from '../storage/restic.js'
 import type { GatewayCache } from '../storage/redis.js'
 import { TaskBusy, hasNativeWork, nextAlarm, type NativePolicy } from '../agent/native.js'
 import type { Ownership } from '../agent/db.js'
@@ -70,7 +69,6 @@ export class AccountSandboxPool {
   private readonly onSandboxDestroyed?: (handle: SandboxHandle) => void
   private readonly clock: () => number
   private readonly control: GuestControl
-  private readonly restic?: Restic
   private readonly native?: NativePolicy
 
   private readonly entries = new Map<string, ActiveEntry>()
@@ -95,7 +93,6 @@ export class AccountSandboxPool {
     ]
     this.guestBackup = options.guestBackup
     this.cache = options.cache
-    this.restic = options.restic
     this.native = options.native
     this.runtime = options.runtime
     this.storage = options.storage
@@ -562,10 +559,6 @@ export class AccountSandboxPool {
     if (manifest.user !== user) throw new Error('Unexpected archive owner')
     const ref = manifest.workspaceBlob
     if (isEmptyWorkspace(ref)) throw Error('Workspace archive unavailable')
-    if (ref.key.startsWith('restic:')) {
-      if (!this.restic) throw new Error('Restic is required to restore this account')
-      return this.restic.restore(user, ref)
-    }
     const archive = await this.storage.get(ref.key)
     if (!archive || hash('sha256', archive) !== ref.sha256) throw new Error('Workspace archive checksum mismatch')
     return archive
@@ -1074,7 +1067,7 @@ export class AccountSandboxPool {
     const updatedAt = this.clock()
     const profilePersist = entry.profile ? entry.profile.profilePersist : (entry.handle.profilePersist ?? true)
     const result = await buildCheckpoint({
-      storage: this.storage, control: this.control, handle: entry.handle, restic: this.restic,
+      storage: this.storage, control: this.control, handle: entry.handle,
       checkpoint: entry.checkpoint, fp, reason, prevManifest, nextWakeAt, updatedAt,
       policy: entry.run?.row, profilePersist, guestSnapshot,
     })

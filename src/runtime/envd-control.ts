@@ -134,8 +134,7 @@ export class EnvdControl implements GuestControl {
       'fi',
       `exec ${cleanEnv} PATH=/opt/node/bin:/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin CI=1 NO_COLOR=1 DSH_TELEMETRY_DISABLED=1 DSH_PERMISSION_MODE=danger-full-access` +
         ' COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0' +
-        ' DSH_HOME=/home/user/.dsh-cloud NODE_EXTRA_CA_CERTS=' +
-        (handle.provider === 'cubesandbox' ? '/etc/ssl/certs/ca-certificates.crt' : '/usr/local/share/ca-certificates/e2b-ca.crt') +
+        ' DSH_HOME=/home/user/.dsh-cloud NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt' +
         ` ${keys} ${NODE} --preserve-symlinks ${DSH} --profile web` +
         ` --patch ${patch} --no-open --host "$ip" --port ${DSH_PORT} --trusted-host ${host}`,
     ].join('\n')
