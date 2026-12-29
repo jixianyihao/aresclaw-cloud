@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
 import type { SecretBox } from '../auth/seal.js'
+import { logError } from '../server/log.js'
 
 type Param = string | number | null
 type Row = Record<string, unknown>
@@ -85,7 +86,7 @@ export async function openDatabase(dir: string, url?: string): Promise<Database>
       connectionTimeoutMillis: 5000,
       statement_timeout: 10000,
     })
-    pg.on('error', () => console.error('AGENT_DB_CONNECTION_LOST'))
+    pg.on('error', (err) => logError('AGENT_DB_CONNECTION_LOST', undefined, err))
     db = {
       dialect: 'pg',
       rows: postgresRows(pg),

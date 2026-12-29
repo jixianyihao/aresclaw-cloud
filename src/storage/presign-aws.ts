@@ -1,6 +1,6 @@
 import { GetObjectCommand, PutObjectCommand, type S3Client } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
-import type { S3CompatMode } from '../config.js'
+import type { S3Capabilities, S3CompatMode } from '../config.js'
 import type { BlobRef } from './types.js'
 
 export type SignedTransfer = {
@@ -31,7 +31,7 @@ export async function signObject(
   ref: BlobRef,
   method: SignedTransfer['method'],
   name?: string,
-  compat: S3CompatMode = 'standard',
+  compat: S3CompatMode | S3Capabilities = 'standard',
 ): Promise<SignedTransfer | undefined> {
   if ((method !== 'GET' && method !== 'PUT') || !Number.isSafeInteger(ref.bytes) ||
       ref.bytes < 0 || !/^[a-f0-9]{64}$/.test(ref.sha256)) {
@@ -41,15 +41,16 @@ export async function signObject(
     return undefined
   }
 
-  const basic = compat === 'basic'
+  const useChecksums = typeof compat === 'string' ? compat === 'standard' : compat.checksums !== false
+  const useConditionalPut = typeof compat === 'string' ? compat === 'standard' : compat.conditionalPut !== false
   const headers: Record<string, string> = {}
   let command: PutObjectCommand | GetObjectCommand
   if (method === 'PUT') {
     const checksumSha256 = Buffer.from(ref.sha256, 'hex').toString('base64')
-    if (!basic) headers['if-none-match'] = '*'
+    if (useConditionalPut) headers['if-none-match'] = '*'
     headers['content-length'] = String(ref.bytes)
     headers['content-type'] = 'application/octet-stream'
-    if (!basic) headers['x-amz-checksum-sha256'] = checksumSha256
+    if (useChecksums) headers['x-amz-checksum-sha256'] = checksumSha256
     const metadata: Record<string, string> | undefined = name
       ? { filename: Buffer.from(name).toString('base64url'), sha256: ref.sha256 }
       : undefined
@@ -60,7 +61,8 @@ export async function signObject(
     command = new PutObjectCommand({
       Bucket: bucket,
       Key: key,
-      ...(!basic ? { IfNoneMatch: '*', ChecksumSHA256: checksumSha256 } : {}),
+      ...(useConditionalPut ? { IfNoneMatch: '*' } : {}),
+      ...(useChecksums ? { ChecksumSHA256: checksumSha256 } : {}),
       ContentLength: ref.bytes,
       ContentType: 'application/octet-stream',
       ...(metadata ? { Metadata: metadata } : {}),

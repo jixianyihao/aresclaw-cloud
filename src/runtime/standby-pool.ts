@@ -1,4 +1,5 @@
 import type { SandboxHandle } from './types.js'
+import { logWarn } from '../server/log.js'
 
 export interface StandbyPoolOps {
   /** Allocate and prime one unowned VM (zero user data or credentials). */
@@ -31,7 +32,7 @@ export class StandbySandboxPool {
     const tick = () => {
       if (this.preparing) return
       this.preparing = this.replenish().catch((err) => {
-        console.warn('CubeSandbox standby unavailable:', err instanceof Error ? err.message : String(err))
+        logWarn('CUBE_STANDBY_UNAVAILABLE', undefined, err)
       }).finally(() => { this.preparing = undefined })
     }
     this.timer = setInterval(tick, intervalMs).unref()
@@ -94,9 +95,9 @@ export class StandbySandboxPool {
       if (Date.now() - h.renewedAt <= this.ttlMs / 3 || !this.ready.includes(h)) continue
       try {
         if (await this.ops.extend(h)) continue
-      } catch {
+      } catch (err) {
         // A transport error does not confirm loss. Retry on the next tick.
-        console.warn('CUBE_STANDBY_RENEW_UNCONFIRMED', h.id)
+        logWarn('CUBE_STANDBY_RENEW_UNCONFIRMED', { sandboxId: h.id }, err)
         continue
       }
       // Checkout or reconciliation can remove this exact handle during extend.

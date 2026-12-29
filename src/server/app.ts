@@ -26,6 +26,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
   const { config, lifecycle } = deps
   const ctx = createServerContext(deps)
   const metrics = deps.metrics ?? new GatewayMetrics()
+  ctx.metrics = metrics
   const detachObserver = typeof deps.pool.addObserver === 'function'
     ? deps.pool.addObserver(metrics.lifecycleObserver())
     : undefined
@@ -44,7 +45,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       return reply.code(400).send('')
     }
     const pathname = rawUrl.split('?', 1)[0]
-    if (lifecycle && pathname !== '/_ac/health') {
+    if (lifecycle && pathname !== '/_ac/health' && pathname !== '/_ac/metrics') {
       if (!lifecycle.ready) {
         return reply.code(503).header('Retry-After', '1').send({ error: 'gateway-draining' })
       }
@@ -66,7 +67,7 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
       void reply.code(400).send({ error: 'invalid-request', message: err.message })
       return
     }
-    writeDomainError(reply.raw, err)
+    writeDomainError(reply.raw, err, metrics)
     if (!reply.sent) reply.hijack()
   })
 

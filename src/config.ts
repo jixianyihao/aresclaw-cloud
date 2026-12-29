@@ -9,7 +9,14 @@ export type RuntimeMode = 'local' | 'cubesandbox'
 export type StorageMode = 'local-fs' | 's3'
 export type S3CompatMode = 'standard' | 'basic'
 
-export interface S3Config {
+export interface S3Capabilities {
+  /** Use AWS S3 2022+ Flexible Checksums (`x-amz-checksum-sha256`, `ChecksumMode: ENABLED`). */
+  checksums?: boolean
+  /** Use AWS S3 2024+ conditional PutObject (`If-Match` / `If-None-Match: *`). */
+  conditionalPut?: boolean
+}
+
+export interface S3Config extends S3Capabilities {
   endpoint?: string
   region: string
   bucket: string
@@ -17,7 +24,7 @@ export interface S3Config {
   secretAccessKey: string
   prefix: string
   forcePathStyle: boolean
-  /** `'basic'` disables AWS S3 2022+ Flexible Checksums and 2024+ PutObject conditional writes (e.g. OceanStor Pacific 8.2). */
+  /** Preset: `'basic'` disables both `checksums` and `conditionalPut` unless explicitly overridden. */
   compat?: S3CompatMode
   /** Set false (`ARES_S3_PRESIGN=0`) when S3 is not directly reachable from browsers/sandboxes. */
   presignEnabled?: boolean
@@ -82,6 +89,14 @@ function readInt(name: string, fallback: number): number {
   return value
 }
 
+function readOptionalBool(name: string): boolean | undefined {
+  const raw = process.env[name]?.trim().toLowerCase()
+  if (raw === undefined || raw === '') return undefined
+  if (raw === '1' || raw === 'true') return true
+  if (raw === '0' || raw === 'false') return false
+  throw new Error(`Invalid boolean for ${name}: ${process.env[name]}`)
+}
+
 function detectLocalRuntimeBinary(name: 'dsh' | 'node'): string {
   if (name === 'node') {
     const bundled = path.join(PACKAGE_ROOT,'.runtime','node_modules','node-win-x64','bin','node.exe')
@@ -138,8 +153,10 @@ export function loadConfig(): AppConfig {
     if (compatRaw !== 'standard' && compatRaw !== 'basic') {
       throw new Error(`Unsupported ARES_S3_COMPAT: ${compatRaw}`)
     }
-    const presignRaw = process.env.ARES_S3_PRESIGN?.trim().toLowerCase()
-    const presignEnabled = presignRaw !== '0' && presignRaw !== 'false'
+    const defaultCap = compatRaw === 'standard'
+    const checksums = readOptionalBool('ARES_S3_CHECKSUMS') ?? defaultCap
+    const conditionalPut = readOptionalBool('ARES_S3_CONDITIONAL_PUT') ?? defaultCap
+    const presignEnabled = readOptionalBool('ARES_S3_PRESIGN') ?? true
     s3 = {
       endpoint: process.env.S3_ENDPOINT || undefined,
       region: process.env.S3_REGION || 'us-east-1',
@@ -149,6 +166,8 @@ export function loadConfig(): AppConfig {
       prefix: (process.env.S3_PREFIX || 'aresclaw/v1/').replace(/^\/+/, '').replace(/\/?$/, '/'),
       forcePathStyle: process.env.S3_FORCE_PATH_STYLE !== 'false',
       compat: compatRaw,
+      checksums,
+      conditionalPut,
       presignEnabled,
     }
   }

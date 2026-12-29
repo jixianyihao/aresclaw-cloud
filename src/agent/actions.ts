@@ -8,6 +8,7 @@ import {
   checkWorkspacePath, userCommand, workspaceFile, type CommandEvent, type CommandResult,
 } from '../runtime/user-actions.js'
 import { sendJson } from '../server/portal-api.js'
+import { logError } from '../server/log.js'
 import { isValidSandboxId } from '../server/sandbox-route.js'
 import type { SandboxScope } from './auth.js'
 import type { Database } from './db.js'
@@ -217,7 +218,7 @@ export class SandboxActions {
         job.state = 'failed'
       }).then(async () => {
         if (!started) return
-        await this.saveJob(id, account, job).catch(() => console.error('COMMAND_RESULT_STORE_FAILED', id))
+        await this.saveJob(id, account, job).catch((err) => logError('COMMAND_RESULT_STORE_FAILED', { jobId: id }, err))
         setTimeout(() => { void this.deleteJob(id) }, jobRetentionSec * 1000).unref()
       })
       try {

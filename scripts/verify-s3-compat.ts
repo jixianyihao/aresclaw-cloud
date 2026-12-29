@@ -57,8 +57,10 @@ async function run() {
   const payload = Buffer.from(`aresclaw-s3-probe-${Date.now()}`)
   const sha = createHash('sha256').update(payload).digest('hex')
   const shaB64 = Buffer.from(sha, 'hex').toString('base64')
-  let needBasicCompat = false
-  let presignBasicOk = false
+  let ifNoneMatchOk = false
+  let ifMatchOk = false
+  let checksumOk = false
+  let presignOk = false
 
   // 1. Basic CRUD + Metadata
   const basicKey = probeRoot + 'basic.bin'
@@ -86,34 +88,31 @@ async function run() {
     await client.send(new PutObjectCommand({ Bucket: bucket, Key: condKey, Body: payload, IfNoneMatch: '*' }))
     try {
       await client.send(new PutObjectCommand({ Bucket: bucket, Key: condKey, Body: payload, IfNoneMatch: '*' }))
-      record('PutObject If-None-Match: *', 'WARN', 'accepted but NOT enforced (overwrote with 200); use ARES_S3_COMPAT=basic')
-      needBasicCompat = true
+      record('PutObject If-None-Match: *', 'WARN', 'accepted but NOT enforced (overwrote with 200); set ARES_S3_CONDITIONAL_PUT=0')
     } catch (dupErr) {
       const code = (dupErr as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
       if (code === 412 || code === 409) {
         record('PutObject If-None-Match: *', 'PASS', `enforced with HTTP ${code}`)
+        ifNoneMatchOk = true
       } else {
-        record('PutObject If-None-Match: *', 'WARN', `unexpected duplicate error (${errMsg(dupErr)}); use ARES_S3_COMPAT=basic`)
-        needBasicCompat = true
+        record('PutObject If-None-Match: *', 'WARN', `unexpected duplicate error (${errMsg(dupErr)}); set ARES_S3_CONDITIONAL_PUT=0`)
       }
     }
   } catch (err) {
-    record('PutObject If-None-Match: *', 'WARN', `rejected (${errMsg(err)}); use ARES_S3_COMPAT=basic`)
-    needBasicCompat = true
+    record('PutObject If-None-Match: *', 'WARN', `rejected (${errMsg(err)}); set ARES_S3_CONDITIONAL_PUT=0`)
   }
 
   // 3. PutObject If-Match: <etag>
   try {
     await client.send(new PutObjectCommand({ Bucket: bucket, Key: basicKey, Body: payload, IfMatch: '"non-matching-etag"' }))
-    record('PutObject If-Match', 'WARN', 'accepted mismatched ETag (ignored); use ARES_S3_COMPAT=basic')
-    needBasicCompat = true
+    record('PutObject If-Match', 'WARN', 'accepted mismatched ETag (ignored); set ARES_S3_CONDITIONAL_PUT=0')
   } catch (err) {
     const code = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
     if (code === 412) {
       record('PutObject If-Match', 'PASS', 'enforced mismatched ETag with HTTP 412')
+      ifMatchOk = true
     } else {
-      record('PutObject If-Match', 'WARN', `rejected (${errMsg(err)}); use ARES_S3_COMPAT=basic`)
-      needBasicCompat = true
+      record('PutObject If-Match', 'WARN', `rejected (${errMsg(err)}); set ARES_S3_CONDITIONAL_PUT=0`)
     }
   }
 
@@ -128,20 +127,26 @@ async function run() {
       Bucket: bucket, Key: csumKey, ChecksumMode: 'ENABLED',
     }))
     record('AWS Flexible Checksum (SHA256)', 'PASS', `stored=${head.ChecksumSHA256 ?? 'omitted'}`)
+    checksumOk = true
   } catch (err) {
-    record('AWS Flexible Checksum (SHA256)', 'WARN', `rejected (${errMsg(err)}); use ARES_S3_COMPAT=basic`)
-    needBasicCompat = true
+    record('AWS Flexible Checksum (SHA256)', 'WARN', `rejected (${errMsg(err)}); set ARES_S3_CHECKSUMS=0`)
   }
 
-  // 5 & 6. Presigned PUT + GET (standard vs basic)
-  for (const mode of ['standard', 'basic'] as const) {
-    const key = `${probeRoot}presign-${mode}.bin`
+  const conditionalPutOk = ifNoneMatchOk && ifMatchOk
+
+  // 5. Presigned PUT + GET with detected capabilities and basic fallback
+  const presignProfiles: Array<{ label: string; caps: { checksums: boolean; conditionalPut: boolean } }> = [
+    { label: 'detected', caps: { checksums: checksumOk, conditionalPut: conditionalPutOk } },
+    ...(checksumOk || conditionalPutOk ? [{ label: 'basic', caps: { checksums: false, conditionalPut: false } }] : []),
+  ]
+  for (const profile of presignProfiles) {
+    const key = `${probeRoot}presign-${profile.label}.bin`
     cleanupKeys.push(key)
     try {
       const ref = { key, bytes: payload.length, sha256: sha }
-      const putGrant = await signObject(client, bucket!, endpoint, key, ref, 'PUT', 'probe.bin', mode)
+      const putGrant = await signObject(client, bucket!, endpoint, key, ref, 'PUT', 'probe.bin', profile.caps)
       if (!putGrant) {
-        record(`Presign PUT/GET (${mode})`, 'WARN', 'endpoint rejected by allowedTransferEndpoint (use HTTPS or localhost)')
+        record(`Presign PUT/GET (${profile.label})`, 'WARN', 'endpoint rejected by allowedTransferEndpoint (use HTTPS or localhost)')
         continue
       }
       const putResp = await fetch(putGrant.url, { method: 'PUT', headers: putGrant.headers, body: payload })
@@ -149,22 +154,30 @@ async function run() {
         const text = (await putResp.text().catch(() => '')).slice(0, 160)
         throw new Error(`PUT HTTP ${putResp.status} ${text}`)
       }
-      const getGrant = await signObject(client, bucket!, endpoint, key, ref, 'GET', 'probe.bin', mode)
+      const getGrant = await signObject(client, bucket!, endpoint, key, ref, 'GET', 'probe.bin', profile.caps)
       const getResp = await fetch(getGrant!.url, { headers: getGrant!.headers })
       if (!getResp.ok) throw new Error(`GET HTTP ${getResp.status}`)
       const downloaded = Buffer.from(await getResp.arrayBuffer())
       if (!downloaded.equals(payload)) throw new Error('Presigned GET payload mismatch')
-      record(`Presign PUT/GET (${mode})`, 'PASS', 'upload & download verified')
-      if (mode === 'basic') presignBasicOk = true
+      record(`Presign PUT/GET (${profile.label})`, 'PASS', 'upload & download verified')
+      presignOk = true
+      if (profile.label === 'detected') break
     } catch (err) {
-      record(`Presign PUT/GET (${mode})`, 'WARN', errMsg(err))
-      if (mode === 'standard') needBasicCompat = true
+      record(`Presign PUT/GET (${profile.label})`, 'WARN', errMsg(err))
     }
   }
 
-  console.log('\n--- Recommended Gateway Env ---')
-  console.log(`ARES_S3_COMPAT=${needBasicCompat ? 'basic' : 'standard'}`)
-  if (!presignBasicOk) {
+  console.log('\n--- Recommended Gateway & Backup-Proxy Env ---')
+  if (conditionalPutOk && checksumOk) {
+    console.log('ARES_S3_COMPAT=standard')
+  } else if (!conditionalPutOk && !checksumOk) {
+    console.log('ARES_S3_COMPAT=basic')
+  } else {
+    console.log('ARES_S3_COMPAT=standard')
+    if (!checksumOk) console.log('ARES_S3_CHECKSUMS=0  # Flexible Checksums unsupported; keep conditional PutObject CAS enabled')
+    if (!conditionalPutOk) console.log('ARES_S3_CONDITIONAL_PUT=0  # Conditional PutObject unsupported; keep Flexible Checksums enabled')
+  }
+  if (!presignOk) {
     console.log('ARES_S3_PRESIGN=0  # Direct presigned transfer failed; gateway proxy transfer will be used')
   }
 }

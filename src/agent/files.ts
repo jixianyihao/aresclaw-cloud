@@ -8,6 +8,7 @@ import { validUsername } from '../auth/accounts.js'
 import type { StorageBackend } from '../storage/types.js'
 import type { SandboxRuntime, SandboxHandle } from '../runtime/types.js'
 import { workspaceFile } from '../runtime/user-actions.js'
+import { isValidSandboxId } from '../server/sandbox-route.js'
 import { ApiError, requireField, validFilename } from './tasks.js'
 
 export const MAX_FILE = 16 * 1024 * 1024
@@ -24,7 +25,7 @@ function transferKey(owner: string, id: string, sessionId?: string, sandboxId?: 
   if (sessionId !== undefined) {
     requireField(validUsername(owner) && /^[a-zA-Z0-9_-]{1,128}$/.test(sessionId), 'invalid-session')
     if (sandboxId && sandboxId !== owner) {
-      requireField(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(sandboxId), 'invalid-sandbox')
+      requireField(isValidSandboxId(sandboxId), 'invalid-sandbox')
       return `users/${owner}/workspaces/${sandboxId}/artifacts/${sessionId}/${id}`
     }
     return `users/${owner}/artifacts/${sessionId}/${id}`
@@ -141,6 +142,8 @@ export class Files {
     requireField(names.every(validFilename), 'invalid-filename')
     const box = runtime.userSandbox?.(handle)
     const archive = box ? undefined : await runtime.control.exportArchive(handle, 'workspace')
+    // Validate and buffer all requested outputs (bounded by MAX_FILE) before saving so failures leave zero orphan objects.
+    const staged: Array<{ name: string; data: Buffer }> = []
     let total = 0
     for (const name of names) {
       let data: Buffer | null
@@ -153,7 +156,10 @@ export class Files {
       if (!data) throw new ApiError(422, 'output-not-found')
       total += data.length
       if (total > MAX_FILE) throw new ApiError(413, 'outputs-too-large')
-      entries.push(await this.save(owner, name, data))
+      staged.push({ name, data })
+    }
+    for (const item of staged) {
+      entries.push(await this.save(owner, item.name, item.data))
     }
     return entries
   }

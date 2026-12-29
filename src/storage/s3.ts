@@ -17,7 +17,8 @@ export class S3Storage extends StorageBackend {
   private readonly bucket: string
   private readonly prefix: string
   private readonly presignEndpoint?: string
-  private readonly compat: 'standard' | 'basic'
+  private readonly useChecksums: boolean
+  private readonly useConditionalPut: boolean
   private readonly presignEnabled: boolean
 
   constructor(config: S3Config) {
@@ -25,7 +26,9 @@ export class S3Storage extends StorageBackend {
     this.bucket = config.bucket
     this.prefix = config.prefix
     this.presignEndpoint = process.env.ARES_S3_PRESIGN_ENDPOINT || config.endpoint
-    this.compat = config.compat ?? 'standard'
+    const defaultCap = (config.compat ?? 'standard') === 'standard'
+    this.useChecksums = config.checksums ?? defaultCap
+    this.useConditionalPut = config.conditionalPut ?? defaultCap
     this.presignEnabled = config.presignEnabled !== false
     const baseOptions = {
       region: config.region,
@@ -55,7 +58,10 @@ export class S3Storage extends StorageBackend {
   /** Callers must derive the scoped key from the authenticated owner, never a request path. */
   presign(ref: BlobRef, method: 'GET' | 'PUT', name?: string) {
     if (!this.presignEnabled) return Promise.resolve(undefined)
-    return signObject(this.presignClient, this.bucket, this.presignEndpoint, this.fullKey(ref.key), ref, method, name, this.compat)
+    return signObject(this.presignClient, this.bucket, this.presignEndpoint, this.fullKey(ref.key), ref, method, name, {
+      checksums: this.useChecksums,
+      conditionalPut: this.useConditionalPut,
+    })
   }
 
   get supportsDirectTransfers(): boolean {
@@ -82,7 +88,7 @@ export class S3Storage extends StorageBackend {
     try {
       const obj = await this.client.send(new HeadObjectCommand({
         Bucket: this.bucket, Key: this.fullKey(key),
-        ...(this.compat === 'standard' ? { ChecksumMode: 'ENABLED' as const } : {}),
+        ...(this.useChecksums ? { ChecksumMode: 'ENABLED' as const } : {}),
       }))
       const digest = obj.Metadata?.sha256
       const filename = obj.Metadata?.filename
@@ -140,7 +146,7 @@ export class S3Storage extends StorageBackend {
         Body: data,
         ...(artifactName && {
           Metadata: { filename: Buffer.from(artifactName).toString('base64url'), sha256: expected },
-          ...(this.compat === 'standard' ? { ChecksumSHA256: Buffer.from(expected, 'hex').toString('base64') } : {}),
+          ...(this.useChecksums ? { ChecksumSHA256: Buffer.from(expected, 'hex').toString('base64') } : {}),
         }),
       }),
     )
@@ -165,7 +171,7 @@ export class S3Storage extends StorageBackend {
           Bucket: this.bucket,
           Key: fullKey,
           Body: body,
-          ...(this.compat === 'standard' ? (etag ? { IfMatch: etag } : { IfNoneMatch: '*' }) : {}),
+          ...(this.useConditionalPut ? (etag ? { IfMatch: etag } : { IfNoneMatch: '*' }) : {}),
         }),
       )
     } catch (err) {

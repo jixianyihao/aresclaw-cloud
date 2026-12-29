@@ -1,4 +1,4 @@
-import { Counter, Gauge, Registry } from '@prometheus-io/client'
+import { Counter, Gauge, Histogram, Registry } from '@prometheus-io/client'
 import type { PoolLifecycleObserver } from '../runtime/pool-types.js'
 
 export interface MetricsSnapshot {
@@ -7,6 +7,8 @@ export interface MetricsSnapshot {
   draining: boolean
   redisCircuitOpen: boolean
   redisErrorsTotal: number
+  queuedRuns?: number
+  oldestQueuedRunAgeSec?: number
 }
 
 export function routeGroup(pathname: string): string {
@@ -32,6 +34,11 @@ export class GatewayMetrics {
   private readonly registry = new Registry()
   private readonly httpRequests: Counter<'group' | 'status_class'>
   private readonly sandboxEvents: Counter<'type'>
+  private readonly sandboxBootDuration: Histogram<'kind'>
+  private readonly backupEvents: Counter<'result'>
+  private readonly quotaRejections: Counter
+  private readonly queuedRuns: Gauge
+  private readonly oldestQueuedRunAge: Gauge
   private readonly activeSandboxes: Gauge
   private readonly wsConnections: Gauge
   private readonly draining: Gauge
@@ -54,6 +61,34 @@ export class GatewayMetrics {
       name: 'aresclaw_sandbox_events_total',
       help: 'Total sandbox lifecycle events observed by this gateway replica',
       labelNames: ['type'],
+      registers,
+    })
+    this.sandboxBootDuration = new Histogram({
+      name: 'aresclaw_sandbox_boot_duration_seconds',
+      help: 'Sandbox cold boot and warm resume duration in seconds',
+      labelNames: ['kind'],
+      buckets: [0.5, 1, 2, 5, 10, 20, 40, 60, 120],
+      registers,
+    })
+    this.backupEvents = new Counter({
+      name: 'aresclaw_backup_events_total',
+      help: 'Total sandbox checkpoint/backup outcomes observed by this gateway replica',
+      labelNames: ['result'],
+      registers,
+    })
+    this.quotaRejections = new Counter({
+      name: 'aresclaw_quota_rejections_total',
+      help: 'Total sandbox quota and restore-slot rejections returned to clients',
+      registers,
+    })
+    this.queuedRuns = new Gauge({
+      name: 'aresclaw_queued_runs',
+      help: 'Current number of queued agent runs awaiting worker execution',
+      registers,
+    })
+    this.oldestQueuedRunAge = new Gauge({
+      name: 'aresclaw_oldest_queued_run_age_seconds',
+      help: 'Age in seconds of the oldest queued agent run',
       registers,
     })
     this.activeSandboxes = new Gauge({
@@ -105,14 +140,36 @@ export class GatewayMetrics {
     this.sandboxEvents.inc({ type })
   }
 
+  recordQuotaRejection(): void {
+    this.quotaRejections.inc()
+  }
+
   lifecycleObserver(): PoolLifecycleObserver {
     return {
-      onStarted: () => { this.recordSandboxEvent('started') },
-      onResumed: () => { this.recordSandboxEvent('resumed') },
-      onSynced: () => { this.recordSandboxEvent('synced') },
+      onStarted: ({ bootMs }) => {
+        this.recordSandboxEvent('started')
+        if (typeof bootMs === 'number' && bootMs >= 0) {
+          this.sandboxBootDuration.observe({ kind: 'cold' }, bootMs / 1000)
+        }
+      },
+      onResumed: ({ bootMs }) => {
+        this.recordSandboxEvent('resumed')
+        if (typeof bootMs === 'number' && bootMs >= 0) {
+          this.sandboxBootDuration.observe({ kind: 'resume' }, bootMs / 1000)
+        }
+      },
+      onSynced: () => {
+        this.recordSandboxEvent('synced')
+        this.backupEvents.inc({ result: 'ok' })
+      },
       onPaused: () => { this.recordSandboxEvent('paused') },
       onStopped: ({ reason }) => { this.recordSandboxEvent('stopped_' + reason) },
-      onError: () => { this.recordSandboxEvent('error') },
+      onError: ({ error }) => {
+        this.recordSandboxEvent('error')
+        if (/checkpoint|backup|sync/i.test(error)) {
+          this.backupEvents.inc({ result: 'error' })
+        }
+      },
     }
   }
 
@@ -121,6 +178,8 @@ export class GatewayMetrics {
     this.wsConnections.set(snapshot.wsConnectionsLocal)
     this.draining.set(snapshot.draining ? 1 : 0)
     this.redisCircuitOpen.set(snapshot.redisCircuitOpen ? 1 : 0)
+    this.queuedRuns.set(Math.max(0, snapshot.queuedRuns ?? 0))
+    this.oldestQueuedRunAge.set(Math.max(0, snapshot.oldestQueuedRunAgeSec ?? 0))
     const redisDelta = snapshot.redisErrorsTotal - this.lastRedisErrors
     if (redisDelta > 0) {
       this.redisErrors.inc(redisDelta)

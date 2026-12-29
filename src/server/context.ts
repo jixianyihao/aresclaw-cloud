@@ -20,7 +20,7 @@ import type { GatewayMetrics } from './metrics.js'
 import { sendJson } from './portal-api.js'
 import { loadWebAssets } from './web-assets.js'
 
-export function writeDomainError(res: ServerResponse, err: unknown): void {
+export function writeDomainError(res: ServerResponse, err: unknown, metrics?: GatewayMetrics): void {
   if (res.headersSent) {
     res.destroy()
     return
@@ -42,6 +42,9 @@ export function writeDomainError(res: ServerResponse, err: unknown): void {
   if (err instanceof Error) {
     const statusCode = (err as { statusCode?: number }).statusCode
     if (statusCode && statusCode >= 400 && statusCode < 500) {
+      if (err.message === 'sandbox-quota-exceeded' || err.message === 'sandbox-restore-limit') {
+        metrics?.recordQuotaRejection()
+      }
       sendJson(res, statusCode, { error: err.message })
       return
     }
@@ -51,6 +54,7 @@ export function writeDomainError(res: ServerResponse, err: unknown): void {
       return
     }
     if (err.message === 'sandbox-quota-exceeded' || err.message === 'sandbox-restore-limit') {
+      metrics?.recordQuotaRejection()
       res.setHeader('Retry-After', '5')
       sendJson(res, 429, { error: err.message })
       return
@@ -79,6 +83,7 @@ export interface AppServerDeps {
   adminToken?: string
   cache?: GatewayCache
   checkReady?: () => Promise<boolean>
+  getQueueMetrics?: () => Promise<{ queuedRuns: number; oldestQueuedRunAgeSec: number }>
   metrics?: GatewayMetrics
 }
 
@@ -97,8 +102,15 @@ export function setSecurityHeaders(res: ServerResponse): void {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN')
 }
 
+const loginHtmlCache = new Map<string, string>()
+
 export function renderLoginHtml(publicDir: string, errorMessage?: string): Buffer {
-  const raw = fs.readFileSync(path.join(publicDir, 'login.html'), 'utf8')
+  const fullPath = path.join(publicDir, 'login.html')
+  let raw = loginHtmlCache.get(fullPath)
+  if (!raw) {
+    raw = fs.readFileSync(fullPath, 'utf8')
+    loginHtmlCache.set(fullPath, raw)
+  }
   const banner = errorMessage
     ? `<p class="error" role="alert">${errorMessage.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}</p>`
     : ''
@@ -108,7 +120,9 @@ export function renderLoginHtml(publicDir: string, errorMessage?: string): Buffe
 export function createServerContext(deps: AppServerDeps) {
   const { config, sessions, pool, oauth, lifecycle } = deps
   if (oauth) sessions.useWebOAuth(oauth)
-  const portalCsp = buildPortalPolicy(process.env.ARES_S3_PRESIGN_ENDPOINT || config.s3?.endpoint)
+  const portalCsp = config.s3?.presignEnabled === false
+    ? PORTAL_CSP
+    : buildPortalPolicy(process.env.ARES_S3_PRESIGN_ENDPOINT || config.s3?.endpoint)
   const observeTurns = Boolean(lifecycle || (config.cube && process.env.ARES_WORKSPACE_POLICIES === '1'))
   const webTemplate = config.cube?.template
   const serveWebAsset = loadWebAssets(config.webAssets, webTemplate)
@@ -160,6 +174,7 @@ export function createServerContext(deps: AppServerDeps) {
 
   return {
     deps,
+    metrics: deps.metrics,
     portalCsp,
     observeTurns,
     webAssetsEnabled: Boolean(webTemplate && config.webAssets),

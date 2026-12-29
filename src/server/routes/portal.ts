@@ -17,6 +17,18 @@ declare module 'fastify' {
   }
 }
 
+const portalHtmlCache = new Map<string, Buffer>()
+
+function loadPortalHtml(publicDir: string): Buffer {
+  const fullPath = path.join(publicDir, 'portal.html')
+  let cached = portalHtmlCache.get(fullPath)
+  if (!cached) {
+    cached = fs.readFileSync(fullPath)
+    portalHtmlCache.set(fullPath, cached)
+  }
+  return cached
+}
+
 /**
  * Authenticated user portal UI (`/_ac/`) and control-plane API (`/_ac/api/*`).
  * Keeps raw stream pass-through so `handlePortalApi` and `handlePresign` preserve exact
@@ -60,7 +72,7 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
   })
 
   app.get('/_ac/', async (_req, reply) => {
-    const html = fs.readFileSync(path.join(config.publicDir, 'portal.html'))
+    const html = loadPortalHtml(config.publicDir)
     return reply
       .code(200)
       .header('content-type', 'text/html; charset=utf-8')
@@ -115,7 +127,7 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
         reply.raw.end(JSON.stringify({ error: 'not-found' }))
       }
     } catch (err) {
-      writeDomainError(reply.raw, err)
+      writeDomainError(reply.raw, err, ctx.metrics)
     }
   })
 

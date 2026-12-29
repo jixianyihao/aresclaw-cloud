@@ -5,6 +5,7 @@ import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../sto
 import { emptyWorkspaceRef, saveUserState, userArchiveRoot } from '../storage/user-state.js'
 import type { SandboxPolicy } from './lifecycle-policy.js'
 import type { ArchiveFingerprint, GuestControl, SandboxHandle } from './types.js'
+import { logWarn } from '../server/log.js'
 
 interface CheckpointInput {
   storage: StorageBackend
@@ -83,7 +84,7 @@ export async function buildCheckpoint(input: CheckpointInput) {
   }
   const workspaceStatus = guestSnapshot ? 'guest' : !saveWorkspace ? 'disabled' : reuse.workspace ? 'reused' : 'saved'
   const skipped = saveWorkspace && !reuse.workspace ? fp.oversizedFiles?.length : 0
-  if (skipped) console.warn('CUBE_BACKUP_SKIPPED_LARGE_FILES', sandboxId, skipped)
+  if (skipped) logWarn('CUBE_BACKUP_SKIPPED_LARGE_FILES', { sandboxId, skipped })
   const detail = `rev=${revision} files=${ws.files.length} sessions=${dsh.sessions.length} reason=${reason}` +
     ` workspace=${workspaceStatus} dsh=${reuse.dsh ? 'reused' : 'saved'}` +
     (skipped ? ` 跳过${skipped === 20 ? '至少' : ''}${skipped} 个超过 100 MiB 的文件` : '')

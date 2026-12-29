@@ -26,9 +26,15 @@ const s3 = new S3Client({
   responseChecksumValidation: 'WHEN_REQUIRED',
   maxAttempts: 1, // streaming PUT cannot be replayed
 })
+const rawCond = env.ARES_S3_CONDITIONAL_PUT?.trim().toLowerCase()
+const basicCompat = rawCond === '0' || rawCond === 'false'
+  ? true
+  : rawCond === '1' || rawCond === 'true'
+    ? false
+    : env.ARES_S3_COMPAT?.trim().toLowerCase() === 'basic'
 const handler = createResticProxy({
   database, s3, prefix, bucket: required('S3_BUCKET'), signingKey: resticSigningKey(env),
-  basicCompat: env.ARES_S3_COMPAT?.trim().toLowerCase() === 'basic',
+  basicCompat,
 })
 const server = env.ARES_RESTIC_TLS_TERMINATED === '1'
   ? http(handler)

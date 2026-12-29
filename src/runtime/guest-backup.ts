@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { Sandbox } from 'e2b'
 import type { SandboxKeys } from '../agent/db.js'
 import { issueResticRepository } from '../backup-proxy/ticket.js'
+import { logWarn } from '../server/log.js'
 import type { SandboxHandle } from './types.js'
 
 type Epoch = string | number | bigint
@@ -188,7 +189,7 @@ export class GuestBackup {
     if (typeof snapshotId !== 'string' || !snapshotPattern.test(snapshotId) ||
         typeof skippedLargeFiles !== 'number' || !Number.isSafeInteger(skippedLargeFiles) ||
         skippedLargeFiles < 0) throw Error('Invalid guest snapshot result')
-    if (skippedLargeFiles) console.warn('CUBE_BACKUP_SKIPPED_LARGE_FILES', handle.sandboxId ?? handle.user, skippedLargeFiles)
+    if (skippedLargeFiles) logWarn('CUBE_BACKUP_SKIPPED_LARGE_FILES', { sandboxId: handle.sandboxId ?? handle.user, skipped: skippedLargeFiles })
     return { snapshotId, skippedLargeFiles }
   }
 

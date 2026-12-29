@@ -3,6 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import type { AccountSandboxPool } from '../runtime/pool.js'
 import type { SandboxRuntime } from '../runtime/types.js'
 import { authenticateDsh } from '../proxy/dsh-client.js'
+import { logError, logWarn } from '../server/log.js'
 import { OwnerBusy } from './db.js'
 import { followSession, type RunFeed } from './follow.js'
 import { ApiError, readPayload, Tasks, type Input, type Run } from './tasks.js'
@@ -92,7 +93,7 @@ export class AgentWorker {
   start(interval = 1000) {
     if (this.timer) return
     this.timer = setInterval(() => {
-      void this.tick().catch(() => console.error('AGENT_SCAN_FAILED'))
+      void this.tick().catch((err) => logError('AGENT_SCAN_FAILED', undefined, err))
     }, interval)
     this.timer.unref()
   }
@@ -109,7 +110,7 @@ export class AgentWorker {
     this.drainUntil = Math.min(this.drainUntil, Date.now() + graceMs)
     clearInterval(this.timer)
     // A failed scan must not interrupt draining claims that it already started.
-    await this.scanning?.catch(() => console.error('AGENT_FINAL_SCAN_FAILED'))
+    await this.scanning?.catch((err) => logError('AGENT_FINAL_SCAN_FAILED', undefined, err))
     await Promise.allSettled(this.inFlight)
   }
 
@@ -130,7 +131,7 @@ export class AgentWorker {
     for (const row of rows) {
       if (this.closing || this.inFlight.size >= concurrency) break
       const work = this.claim(row)
-        .catch(() => console.error('RUN_UNCONFIRMED', row.id))
+        .catch((err) => logError('RUN_UNCONFIRMED', { runId: row.id }, err))
         .finally(() => this.inFlight.delete(work))
       this.inFlight.add(work)
     }
@@ -177,7 +178,7 @@ export class AgentWorker {
     const heartbeat = setInterval(() => {
       void db
         .rows('UPDATE ac_runs SET updated_ms=db_now_ms() WHERE id=? AND worker=?', row.id, worker)
-        .catch(() => console.error('RUN_HEARTBEAT_LOST', row.id))
+        .catch((err) => logWarn('RUN_HEARTBEAT_LOST', { runId: row.id }, err))
     }, 15000)
     const execute = async (active: Active, runtime: SandboxRuntime, checkBatch?: () => void) => {
       if (this.closing) throw new OwnerBusy()
@@ -364,7 +365,7 @@ export class AgentWorker {
         if (lost || renewing) return
         renewing = renew().catch(error => {
           if (error instanceof Error && error.message === 'sandbox-reservation-lost') lost = true
-          console.error('BATCH_RENEW_UNCONFIRMED', row.id)
+          logWarn('BATCH_RENEW_UNCONFIRMED', { runId: row.id }, error)
         }).finally(() => { renewing = undefined })
       }, Math.min(this.opts.renewMs, 60_000, batchTtlMs / 2))
       if (data) await runtime.control.importArchive(handle, 'workspace', data, true)
@@ -394,7 +395,7 @@ export class AgentWorker {
       } catch (error) {
         // Preserve the original failure (including a pre-dispatch handoff).
         if (reason === 'completed') throw error
-        console.error('BATCH_CLEANUP_UNCONFIRMED', row.id)
+        logWarn('BATCH_CLEANUP_UNCONFIRMED', { runId: row.id }, error)
       } finally {
         this.opts.revoke?.(handle.id)
       }

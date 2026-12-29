@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { CronExpressionParser } from 'cron-parser'
+import { logError } from '../server/log.js'
 import { isValidSandboxId } from '../server/sandbox-route.js'
 import type { Database } from './db.js'
 import type { Artifact } from './files.js'
@@ -246,9 +247,23 @@ export class Tasks {
       `SELECT * FROM ac_schedules WHERE state='active' AND next_ms<=db_now_ms() ORDER BY next_ms LIMIT 100`,
     )
     for (const row of plans) {
-      const { at, cron, timezone, ...input } = readPayload<Plan>(row.payload)
-      const due = Number(row.next_ms)
-      const upcoming = next({ ...input, cron, timezone }, Math.max(Date.now(), due))
+      let input: Input
+      let due: number
+      let upcoming: number | null
+      try {
+        const { at, cron, timezone, ...rest } = readPayload<Plan>(row.payload)
+        input = rest
+        due = Number(row.next_ms)
+        upcoming = next({ ...input, cron, timezone }, Math.max(Date.now(), due))
+      } catch (err) {
+        // Isolate a corrupt/invalid schedule row so one bad tenant schedule never stalls the loop.
+        logError('SCHEDULE_PAYLOAD_INVALID', { scheduleId: row.id }, err)
+        await this.db.rows(
+          `UPDATE ac_schedules SET state='error',next_ms=NULL WHERE id=? AND state='active'`,
+          row.id,
+        ).catch(() => {})
+        continue
+      }
       await this.db.rows(
         `INSERT INTO ac_runs(id,owner,ticket,payload,state,schedule_id,created_ms,updated_ms)
          SELECT ?,owner,?,?,'queued',id,db_now_ms(),db_now_ms() FROM ac_schedules WHERE id=? AND state='active' AND next_ms=?

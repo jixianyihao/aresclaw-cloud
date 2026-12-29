@@ -12,9 +12,21 @@ const STATIC_ASSETS: ReadonlyArray<{ route: string; file: string; contentType: s
   { route: '/_ac/http-compat.js', file: 'http-compat.js', contentType: 'text/javascript; charset=utf-8' },
 ]
 
+const assetCache = new Map<string, Buffer>()
+
+function loadPublicAsset(publicDir: string, file: string): Buffer {
+  const fullPath = path.join(publicDir, file)
+  let cached = assetCache.get(fullPath)
+  if (!cached) {
+    cached = fs.readFileSync(fullPath)
+    assetCache.set(fullPath, cached)
+  }
+  return cached
+}
+
 /** Public liveness/readiness probes, Prometheus metrics, and unauthenticated portal static assets. */
 export async function healthRoutes(app: FastifyInstance, ctx: ServerContext, metrics: GatewayMetrics): Promise<void> {
-  const { config, pool, lifecycle, cache, checkReady, adminToken } = ctx.deps
+  const { config, pool, lifecycle, cache, checkReady, getQueueMetrics, adminToken } = ctx.deps
 
   app.get('/_ac/health', async (_req, reply) => {
     return reply.code(200).send({ ok: true, mode: config.mode, storage: config.storageMode })
@@ -34,19 +46,22 @@ export async function healthRoutes(app: FastifyInstance, ctx: ServerContext, met
     }
     const active = typeof pool.listActiveSnapshots === 'function' ? pool.listActiveSnapshots() : []
     const wsConnectionsLocal = active.reduce((sum, item) => sum + item.wsConnections, 0)
+    const queue = getQueueMetrics ? await getQueueMetrics().catch(() => undefined) : undefined
     const body = await metrics.render({
       activeSandboxesLocal: active.length,
       wsConnectionsLocal,
       draining: lifecycle ? !lifecycle.ready : false,
       redisCircuitOpen: cache?.isCircuitOpen?.() ?? false,
       redisErrorsTotal: cache?.errorTotal?.() ?? 0,
+      queuedRuns: queue?.queuedRuns,
+      oldestQueuedRunAgeSec: queue?.oldestQueuedRunAgeSec,
     })
     return reply.code(200).header('content-type', metrics.contentType).send(body)
   })
 
   for (const asset of STATIC_ASSETS) {
     app.get(asset.route, async (_req, reply) => {
-      const data = fs.readFileSync(path.join(config.publicDir, asset.file))
+      const data = loadPublicAsset(config.publicDir, asset.file)
       return reply
         .code(200)
         .header('content-type', asset.contentType)

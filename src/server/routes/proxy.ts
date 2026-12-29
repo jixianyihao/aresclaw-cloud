@@ -27,7 +27,7 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
     try {
       await agent.serve(req.raw, reply.raw, url, pool)
     } catch (err) {
-      writeDomainError(reply.raw, err)
+      writeDomainError(reply.raw, err, ctx.metrics)
     }
   }
 

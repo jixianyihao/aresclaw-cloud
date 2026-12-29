@@ -231,8 +231,21 @@ async function main(): Promise<void> {
     lastReadyCheck = { at: Date.now(), ok }
     return ok
   }
+  let lastQueueMetrics = { at: 0, value: { queuedRuns: 0, oldestQueuedRunAgeSec: 0 } }
+  const getQueueMetrics = async () => {
+    const now = Date.now()
+    if (now - lastQueueMetrics.at < 5_000) return lastQueueMetrics.value
+    const [row] = await database.rows<{ count: string | number; oldest_ms: string | number | null }>(
+      "SELECT COUNT(*) AS count, MIN(created_ms) AS oldest_ms FROM ac_runs WHERE state='queued'",
+    )
+    const queuedRuns = Number(row?.count ?? 0)
+    const oldestMs = row?.oldest_ms == null ? null : Number(row.oldest_ms)
+    const oldestQueuedRunAgeSec = oldestMs != null && queuedRuns > 0 ? Math.max(0, Math.round((now - oldestMs) / 1000)) : 0
+    lastQueueMetrics = { at: now, value: { queuedRuns, oldestQueuedRunAgeSec } }
+    return lastQueueMetrics.value
+  }
   const server = createAresClawServer({
-    config, accounts, sessions, storage, pool, agent, oauth, lifecycle, cache, checkReady,
+    config, accounts, sessions, storage, pool, agent, oauth, lifecycle, cache, checkReady, getQueueMetrics,
     governance, templates: poolTemplates, clusters, adminToken: process.env.ARES_ADMIN_TOKEN,
   })
   await new Promise<void>((resolve) => {
