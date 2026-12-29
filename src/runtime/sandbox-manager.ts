@@ -1,6 +1,5 @@
 import type { Ownership } from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
-import type { NativePolicy } from '../agent/native.js'
 import { BUILTIN_PROFILES, sandboxPolicyFromProfile, type BusinessTemplates, type SandboxProfile } from '../agent/templates.js'
 import { boundProfileCode, type SandboxRecord, type Sandboxes } from '../agent/sandboxes.js'
 import { governedIdlePolicy, lifecycleTiming, policyForMode, type SandboxPolicy } from './lifecycle-policy.js'
@@ -9,11 +8,10 @@ import type { SandboxRuntime } from './types.js'
 import type { BackupControl } from './sandbox-run.js'
 
 export interface SandboxManagerDeps {
-  sandboxes?: Sandboxes
+  sandboxes: Sandboxes
   templates?: BusinessTemplates
   governance?: UserGovernanceStore
   guestBackup?: BackupControl
-  native?: NativePolicy
   runtime: SandboxRuntime
   idleTimeoutMs: number
   clock: () => number
@@ -21,8 +19,8 @@ export interface SandboxManagerDeps {
   getSharedStatus: (user: string, sandboxId?: string) => Promise<SandboxStatusView>
   invalidateRoute: (sandboxId: string) => Promise<void>
   withUserLock: <T>(key: string, fn: () => Promise<T>) => Promise<T>
-  withTransitionLock: <T>(key: string, fn: (owner?: Ownership) => Promise<T>) => Promise<T>
-  ensureAttachedRunning: (user: string, sandboxId: string, owner: Ownership | undefined, opts: { bumpEpoch: boolean }) => Promise<ActiveEntry | null>
+  withTransitionLock: <T>(key: string, fn: (owner: Ownership) => Promise<T>) => Promise<T>
+  ensureAttachedRunning: (user: string, sandboxId: string, owner: Ownership, opts: { bumpEpoch: boolean }) => Promise<ActiveEntry | null>
 }
 
 /**
@@ -80,10 +78,6 @@ export class SandboxManager {
   }
 
   async assertOwnedSandbox(user: string, sandboxId: string): Promise<SandboxRecord | null> {
-    if (!this.deps.sandboxes) {
-      if (sandboxId !== user) throw Object.assign(new Error('sandbox-not-found'), { statusCode: 404 })
-      return null
-    }
     const row = await this.deps.sandboxes.get(sandboxId)
     if (!row) {
       if (sandboxId === user) return null
@@ -96,20 +90,6 @@ export class SandboxManager {
   async listSandboxes(user: string): Promise<SandboxSummaryView[]> {
     const profiles = new Map((await this.listProfiles()).map((p) => [p.code, p]))
     const defaultProfile = profiles.get('standard') ?? { ...BUILTIN_PROFILES.standard!, cubeTemplateId: 'dsh-standard' }
-    if (!this.deps.sandboxes) {
-      const status = await this.deps.getSharedStatus(user)
-      return [{
-        sandboxId: user,
-        name: '默认沙盒',
-        profileCode: defaultProfile.code,
-        isDefault: true,
-        state: status.state,
-        lastActiveAt: this.deps.getUserSessionState(user).lastActiveAt || this.deps.clock(),
-        createdAt: status.createdAt ?? this.deps.clock(),
-        allowSkillInstall: defaultProfile.allowSkillInstall,
-        userPolicyMutable: defaultProfile.userPolicyMutable,
-      }]
-    }
     const rows = await this.deps.sandboxes.listByOwner(user)
     const result: SandboxSummaryView[] = []
     let hasDefault = false
@@ -150,7 +130,6 @@ export class SandboxManager {
   }
 
   async createSandbox(user: string, name: string, profileCode = 'standard'): Promise<SandboxSummaryView> {
-    if (!this.deps.sandboxes) throw Object.assign(new Error('sandbox-policy-disabled'), { statusCode: 404 })
     const profile = this.deps.templates
       ? await this.deps.templates.profileForAccount(user, profileCode)
       : { ...(BUILTIN_PROFILES[profileCode] ?? BUILTIN_PROFILES.standard!), cubeTemplateId: 'dsh-standard' }
@@ -173,13 +152,11 @@ export class SandboxManager {
   }
 
   async deleteSandbox(user: string, sandboxId: string): Promise<void> {
-    if (!this.deps.sandboxes) throw Object.assign(new Error('sandbox-policy-disabled'), { statusCode: 404 })
     await this.deps.sandboxes.deleteSandbox(user, sandboxId)
     await this.deps.invalidateRoute(sandboxId)
   }
 
   async getSandboxPolicy(user: string, sandboxId = user) {
-    if (!this.deps.sandboxes) return null
     const row = await this.assertOwnedSandbox(user, sandboxId)
     if (row) return row
     const profile = await this.resolveProfile(user)
@@ -189,7 +166,6 @@ export class SandboxManager {
 
   async setSandboxPolicy(user: string, policy: SandboxPolicy, expectedVersion: number, sandboxId = user) {
     return this.deps.withUserLock(sandboxId, async () => {
-      if (!this.deps.sandboxes || !this.deps.native) throw Error('sandbox-policy-disabled')
       const existingRow = await this.assertOwnedSandbox(user, sandboxId)
       if (this.deps.templates) {
         const profile = await this.resolveProfile(user, boundProfileCode(existingRow))
@@ -197,20 +173,22 @@ export class SandboxManager {
           throw Object.assign(new Error('sandbox-policy-immutable'), { statusCode: 403 })
         }
       }
-      if (policy.backupEnabled && !this.deps.guestBackup) throw Error('sandbox-backup-unavailable')
+      if (policy.backupEnabled && !this.deps.guestBackup && this.deps.runtime.provider !== 'local') {
+        throw Error('sandbox-backup-unavailable')
+      }
       return this.deps.withTransitionLock(sandboxId, async (owner) => {
         const entry = await this.deps.ensureAttachedRunning(user, sandboxId, owner, { bumpEpoch: false })
         if (entry) {
-          if (!entry.run || entry.state !== 'running') throw Error('sandbox-busy')
+          if (entry.state !== 'running') throw Error('sandbox-busy')
           await entry.renewing
           const row = await entry.run.change(entry.handle, this.deps.runtime, policy, expectedVersion)
           entry.checkpoint = undefined
           entry.turnEnded = false
           return row
         }
-        const current = await this.deps.sandboxes!.get(sandboxId)
+        const current = await this.deps.sandboxes.get(sandboxId)
         if (current && current.state !== 'terminated') throw Error('sandbox-busy')
-        return await this.deps.sandboxes!.setPolicy(sandboxId, policy, expectedVersion)
+        return await this.deps.sandboxes.setPolicy(sandboxId, policy, expectedVersion)
       })
     })
   }

@@ -1,10 +1,8 @@
 import formbody from '@fastify/formbody'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { IncomingMessage } from 'node:http'
-import { TaskBusy } from '../../agent/native.js'
 import { OAuthStateUnavailable } from '../../auth/sessions.js'
 import { PORTAL_CSP, renderLoginHtml, type ServerContext } from '../context.js'
-import { logError } from '../log.js'
 import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
 
 /** Only page loads redirect. API calls must report expiration to the current tab. */
@@ -48,7 +46,7 @@ export async function authenticateWeb(req: IncomingMessage, reply: FastifyReply,
 
 /** Authentication routes: OAuth callback, password login form, and logout. */
 export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
-  const { config, accounts, sessions, pool, oauth } = ctx.deps
+  const { config, accounts, sessions, oauth } = ctx.deps
 
   // Scoped strictly to form login; reject non-form bodies with 415.
   app.removeAllContentTypeParsers()
@@ -149,16 +147,8 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
     const session = await ctx.resolveSession(req.raw)
     if (!session) return reply.code(401).send({ error: 'login-required' })
 
-    const user = session.user
     await sessions.revoke(session.token)
     ctx.clearAutoSession(session.token)
-    const remaining = sessions.getUserState(user).activeCount
-    if (remaining === 0) {
-      void pool.sleep(user, 'logout').catch((err) => {
-        if (err instanceof TaskBusy) return
-        logError('LOGOUT_SLEEP_ERROR', { user }, err)
-      })
-    }
     return reply
       .code(303)
       .header('set-cookie', sessions.buildClearCookie())

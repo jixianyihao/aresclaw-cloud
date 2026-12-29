@@ -1,7 +1,27 @@
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { zstdCompressSync } from 'node:zlib'
+import type { Sandboxes } from '../../src/agent/sandboxes.js'
+import type { BackupControl } from '../../src/runtime/sandbox-run.js'
 import type { SandboxRuntime } from '../../src/runtime/types.js'
+
+export function mockGuestBackup(sandboxes: Sandboxes): BackupControl {
+  let snapSeq = 0
+  return {
+    async init(h, epoch) {
+      await sandboxes.update(h.sandboxId ?? h.user, epoch, { repoInitialized: true })
+    },
+    async start() {},
+    async stop() {},
+    async refresh() {},
+    async restore() {},
+    async snapshot(h, epoch) {
+      const snapshotId = 'snap-' + (++snapSeq)
+      await sandboxes.update(h.sandboxId ?? h.user, epoch, { lastSnapshotId: snapshotId })
+      return { snapshotId, skippedLargeFiles: 0 }
+    },
+  }
+}
 
 function createTarZst(files: Array<{ path: string; content: Buffer }>): Buffer {
   const blocks: Buffer[] = []

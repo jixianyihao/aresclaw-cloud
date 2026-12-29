@@ -7,7 +7,9 @@ import { packDirToTarZst } from '../src/storage/archive.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import type { SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
+import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 import { Environments, openDatabase } from '../src/agent/db.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import http from 'node:http'
 import { once } from 'node:events'
 
@@ -47,6 +49,9 @@ describe('AccountSandboxPool', () => {
     const fake = await startFakeDshEndpoint(state)
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-pause-'))
     const db = await openDatabase(path.join(root, 'db'))
+    const sandboxes = new Sandboxes(db)
+    await sandboxes.ensure()
+    await sandboxes.setPolicy('u', policyForMode('pause'), 0)
     const environments = new Environments(db, 420_000)
     t.after(async () => {
       await db.close()
@@ -56,14 +61,15 @@ describe('AccountSandboxPool', () => {
     await fs.writeFile(path.join(root, 'note.txt'), 'checkpoint')
     const archive = await packDirToTarZst(root, ['db'])
     const storage = new LocalFsStorage(root)
-    let now = 100_000
+    let now = Date.now() + 60_000
+    const startNow = now
     let launches = 0, stops = 0, imports = 0, pauses = 0, connects = 0, destroys = 0, extensions = 0
     let outcome = 'busy'
     const runtime: SandboxRuntime = {
-      provider: 'cubesandbox',
+      provider: 'local',
       async create(user) {
         return {
-          id: 'cube-' + launches, user, provider: 'cubesandbox', cubeSandboxId: 'cube-' + launches,
+          id: 'cube-' + launches, user, provider: 'local', cubeSandboxId: 'cube-' + launches,
           serviceUrl: fake.url, serviceToken: 'fixture', createdAt: now, renewedAt: now,
           workDir: '/workspace/project', dshHome: '/home/user/.dsh-cloud',
         }
@@ -90,7 +96,8 @@ describe('AccountSandboxPool', () => {
       async destroy() { destroys++ },
     }
     const pool = new AccountSandboxPool({
-      runtime, storage, getUserSessionState: () => ({ activeCount: 1, lastActiveAt: 100_000 }),
+      sandboxes,
+      runtime, storage, getUserSessionState: () => ({ activeCount: 1, lastActiveAt: startNow }),
       idleTimeoutMs: 60_000, syncIntervalMs: 30_000, renewIntervalMs: 15_000, clock: () => now,
       native: { enabled: () => true, earlyMs: 1000, batchSize: 2, environments },
     })
@@ -128,7 +135,7 @@ describe('AccountSandboxPool', () => {
     assert.equal(connects, 2)
     assert.equal(stops + destroys + imports, 0)
     assert.equal(launches, 1)
-    now += 20_000
+    now += 15 * 60_000
     state.alarm = now + 20_000
     await pool.tick()
     assert.equal(pool.getStatus('u').state, 'paused')
@@ -162,11 +169,15 @@ describe('AccountSandboxPool', () => {
     assert.equal(stops, 0)
   })
 
-  it('reuses active sandbox, refuses to destroy on sync failure, and reclaims on idle/logout', async () => {
+  it('reuses active sandbox, refuses to destroy on sync failure, and reclaims on idle', async () => {
     const fakeDsh = await startFakeDshEndpoint()
     const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-pool-'))
     const sampleDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ares-sample-'))
+    const db = await openDatabase(path.join(storageDir, 'db'))
     try {
+      const sandboxes = new Sandboxes(db)
+      await sandboxes.ensure()
+      await sandboxes.setPolicy('demo1', policyForMode('kill'), 0)
       await fs.writeFile(path.join(sampleDir, 'note.txt'), 'saved-data')
       const sampleArchive = await packDirToTarZst(sampleDir)
       const storage = new LocalFsStorage(storageDir)
@@ -175,14 +186,14 @@ describe('AccountSandboxPool', () => {
       let destroyed = 0
       let failDestroy = false
       let failExport = false
-      let now = 10_000
+      let now = Date.now() + 60_000
       let activeCount = 1
       let lastActiveAt = now
 
       const runtime: Omit<SandboxRuntime, 'control'> = {
         provider: 'local',
         async create(user, options) {
-          assert.equal(options.deferStart, created > 0, 'Only restored sandboxes defer DSH startup')
+          assert.equal(options.deferStart, true)
           created++
           return {
             id: `sb-${created}`,
@@ -218,6 +229,7 @@ describe('AccountSandboxPool', () => {
       }
 
       const pool = new AccountSandboxPool({
+        sandboxes,
         runtime: { ...runtime, control },
         storage,
         getUserSessionState: () => ({ activeCount, lastActiveAt }),
@@ -232,7 +244,6 @@ describe('AccountSandboxPool', () => {
       assert.equal(first.handle.id, second.handle.id)
       assert.equal(created, 1)
 
-      // Even without a managed SandboxRun the local directory is the only live copy.
       const normal = control.fingerprint
       control.fingerprint = async handle => ({
         ...await normal(handle), oversizedFiles: [{ path: 'large', size: 100 * 1024 * 1024 + 1 }],
@@ -249,14 +260,14 @@ describe('AccountSandboxPool', () => {
       assert.equal(pool.getStatus('demo1').state, 'running')
       assert.match(pool.getStatus('demo1').syncError ?? '', /storage-export-boom/)
 
-      // Once healthy, idle tick saves & destroys.
+      // Once healthy, idle tick saves & destroys after the kill idle window (30m).
       failExport = false
-      now += 70_000
+      now += 31 * 60_000
       await pool.tick()
       assert.equal(destroyed, 1)
       assert.equal(pool.getStatus('demo1').state, 'sleeping')
 
-      // Wake again creates sandbox #2 and restores, then logout reclaims it.
+      // Wake again creates sandbox #2 and restores, then pin protects against sleep and retry cleans up destroy failure.
       activeCount = 1
       lastActiveAt = now
       const third = await pool.wake('demo1')
@@ -265,14 +276,14 @@ describe('AccountSandboxPool', () => {
 
       activeCount = 0
       await pool.use('demo1', async () => {
-        await assert.rejects(pool.sleep('demo1', 'logout'), /background-task-active/)
+        await assert.rejects(pool.sleep('demo1', 'sleep'), /background-task-active/)
         await pool.tick()
         assert.equal(destroyed, 1)
       }, true)
-      now += 59_000
+      now += 29 * 60_000
       await pool.tick()
       assert.equal(pool.getActive('demo1')?.handle.id, 'sb-2')
-      now += 1_001
+      now += 2 * 60_000
       failDestroy = true
       await pool.tick()
       assert.equal(pool.getStatus('demo1').lastError, 'destroy-unconfirmed')
@@ -285,6 +296,7 @@ describe('AccountSandboxPool', () => {
       assert.equal(destroyed, 2)
       assert.equal(pool.getStatus('demo1').state, 'sleeping')
     } finally {
+      await db.close()
       await fakeDsh.close()
       await fs.rm(storageDir, { recursive: true, force: true })
       await fs.rm(sampleDir, { recursive: true, force: true })

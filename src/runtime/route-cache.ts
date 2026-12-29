@@ -9,7 +9,7 @@ import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 
 export interface RouteCoordinatorDeps {
   entries: Map<string, ActiveEntry>
-  sandboxes?: Sandboxes
+  sandboxes: Sandboxes
   cache?: GatewayCache
   sealBox?: Pick<SecretBox, 'seal' | 'open'>
   runtime: SandboxRuntime
@@ -80,7 +80,7 @@ export class SandboxRouteCoordinator {
       ...this.routeFields(sandboxId, entry.handle, path),
       profileCode: entry.handle.profileCode,
       profilePersist: entry.handle.profilePersist,
-      leaseEpoch: entry.run?.row.leaseEpoch,
+      leaseEpoch: entry.run.row.leaseEpoch,
       ...(!entry.oauthOnly && entry.dshCookie ? { dshCookie: entry.dshCookie } : {}),
     })
   }
@@ -108,15 +108,15 @@ export class SandboxRouteCoordinator {
     const cached = await this.readCachedRoute(sandboxId, user)
     if (cached) return cached
 
-    const row = await this.deps.sandboxes?.get(sandboxId)
-    if (this.deps.sandboxes && (!row || row.ownerSub !== user || row.state !== 'running' || !row.cubeSandboxId)) return null
+    const row = await this.deps.sandboxes.get(sandboxId)
+    if (!row || row.ownerSub !== user || row.state !== 'running' || !row.cubeSandboxId) return null
     const resolved = await this.deps.runtime.resolveRunning?.(sandboxId, user)
-    if (!resolved || resolved.handle.user !== user || (row && resolved.handle.id !== row.cubeSandboxId)) return null
+    if (!resolved || resolved.handle.user !== user || resolved.handle.id !== row.cubeSandboxId) return null
     const route = this.routeFields(sandboxId, resolved.handle, resolved.launchPath)
-    return this.cacheRoute(sandboxId, row ? {
+    return this.cacheRoute(sandboxId, {
       ...route, profileCode: row.profileCode, leaseEpoch: row.leaseEpoch,
       dshCookie: this.openCookie(row.dshCookieEnc, sandboxId, route.id),
-    } : route)
+    })
   }
 
   getActive(user: string, grant?: WebGrant, sandboxId = user): { handle: SandboxHandle; dshCookie: string } | null {
@@ -127,7 +127,6 @@ export class SandboxRouteCoordinator {
   }
 
   async validateLocalRunning(entry: ActiveEntry) {
-    if (!this.deps.sandboxes) return true
     const { handle, sandboxId } = entry
     const row = await this.deps.sandboxes.get(sandboxId)
     if (row?.ownerSub === handle.user && row.state === 'running' && row.cubeSandboxId === handle.id) return true
@@ -140,7 +139,6 @@ export class SandboxRouteCoordinator {
     const local = this.deps.entries.get(sandboxId)
     if (local?.state === 'running' && local.handle.user === user) {
       const cached = await this.readCachedRoute(sandboxId, user)
-      if (!cached && !this.deps.sandboxes) return this.getActive(user, grant, sandboxId)
       if (!cached && !await this.validateLocalRunning(local)) return null
       if (cached && cached.id !== local.handle.id) {
         this.deps.detachLocalEntry(sandboxId, local)

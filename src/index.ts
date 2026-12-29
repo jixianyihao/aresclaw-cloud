@@ -75,8 +75,8 @@ async function main(): Promise<void> {
   const database = await openDatabase(config.dataDir, process.env.ARES_DATABASE_URL)
   const stateKey = process.env.ARES_STATE_KEY
   const box = stateKey ? new SecretBox(stateKey) : undefined
-  if (config.cube?.pluginMode && process.env.ARES_DATABASE_URL && !box) {
-    throw Error('ARES_STATE_KEY is required for a persistent plugin gateway')
+  if (config.cube && !box) {
+    throw Error('CubeSandbox requires ARES_STATE_KEY')
   }
   if (process.env.ARES_DATABASE_URL || cache) {
     sessions.enableSharedState({ db: process.env.ARES_DATABASE_URL ? database : undefined, cache })
@@ -140,13 +140,11 @@ async function main(): Promise<void> {
     return value
   }
   const lifecycle = new GatewayLifecycle()
-  const sandboxes = process.env.ARES_WORKSPACE_POLICIES === '1'
-    ? new Sandboxes(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) }) : undefined
-  if (sandboxes && (!box || !config.cube)) throw Error('Sandbox policies require CubeSandbox and ARES_STATE_KEY')
+  const sandboxes = new Sandboxes(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) })
   const batch = process.env.CUBE_BATCH_TEMPLATE
-  if (sandboxes && batch && batch === config.cube?.template)
-    throw Error('Sandbox policies require a dedicated CUBE_BATCH_TEMPLATE')
-  await sandboxes?.ensure()
+  if (config.cube && batch && batch === config.cube.template)
+    throw Error('CUBE_BATCH_TEMPLATE must differ from CUBE_TEMPLATE')
+  await sandboxes.ensure()
   const governance = new UserGovernanceStore(database)
   await governance.ensure()
   const enabled = (user: string) => accounts.has(user) || Boolean(oauth?.isAccountAllowed(user))
@@ -159,7 +157,7 @@ async function main(): Promise<void> {
     governance,
     cache,
     sealBox: box,
-    guestBackup: sandboxes && process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
+    guestBackup: process.env.ARES_RESTIC_PROXY_URL ? new GuestBackup(sandboxKeys) : undefined,
     native: {
       environments,
       enabled,
@@ -172,7 +170,7 @@ async function main(): Promise<void> {
     activeGrant: (u) => sessions.activeGrant(u),
     idleTimeoutMs: config.idleTimeoutMs,
     syncIntervalMs: config.syncIntervalMs,
-    renewIntervalMs: sandboxes ? Math.min(60_000, config.renewIntervalMs) : config.renewIntervalMs,
+    renewIntervalMs: Math.min(60_000, config.renewIntervalMs),
     onSandboxDestroyed: (handle) => {
       modelProxy?.revokeSandbox(handle.id)
     },

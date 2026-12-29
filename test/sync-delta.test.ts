@@ -10,6 +10,9 @@ import { fingerprint } from '../guest/archive.mjs'
 import { packDirToTarZst } from '../src/storage/archive.js'
 import { S3Storage } from '../src/storage/s3.js'
 import type { UserIndex } from '../src/storage/types.js'
+import { openDatabase } from '../src/agent/db.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
+import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 import { AccountSandboxPool, userManifestKey } from '../src/runtime/pool.js'
 import { EnvdControl } from '../src/runtime/envd-control.js'
 import type { SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
@@ -49,11 +52,17 @@ it('only exports changed archive groups, repairs lost objects, and includes fina
     if (req.method !== 'PUT') res.setHeader('Content-Length', bytes.length)
     res.end(req.method === 'GET' ? bytes : undefined)
   })
+  const db = await openDatabase(join(root, 'db'))
+  const sandboxes = new Sandboxes(db)
+  await sandboxes.ensure()
+  await sandboxes.setPolicy('a', policyForMode('kill'), 0)
+  await sandboxes.setPolicy('b', policyForMode('kill'), 0)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(async () => {
     server.closeAllConnections()
     server.close()
+    await db.close()
     await rm(root, { recursive: true, force: true })
   })
   const addr = server.address()
@@ -64,9 +73,9 @@ it('only exports changed archive groups, repairs lost objects, and includes fina
   let legacy = false
   let transient = false
   const runtime: SandboxRuntime = {
-    provider: 'cubesandbox',
+    provider: 'local',
     async create(user) {
-      return { id: 'vm-' + user, user, provider: 'cubesandbox', cubeSandboxId: 'box-' + user, serviceUrl: url,
+      return { id: 'box-' + user, user, provider: 'local', cubeSandboxId: 'box-' + user, serviceUrl: url,
         serviceToken: 'fixture', workDir: project, dshHome: home, createdAt: 1, renewedAt: 1 }
     },
     async destroy() {}, async extend() { return true },
@@ -93,6 +102,7 @@ it('only exports changed archive groups, repairs lost objects, and includes fina
     },
   }
   const pool = new AccountSandboxPool({
+    sandboxes,
     runtime, storage, getUserSessionState: () => ({activeCount: 1, lastActiveAt: 1}),
     idleTimeoutMs: 30_000, syncIntervalMs: 30_000, renewIntervalMs: 60_000,
   })
@@ -156,7 +166,7 @@ it('only exports changed archive groups, repairs lost objects, and includes fina
   assert.deepEqual(exports.splice(0), ['workspace', 'dsh-state'])
   legacy = false
 
-  const final = (await pool.sleep('a', 'logout'))!
+  const final = (await pool.sleep('a', 'sleep'))!
   assert.deepEqual(exports.splice(0), ['dsh-state'])
   assert.deepEqual(final.workspaceBlob, retry.workspaceBlob)
   index = (await storage.getJson<UserIndex>(final.indexBlob.key))!

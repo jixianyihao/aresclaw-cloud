@@ -6,11 +6,12 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { openDatabase } from '../src/agent/db.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { envdRelay } from '../src/runtime/cube-relay.js'
 import { AccountSandboxPool, type PoolLifecycleObserver } from '../src/runtime/pool.js'
 import { StandbySandboxPool } from '../src/runtime/standby-pool.js'
 import type { SandboxHandle } from '../src/runtime/types.js'
-import { makeFakeRuntime, mockDshServer } from './fixtures/mock-sandbox.js'
+import { makeFakeRuntime, mockDshServer, mockGuestBackup } from './fixtures/mock-sandbox.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 
 describe('Core sandbox allocation & connection framework', () => {
@@ -110,10 +111,14 @@ describe('Core sandbox allocation & connection framework', () => {
       let now = Date.UTC(2026, 6, 1, 10, 0, 0)
       const governance = new UserGovernanceStore(db)
       await governance.ensure()
+      const sandboxes = new Sandboxes(db)
+      await sandboxes.ensure()
       const storage = new LocalFsStorage(join(dir, 's3'))
       const { runtime, pausedIds, destroyedIds } = makeFakeRuntime(dsh.url, () => now, 'cubesandbox')
 
       const pool = new AccountSandboxPool({
+        sandboxes,
+        guestBackup: mockGuestBackup(sandboxes),
         runtime,
         storage,
         governance,

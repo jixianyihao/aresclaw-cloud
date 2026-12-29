@@ -124,7 +124,7 @@ export class Sandboxes {
   private readonly lock: string
   private readonly now: string
 
-  constructor(private readonly db: Database, options: SandboxOptions = {}) {
+  constructor(readonly db: Database, options: SandboxOptions = {}) {
     this.restoreConcurrency = options.restoreConcurrency ?? 12
     this.restoreTimeoutMs = options.restoreTimeoutMs ?? 300_000
     if (!Number.isInteger(this.restoreConcurrency) || this.restoreConcurrency < 1 || this.restoreConcurrency > 15 ||

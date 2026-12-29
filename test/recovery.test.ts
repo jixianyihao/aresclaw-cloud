@@ -133,12 +133,15 @@ async function fixture(t: TestContext, seeded = true) {
     schemaVersion:1,user,revision:1,updatedAt:1000,workspaceBlob:ref,dshStateBlob:ref,
     indexBlob:ref,sandboxId:user,cubeSandboxId:cubeId,reason:'sleep',
   }
+  const defaultSandboxes = new Sandboxes(db)
+  await defaultSandboxes.ensure()
+  await defaultSandboxes.setPolicy(user, { ephemeral: false, idlePolicy: 'pause', backupEnabled: false, sessionPersist: true }, 0)
   if (seeded) {
     await storage.putManifestIfRevision(userManifestKey(user),manifest,0)
     await keys.record({sandboxId:user,cubeSandboxId:cubeId,account:user,provider:'cubesandbox',envdToken})
     await store.save(user,cubeId,1,{cubeId,dshPid,launchPath,traffic,template,createdAt:100})
   }
-  function processPool(activeCount = 1, coldStart = false, sandboxes?: Sandboxes) {
+  function processPool(activeCount = 1, coldStart = false, sandboxes = defaultSandboxes) {
     const runtime = new CubeSandboxRuntime(cfg,360000,path.resolve('guest'),undefined,keys,store)
     if (coldStart) {
       runtime.control.dshLaunch = async () => ({ ready:true, dshPid, launchPath })
@@ -156,7 +159,7 @@ async function fixture(t: TestContext, seeded = true) {
       native:{enabled:()=>true,earlyMs:1000,batchSize:2,environments:env},
     })
   }
-  return {processPool,db,keys,store,state,user,id:cubeId,manifest,env,cfg,storage,key}
+  return {processPool,db,sandboxes:defaultSandboxes,keys,store,state,user,id:cubeId,manifest,env,cfg,storage,key}
 }
 
 it('resumes a paused sandbox with matching manifest and sealed binding across gateway restart', async t => {
@@ -256,15 +259,16 @@ it('clears credentials across replicas when CubeSandbox confirms 404 loss on ren
   const second = processPool()
   const b = await second.wake(user)
   a.handle.renewedAt = b.handle.renewedAt = state.now
+  const renewalsBefore = state.renewals
   state.now += 16_000
   await second.tick()
-  assert.equal(state.renewals, 1)
+  assert.equal(state.renewals, renewalsBefore + 1)
   assert.ok(await store.loadRunning(user))
   b.handle.renewedAt = state.now
   state.now += 16_000
   state.vm = 'missing'
   await second.tick()
-  assert.equal(state.renewals, 2)
+  assert.equal(state.renewals, renewalsBefore + 2)
   assert.equal(second.getActive(user), null)
   assert.equal(await store.loadRunning(user), null)
   assert.equal(await keys.getActive(id), null)
@@ -274,13 +278,9 @@ it('clears credentials across replicas when CubeSandbox confirms 404 loss on ren
 
 for (const outcome of ['paused', 'unconfirmed', 'read failed']) {
   it('accounts for a resumed VM when process verification fails, rollback=' + outcome, async t => {
-    const { db, env, id, user, state, processPool } = await fixture(t)
-    const sandboxes = new Sandboxes(db)
-    await sandboxes.ensure()
+    const { db, sandboxes, env, id, user, state, processPool } = await fixture(t)
     const owner = await env.acquire(user)
     const row = await sandboxes.claim(user, owner.holder)
-    await sandboxes.setPolicy(user, { ephemeral: false, idlePolicy: 'pause', backupEnabled: false, sessionPersist: true },
-      row.version, row.leaseEpoch)
     await sandboxes.update(user, row.leaseEpoch, { state: 'paused', cubeSandboxId: id })
     await owner.release()
     const confirmed = outcome === 'paused'
@@ -454,22 +454,6 @@ it('reconciles every 30 seconds, tolerates incomplete lists and clears only conf
   assert.equal(await store.load(user, saved), null)
   assert.equal(await keys.getActive(id), null)
   assert.equal(state.creates, 0)
-})
-
-it('reclaims a confirmed paused VM on last logout after restart without waking it', async t => {
-  const { processPool, state, store, manifest, user, keys, id } = await fixture(t)
-  await processPool(1).sleep(user, 'logout')
-  assert.equal(state.vm, 'paused')
-  state.vm = 'running'
-  const pool = processPool(0)
-  await assert.rejects(pool.sleep(user, 'logout'), /unconfirmed pause/)
-  assert.ok(await store.load(user, manifest))
-  state.vm = 'paused'
-  await pool.sleep(user, 'logout')
-  assert.equal(state.vm, 'missing')
-  assert.equal(await store.load(user, manifest), null)
-  assert.ok(!await keys.getActive(id))
-  assert.equal(state.connects + state.creates, 0)
 })
 
 it('retains the marker on ambiguous errors and falls back only after an independent 404',async t=>{

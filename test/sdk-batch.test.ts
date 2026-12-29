@@ -14,7 +14,7 @@ import { validUsername } from '../src/auth/accounts.js'
 import type { SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 
-async function fixture(t: TestContext, { separatePool = true, policies = true } = {}) {
+async function fixture(t: TestContext, { separatePool = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'ac-sdk-batch-'))
   const db = await openDatabase(dir)
   const tasks = new Tasks(db)
@@ -106,11 +106,10 @@ async function fixture(t: TestContext, { separatePool = true, policies = true } 
           return await action({ handle: target, dshCookie: 'dsh=fixture' })
         } finally { stats.personal.push('unpin') }
       },
-      async sync(user, _reason, sandboxId = user) { stats.personal.push('sync-' + sandboxId); return null },
       async turnCompleted(user) { stats.personal.push('turn-' + user) },
     },
     runtime: web, batchRuntime: separatePool ? batch : undefined,
-    tasks, sandboxes: policies ? sandboxes : undefined, files: new Files(new LocalFsStorage(dir)),
+    tasks, sandboxes, files: new Files(new LocalFsStorage(dir)),
     account: () => 'alice', concurrency: 2, renewMs: 120_000, maxRunMs: 600_000,
     revoke: () => { stats.revoke++ },
   })
@@ -346,30 +345,28 @@ it('continues a queued turn in the target sandbox without creating a new DSH ses
   assert.deepEqual(stats.createdIn, [])
 })
 
-for (const policies of [true, false]) {
-  it(`routes new and continued DSH sessions to the specified sandbox (policies=${policies})`, async t => {
-    const { stats, start, result, idle } = await fixture(t, { policies })
-    idle.resolve()
-    const target = { sandbox_id: 'ws-project-b' }
-    const created = await result(await start('personal', target))
-    assert.equal(created.state, 'succeeded')
-    assert.equal(created.session_id, 'session')
-    assert.deepEqual(stats.createdIn, ['ws']) // DSH's own workspace ID inside the chosen sandbox
-    const continued = await result(await start('personal', { ...target, session_id: created.session_id! }))
-    assert.equal(continued.state, 'succeeded')
-    assert.deepEqual(stats.createdIn, ['ws'])
-    assert.deepEqual(stats.prompted, [['cube-ws-project-b', 'session'], ['cube-ws-project-b', 'session']])
-    const turn = policies ? ['pin', 'unpin', 'turn-ws-project-b'] : ['pin', 'sync-ws-project-b', 'unpin']
-    assert.deepEqual(stats.personal, [...turn, ...turn])
-  })
+it('routes new and continued DSH sessions to the specified sandbox', async t => {
+  const { stats, start, result, idle } = await fixture(t)
+  idle.resolve()
+  const target = { sandbox_id: 'ws-project-b' }
+  const created = await result(await start('personal', target))
+  assert.equal(created.state, 'succeeded')
+  assert.equal(created.session_id, 'session')
+  assert.deepEqual(stats.createdIn, ['ws']) // DSH's own workspace ID inside the chosen sandbox
+  const continued = await result(await start('personal', { ...target, session_id: created.session_id! }))
+  assert.equal(continued.state, 'succeeded')
+  assert.deepEqual(stats.createdIn, ['ws'])
+  assert.deepEqual(stats.prompted, [['cube-ws-project-b', 'session'], ['cube-ws-project-b', 'session']])
+  const turn = ['pin', 'unpin', 'turn-ws-project-b']
+  assert.deepEqual(stats.personal, [...turn, ...turn])
+})
 
-  it(`applies the personal SDK completion policy exactly once (policies=${policies})`, async t => {
-    const { db, stats, start, result, idle } = await fixture(t, { policies })
-    idle.resolve()
-    assert.equal((await result(await start('personal'))).state, 'succeeded')
-    assert.deepEqual(stats.prompted, [['cube-alice', 'session']])
-    assert.deepEqual(stats.personal, policies ? ['pin', 'unpin', 'turn-alice'] : ['pin', 'sync-alice', 'unpin'])
-    assert.equal(stats.create, 0)
-    assert.deepEqual(await db.rows('SELECT * FROM sandbox_runs'), [])
-  })
-}
+it('applies the personal SDK completion policy exactly once', async t => {
+  const { db, stats, start, result, idle } = await fixture(t)
+  idle.resolve()
+  assert.equal((await result(await start('personal'))).state, 'succeeded')
+  assert.deepEqual(stats.prompted, [['cube-alice', 'session']])
+  assert.deepEqual(stats.personal, ['pin', 'unpin', 'turn-alice'])
+  assert.equal(stats.create, 0)
+  assert.deepEqual(await db.rows('SELECT * FROM sandbox_runs'), [])
+})

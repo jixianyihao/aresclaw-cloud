@@ -68,7 +68,7 @@ export async function turnResult(active: Active, sessionId: string, id: string, 
 }
 
 type WorkerOptions = {
-  pool: Pick<AccountSandboxPool, 'use' | 'sync' | 'turnCompleted'>
+  pool: Pick<AccountSandboxPool, 'use' | 'turnCompleted'>
   runtime: SandboxRuntime
   tasks: Tasks
   files: Files
@@ -234,7 +234,6 @@ export class AgentWorker {
           const result = await turnResult(active, sessionId, row.id, state.cursor, status.state.cursor)
           await follow?.drain()
           const artifacts = await this.opts.files.collect(row.owner, input.outputs, runtime, active.handle)
-          if (input.mode === 'personal' && user && !this.opts.sandboxes) await pool.sync(user, 'manual', input.sandboxId)
           complete = true
           return { ...result, artifacts }
         }
@@ -265,7 +264,7 @@ export class AgentWorker {
           : await this.batch(row, worker, input, execute)
       // Only the pool may decide whether to save or destroy a personal sandbox.
       // Release this run's pin first so simultaneous turns still protect the VM.
-      if (input.mode === 'personal' && user && this.opts.sandboxes) await pool.turnCompleted(input.sandboxId ?? user)
+      if (input.mode === 'personal' && user) await pool.turnCompleted(input.sandboxId ?? user)
       await db.rows(
         `UPDATE ac_runs SET state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'succeeded' END,
         output=CASE WHEN state='cancelling' THEN NULL ELSE ? END,error=NULL,worker=NULL,updated_ms=db_now_ms()

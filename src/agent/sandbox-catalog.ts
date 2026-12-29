@@ -14,8 +14,6 @@ interface CatalogFilter {
   offset?: number
 }
 
-const timestamp = (ms: number) => new Date(ms).toISOString().replace('T', ' ').slice(0, -1)
-
 // Explicit projection keeps credentials out of management queries.
 const selectSandboxes = `
   SELECT s.sandbox_id, s.cube_sandbox_id, s.owner_sub, s.name, s.profile_code, s.template_id,
@@ -39,46 +37,6 @@ export class SandboxCatalog {
     private readonly db: Database,
     private readonly ensureSchema: () => Promise<void>,
   ) {}
-
-  // The single-sandbox runtime has no lifecycle store. Only it creates a default row here.
-  async startDefault(owner: string, data: {
-    profileCode: string; cubeSandboxId: string | null; templateId: string | null; at: number
-  }) {
-    await this.ensureSchema()
-    await this.db.rows(
-      `INSERT INTO sandboxes(sandbox_id,owner_sub,name,profile_code,cube_sandbox_id,template_id,
-                             sandbox_state,last_active_at)
-       VALUES(?,?,?,?,?,?,'running',?)
-       ON CONFLICT (sandbox_id) DO UPDATE SET
-        sandbox_state='running', paused_at=NULL, last_active_at=excluded.last_active_at,
-        profile_code=excluded.profile_code, cube_sandbox_id=excluded.cube_sandbox_id,
-        template_id=excluded.template_id, updated_at=CURRENT_TIMESTAMP
-       WHERE sandboxes.owner_sub=excluded.owner_sub AND sandboxes.lease_epoch=0`,
-      owner, owner, owner, data.profileCode, data.cubeSandboxId, data.templateId, timestamp(data.at),
-    )
-  }
-
-  async stopDefault(owner: string, state: 'paused' | 'terminated', at: number) {
-    await this.ensureSchema()
-    await this.db.rows(
-      `UPDATE sandboxes SET sandbox_state=?, paused_at=?, updated_at=CURRENT_TIMESTAMP,
-       cube_sandbox_id=CASE WHEN ?='terminated' THEN NULL ELSE cube_sandbox_id END
-       WHERE owner_sub=? AND sandbox_id=? AND lease_epoch=0`,
-      state, state === 'paused' ? timestamp(at) : null, state, owner, owner,
-    )
-  }
-
-  async touchDefaults(activity: Map<string, number>) {
-    if (!activity.size) return
-    await this.ensureSchema()
-    await this.db.write('sandbox:default-activity', async rows => {
-      for (const [owner, ms] of activity) {
-        const at = timestamp(ms)
-        await rows(`UPDATE sandboxes SET last_active_at=?
-          WHERE owner_sub=? AND sandbox_id=? AND lease_epoch=0 AND last_active_at<?`, at, owner, owner, at)
-      }
-    })
-  }
 
   async recordStart(owner: string, id: string, input: {
     countBoot: boolean; bootMs?: number; cpuMcpu?: number; memMb?: number

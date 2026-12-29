@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
+import { openDatabase } from '../src/agent/db.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { loadConfig } from '../src/config.js'
@@ -18,6 +20,9 @@ import type { GatewayCache } from '../src/storage/redis.js'
 
 it('reports DB readiness in /_ac/ready and exposes minimal Prometheus /_ac/metrics', async (t) => {
   const root = mkdtempDisposableSync(join(tmpdir(), 'ac-obs-'))
+  const db = await openDatabase(join(root.path, 'db'))
+  const sandboxes = new Sandboxes(db)
+  await sandboxes.ensure()
   const storage = new LocalFsStorage(join(root.path, 'storage'))
   const accounts = new AccountStore()
   accounts.addPlaintextForDev('alice', 'pass123456')
@@ -65,6 +70,7 @@ it('reports DB readiness in /_ac/ready and exposes minimal Prometheus /_ac/metri
     async destroy() {},
   }
   const pool = new AccountSandboxPool({
+    sandboxes,
     runtime, storage, getUserSessionState: (u) => sessions.getUserState(u),
     idleTimeoutMs: 60_000, syncIntervalMs: 0, renewIntervalMs: 60_000,
   })
@@ -77,9 +83,10 @@ it('reports DB readiness in /_ac/ready and exposes minimal Prometheus /_ac/metri
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
-  t.after(() => {
+  t.after(async () => {
     server.closeAllConnections()
     server.close()
+    await db.close()
     root.remove()
   })
 

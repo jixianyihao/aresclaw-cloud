@@ -8,6 +8,8 @@ import { createHash } from 'node:crypto'
 import { S3Storage } from '../src/storage/s3.js'
 import { CreateBucketCommand, S3Client } from '@aws-sdk/client-s3'
 import { Environments, openDatabase } from '../src/agent/db.js'
+import { UserGovernanceStore } from '../src/agent/governance.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { rpc as direct } from '../src/agent/native.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
@@ -243,8 +245,14 @@ async function main(): Promise<void> {
     modelProxyTokenProvider: (u, id) => modelProxy.issueToken(u, id),
   })
   const database = await openDatabase(tmpData, process.env.ARES_TEST_PG)
+  const sandboxes = new Sandboxes(database)
+  await sandboxes.ensure()
+  const governance = new UserGovernanceStore(database)
+  await governance.ensure()
   const environments = new Environments(database, 300000)
   const pool = new AccountSandboxPool({
+    sandboxes,
+    governance,
     native: { environments, enabled: (user) => accounts.has(user), earlyMs: 4500, batchSize: 5 },
     runtime,
     storage,

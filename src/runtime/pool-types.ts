@@ -64,7 +64,7 @@ export type SleepCommand =
 
 export interface ActiveEntry {
   sandboxId: string
-  run?: SandboxRun
+  run: SandboxRun
   profile?: SandboxProfile
   turnEnded?: boolean
   liveHandoff?: boolean
@@ -159,11 +159,10 @@ export interface PoolLifecycleObserver {
     error: string
     at: number
   }): Promise<void> | void
-  onActivityFlushed?(userActivity: Map<string, number>): Promise<void> | void
 }
 
 export interface AccountPoolOptions {
-  sandboxes?: Sandboxes
+  sandboxes: Sandboxes
   templates?: BusinessTemplates
   governance?: UserGovernanceStore
   observers?: PoolLifecycleObserver[]

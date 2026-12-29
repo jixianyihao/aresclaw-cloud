@@ -7,11 +7,14 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
+import { openDatabase } from '../src/agent/db.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SessionStore } from '../src/auth/sessions.js'
 import { WebOAuth } from '../src/auth/web-oauth.js'
 import { loadConfig } from '../src/config.js'
 import { authenticateDsh } from '../src/proxy/dsh-client.js'
+import { policyForMode } from '../src/runtime/lifecycle-policy.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
 import type { SandboxRuntime } from '../src/runtime/types.js'
 import { createAresClawServer } from '../src/server/app.js'
@@ -57,7 +60,6 @@ async function setup(t: TestContext) {
   })
   const serviceUrl = await listen(t, plugin)
   const dir = await mkdtemp(join(tmpdir(), 'ac-oidc-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
   const accounts = new AccountStore()
   accounts.add('demo1', '0'.repeat(64))
   const sessions = new SessionStore({ ttlMs: 3600000, cookieSecure: false })
@@ -65,7 +67,7 @@ async function setup(t: TestContext) {
   const runtime: SandboxRuntime = {
     provider: 'cubesandbox',
     async create(user) {
-      return { id: 'vm', cubeSandboxId: 'cube', provider: 'cubesandbox', user, serviceUrl, serviceToken: 'local',
+      return { id: 'cube', cubeSandboxId: 'cube', provider: 'cubesandbox', user, serviceUrl, serviceToken: 'local',
         workDir: '/workspace/project', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now() }
     },
     control: {
@@ -78,7 +80,16 @@ async function setup(t: TestContext) {
     async destroy() {}, async pause() { return true },
     async connect() { return { connect: 1 } }, async extend() { return true },
   }
+  const db = await openDatabase(join(dir, 'db'))
+  const sandboxes = new Sandboxes(db)
+  await sandboxes.ensure()
+  await sandboxes.setPolicy('demo1', { ...policyForMode('pause'), backupEnabled: false }, 0)
+  t.after(async () => {
+    await db.close()
+    await rm(dir, { recursive: true, force: true })
+  })
   const pool = new AccountSandboxPool({
+    sandboxes,
     runtime, storage, getUserSessionState: user => sessions.getUserState(user),
     activeGrant: user => sessions.activeGrant(user), idleTimeoutMs: 60000, syncIntervalMs: 0, renewIntervalMs: 60000,
   })
@@ -147,12 +158,11 @@ it('web OAuth binds w3-sso only at DSH login and keeps browser sessions separate
   socket.destroy()
   assert.deepEqual(calls.slice(2).map(c => c.cookie), ['dsh-auth-mock=1', 'dsh-auth-mock=1'])
   const second = await login()
-  assert.equal((await send('/api/session/list', second, 'POST')).status, 503)
-  assert.equal((await send('/_ac/api/wake', second, 'POST')).status, 200)
-  assert.equal(calls.at(-1)?.cookie, 'w3-sso=' + idp.accessToken)
-  await send('/api/session/list', second, 'POST')
+  assert.equal((await send('/api/session/list', second, 'POST')).status, 200)
+  assert.equal(calls.at(-2)?.cookie, 'w3-sso=' + idp.accessToken)
+  assert.equal(calls.at(-1)?.cookie, 'dsh-auth-mock=2')
   await send('/api/session/list', first, 'POST')
-  assert.deepEqual(calls.slice(-2).map(c => c.cookie), ['dsh-auth-mock=2', 'dsh-auth-mock=1'])
+  assert.equal(calls.at(-1)?.cookie, 'dsh-auth-mock=1')
   assert.equal(JSON.stringify(pool.getEvents('demo1')).includes(idp.accessToken), false)
   await send('/_ac/logout', first, 'POST')
   assert.equal((await send('/_ac/api/state', first)).status, 401)
@@ -242,7 +252,6 @@ it('maps enterprise OIDC users dynamically by verified ID token claim without a 
   }), /USERS\|USER_CLAIM/)
 
   const dir = await mkdtemp(join(tmpdir(), 'ac-oidc-dyn-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
   const sessions = new SessionStore({ ttlMs: 3600000, cookieSecure: false })
   const storage = new LocalFsStorage(dir)
   const runtime: SandboxRuntime = {
@@ -260,7 +269,15 @@ it('maps enterprise OIDC users dynamically by verified ID token claim without a 
     },
     async destroy() {}, async extend() { return true },
   }
+  const db = await openDatabase(join(dir, 'db'))
+  const sandboxes = new Sandboxes(db)
+  await sandboxes.ensure()
+  t.after(async () => {
+    await db.close()
+    await rm(dir, { recursive: true, force: true })
+  })
   const pool = new AccountSandboxPool({
+    sandboxes,
     runtime, storage, getUserSessionState: u => sessions.getUserState(u),
     idleTimeoutMs: 60000, syncIntervalMs: 0, renewIntervalMs: 60000,
   })

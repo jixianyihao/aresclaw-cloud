@@ -121,7 +121,7 @@ export function createServerContext(deps: AppServerDeps) {
   const portalCsp = config.s3?.presignEnabled === false
     ? PORTAL_CSP
     : buildPortalPolicy(process.env.ARES_S3_PRESIGN_ENDPOINT || config.s3?.endpoint)
-  const observeTurns = Boolean(lifecycle || (config.cube && process.env.ARES_WORKSPACE_POLICIES === '1'))
+  const observeTurns = Boolean(lifecycle || config.cube)
   const webTemplate = config.cube?.template
   const serveWebAsset = loadWebAssets(config.webAssets, webTemplate)
   let autoSession: UserSession | undefined

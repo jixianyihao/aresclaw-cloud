@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { openDatabase } from '../src/agent/db.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
+import { Sandboxes } from '../src/agent/sandboxes.js'
 import { BusinessTemplates, BUILTIN_PROFILES } from '../src/agent/templates.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SessionStore } from '../src/auth/sessions.js'
@@ -111,7 +112,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
     try {
       const gov = new UserGovernanceStore(db)
       await gov.ensure()
-      const observer = new GovernanceObserver(gov, true)
+      const observer = new GovernanceObserver(gov)
       const { runtime } = makeFakeRuntime('http://127.0.0.1', Date.now)
       const user = 'same'
       for (const id of ['A', 'B']) {
@@ -184,7 +185,8 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
     const dir = await mkdtemp(join(tmpdir(), 'ares-gov-pool-'))
     const db = await openDatabase(dir)
     const dsh = await mockDshServer()
-    let now = Date.parse('2026-12-26T08:00:00Z')
+    let now = Date.now() + 60_000
+    const startedAt = now
     try {
       const gov = new UserGovernanceStore(db)
       await gov.ensure()
@@ -192,13 +194,16 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       await gov.upsertUserPolicy('act1', { tierCode: 'active', department: 'eng' }, 'ops')
       await gov.upsertUserPolicy('nor1', { tierCode: 'normal', department: 'ops' }, 'ops')
 
+      const sandboxes = new Sandboxes(db)
+      await sandboxes.ensure()
       const storage = new LocalFsStorage(join(dir, 's3'))
       const { runtime, pausedIds } = makeFakeRuntime(dsh.url, () => now)
       const pool = new AccountSandboxPool({
+        sandboxes,
         governance: gov,
         runtime,
         storage,
-        getUserSessionState: () => ({ activeCount: 1, lastActiveAt: Date.parse('2026-12-26T08:00:00Z') }),
+        getUserSessionState: () => ({ activeCount: 1, lastActiveAt: startedAt }),
         idleTimeoutMs: 15 * 60_000, // default 15m — overridden per user by governance!
         syncIntervalMs: 0,
         renewIntervalMs: 3_600_000,
@@ -294,8 +299,11 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
       const accounts = new AccountStore()
       accounts.addPlaintextForDev('alice', 'secret123')
       const sessions = new SessionStore({ ttlMs: 3600_000, cookieSecure: false })
+      const sandboxes = new Sandboxes(db)
+      await sandboxes.ensure()
       const templates = new BusinessTemplates(db, 'dsh-standard', 'standard')
       const pool = new AccountSandboxPool({
+        sandboxes,
         governance: gov, templates,
         runtime,
         storage,
@@ -401,7 +409,7 @@ describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 
         const sumRes = await fetch(`${base}/_ac/api/account/summary`, { headers: { cookie } })
         for (const path of ['sandboxes', 'state?connection=1']) {
           const res = await fetch(base + '/_ac/api/' + path, { headers: { cookie } })
-          assert.equal((await res.json()).supportsSandboxCreation, false)
+          assert.equal((await res.json()).supportsSandboxCreation, true)
         }
         assert.equal(sumRes.status, 200)
         const sum = await sumRes.json() as Awaited<ReturnType<UserGovernanceStore['getUserSandboxSummary']>>
