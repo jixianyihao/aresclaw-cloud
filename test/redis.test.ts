@@ -123,6 +123,15 @@ async function startMockRedis(
           writeReply(sock, Buffer.from('+PONG\r\n'))
           continue
         }
+        if (cmd === 'ROLE') {
+          const role = state.readonly ? 'slave' : 'master'
+          writeReply(sock, Buffer.from(`*3\r\n$${role.length}\r\n${role}\r\n:0\r\n*0\r\n`))
+          continue
+        }
+        if (cmd === 'CLIENT') {
+          writeReply(sock, Buffer.from('+OK\r\n'))
+          continue
+        }
         if (state.readonly && ['SET', 'DEL', 'EVAL'].includes(cmd)) {
           writeReply(sock, Buffer.from('-READONLY You can\'t write against a read only replica.\r\n'))
           continue

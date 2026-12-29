@@ -1,5 +1,4 @@
-import net from 'node:net'
-import tls from 'node:tls'
+import { Redis, type RedisOptions } from 'ioredis'
 
 export interface RedisConfig {
   mode: 'standalone' | 'sentinel'
@@ -35,59 +34,6 @@ export interface GatewayCache {
 }
 
 export type RespValue = string | number | null | RespValue[] | Error
-
-class RedisReplyError extends Error {}
-
-interface Pending {
-  resolve: (value: RespValue) => void
-  reject: (err: Error) => void
-  timer: NodeJS.Timeout
-}
-
-function encodeCommand(args: Array<string | number>): Buffer {
-  const parts: Buffer[] = [Buffer.from(`*${args.length}\r\n`, 'utf8')]
-  for (const arg of args) {
-    const buf = Buffer.from(String(arg), 'utf8')
-    parts.push(Buffer.from(`$${buf.byteLength}\r\n`, 'utf8'), buf, Buffer.from('\r\n', 'utf8'))
-  }
-  return Buffer.concat(parts)
-}
-
-function parseResp(buf: Buffer, offset = 0): { value: RespValue; next: number } | null {
-  if (offset >= buf.length) return null
-  const prefix = buf[offset]!
-  const lineEnd = buf.indexOf('\r\n', offset + 1)
-  if (lineEnd === -1) return null
-  const line = buf.subarray(offset + 1, lineEnd).toString('utf8')
-  const afterLine = lineEnd + 2
-
-  if (prefix === 0x2b) return { value: line, next: afterLine } // '+'
-  if (prefix === 0x2d) return { value: new RedisReplyError(line), next: afterLine } // '-'
-  if (prefix === 0x3a) return { value: Number(line), next: afterLine } // ':'
-  if (prefix === 0x24) { // '$'
-    const len = Number(line)
-    if (len === -1) return { value: null, next: afterLine }
-    if (!Number.isInteger(len) || len < 0) throw new Error('Invalid RESP bulk length')
-    const end = afterLine + len
-    if (end + 2 > buf.length) return null
-    return { value: buf.subarray(afterLine, end).toString('utf8'), next: end + 2 }
-  }
-  if (prefix === 0x2a) { // '*'
-    const count = Number(line)
-    if (count === -1) return { value: null, next: afterLine }
-    if (!Number.isInteger(count) || count < 0) throw new Error('Invalid RESP array length')
-    const items: RespValue[] = []
-    let cursor = afterLine
-    for (let i = 0; i < count; i++) {
-      const parsed = parseResp(buf, cursor)
-      if (!parsed) return null
-      items.push(parsed.value)
-      cursor = parsed.next
-    }
-    return { value: items, next: cursor }
-  }
-  throw new Error(`Unexpected RESP prefix: 0x${prefix.toString(16)}`)
-}
 
 function parseHostPort(raw: string): { host: string; port: number } {
   const trimmed = raw.trim()
@@ -152,106 +98,6 @@ export function loadRedisConfig(env: NodeJS.ProcessEnv = process.env): RedisConf
   }
 }
 
-class RespConnection {
-  private socket?: net.Socket
-  private buffer: Buffer = Buffer.alloc(0)
-  private readonly queue: Pending[] = []
-  private closed = false
-
-  constructor(
-    private readonly host: string,
-    private readonly port: number,
-    private readonly useTls: boolean,
-    private readonly timeoutMs: number,
-    private readonly onDrop?: () => void,
-  ) {}
-
-  async connect(): Promise<void> {
-    if (this.closed) throw new Error('Redis connection closed')
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        sock.destroy()
-        reject(new Error(`Redis connect timeout ${this.host}:${this.port}`))
-      }, this.timeoutMs)
-      timer.unref()
-      const sock = this.useTls
-        ? tls.connect({ host: this.host, port: this.port, servername: net.isIP(this.host) ? undefined : this.host })
-        : net.createConnection({ host: this.host, port: this.port })
-      sock.setNoDelay(true)
-      const onError = (err: Error) => {
-        clearTimeout(timer)
-        reject(err)
-      }
-      sock.once('error', onError)
-      sock.once(this.useTls ? 'secureConnect' : 'connect', () => {
-        clearTimeout(timer)
-        sock.off('error', onError)
-        this.socket = sock
-        sock.on('data', (chunk: Buffer) => this.onData(chunk))
-        sock.on('error', (err) => this.failAll(err))
-        sock.on('close', () => this.failAll(new Error('Redis connection closed')))
-        resolve()
-      })
-    })
-  }
-
-  private onData(chunk: Buffer): void {
-    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk
-    while (this.buffer.length > 0 && this.queue.length > 0) {
-      let parsed: { value: RespValue; next: number } | null
-      try {
-        parsed = parseResp(this.buffer, 0)
-      } catch (err) {
-        this.failAll(err instanceof Error ? err : new Error(String(err)))
-        this.socket?.destroy()
-        return
-      }
-      if (!parsed) break
-      this.buffer = parsed.next === this.buffer.length ? Buffer.alloc(0) : Buffer.from(this.buffer.subarray(parsed.next))
-      const pending = this.queue.shift()!
-      clearTimeout(pending.timer)
-      if (parsed.value instanceof Error) pending.reject(parsed.value)
-      else pending.resolve(parsed.value)
-    }
-  }
-
-  private failAll(err: Error): void {
-    this.socket = undefined
-    this.buffer = Buffer.alloc(0)
-    while (this.queue.length > 0) {
-      const pending = this.queue.shift()!
-      clearTimeout(pending.timer)
-      pending.reject(err)
-    }
-    this.onDrop?.()
-  }
-
-  command(args: Array<string | number>): Promise<RespValue> {
-    if (!this.socket || this.socket.destroyed || this.closed) {
-      return Promise.reject(new Error('Redis socket not connected'))
-    }
-    return new Promise<RespValue>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        // All pipelined replies share one socket. Do not retry its other commands on close.
-        this.socket?.destroy()
-        this.failAll(new Error(`Redis command timeout: ${String(args[0])}`))
-      }, this.timeoutMs)
-      timer.unref()
-      const entry: Pending = { resolve, reject, timer }
-      this.queue.push(entry)
-      this.socket!.write(encodeCommand(args))
-    })
-  }
-
-  close(): void {
-    this.closed = true
-    const sock = this.socket
-    this.socket = undefined
-    sock?.destroy()
-    this.failAll(new Error('Redis connection closed'))
-  }
-}
-
 const RATE_LIMIT_LUA = `
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
@@ -275,15 +121,57 @@ return 0
 `
 
 const circuitCooldownMs = 5_000
+const failoverPattern = /READONLY|NOREPLICAS|LOADING|connection is closed|connection closed|socket not connected|ECONNRESET|EPIPE/i
 
+function buildIoRedisOptions(config: RedisConfig): RedisOptions {
+  const base: RedisOptions = {
+    password: config.password,
+    db: config.db,
+    tls: config.tls ? {} : undefined,
+    protocol: 2,
+    disableClientInfo: true,
+    maintNotifications: 'disabled',
+    connectTimeout: config.commandTimeoutMs,
+    commandTimeout: config.commandTimeoutMs,
+    lazyConnect: true,
+    enableReadyCheck: false,
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 0,
+    retryStrategy: () => null,
+    sentinelRetryStrategy: () => null,
+  }
+  if (config.mode === 'sentinel') {
+    return {
+      ...base,
+      sentinels: config.sentinels,
+      name: config.masterName,
+      sentinelPassword: config.sentinelPassword,
+      sentinelTLS: config.tls ? {} : undefined,
+      enableTLSForSentinelMode: config.tls,
+      sentinelCommandTimeout: config.commandTimeoutMs,
+      updateSentinels: false,
+    }
+  }
+  return { ...base, host: config.host, port: config.port }
+}
+
+/**
+ * Standard ioredis client wrapped with a bounded 5s circuit breaker and single-probe recovery.
+ * Supports standalone, Sentinel, TLS, and failover without maintaining a custom RESP parser.
+ */
 export class RedisClient {
-  private conn?: RespConnection
-  private connecting?: Promise<RespConnection>
+  private io?: Redis
+  private connecting?: Promise<Redis>
   private closed = false
   private retryAt = 0
   private errors = 0
 
   constructor(readonly config: RedisConfig) {}
+
+  static fromEnvironment(env: NodeJS.ProcessEnv = process.env): RedisClient | undefined {
+    const config = loadRedisConfig(env)
+    return config ? new RedisClient(config) : undefined
+  }
 
   isCircuitOpen(): boolean {
     return Date.now() < this.retryAt
@@ -293,61 +181,29 @@ export class RedisClient {
     return this.errors
   }
 
-  static fromEnvironment(env: NodeJS.ProcessEnv = process.env): RedisClient | undefined {
-    const config = loadRedisConfig(env)
-    return config ? new RedisClient(config) : undefined
+  private dropConnection(io: Redis): void {
+    if (this.io === io) this.io = undefined
+    try { io.disconnect(false) } catch {}
   }
 
-  private async discoverMaster(): Promise<{ host: string; port: number }> {
-    if (this.config.mode === 'standalone') {
-      return { host: this.config.host!, port: this.config.port! }
-    }
-    let lastError: Error = new Error('No Redis Sentinel reachable')
-    for (const node of this.config.sentinels ?? []) {
-      const sentinel = new RespConnection(node.host, node.port, this.config.tls, this.config.commandTimeoutMs)
-      try {
-        await sentinel.connect()
-        if (this.config.sentinelPassword) {
-          await sentinel.command(['AUTH', this.config.sentinelPassword])
-        }
-        const reply = await sentinel.command(['SENTINEL', 'get-master-addr-by-name', this.config.masterName!])
-        if (Array.isArray(reply) && reply.length >= 2 && typeof reply[0] === 'string') {
-          const port = Number(reply[1])
-          if (reply[0] && Number.isInteger(port) && port > 0 && port <= 65535) {
-            return { host: reply[0], port }
-          }
-        }
-        lastError = new Error(`Sentinel ${node.host}:${node.port} returned unknown master`)
-      } catch (err) {
-        lastError = err instanceof Error ? err : new Error(String(err))
-      } finally {
-        sentinel.close()
-      }
-    }
-    throw lastError
-  }
-
-  private async ensureConnection(): Promise<RespConnection> {
+  private async ensureConnection(): Promise<Redis> {
     if (this.closed) throw new Error('RedisClient closed')
-    if (this.conn) return this.conn
+    if (this.io && this.io.status === 'ready') return this.io
+    if (this.io) this.dropConnection(this.io)
     if (!this.connecting) {
       this.connecting = (async () => {
-        const { host, port } = await this.discoverMaster()
-        const conn = new RespConnection(host, port, this.config.tls, this.config.commandTimeoutMs, () => {
-          if (this.conn === conn) this.conn = undefined
-        })
+        const io = new Redis(buildIoRedisOptions(this.config))
+        io.on('error', () => {})
         try {
-          await conn.connect()
-          if (this.config.password) {
-            await conn.command(['AUTH', this.config.password])
+          await io.connect()
+          if (this.closed) {
+            io.disconnect(false)
+            throw new Error('RedisClient closed')
           }
-          if (this.config.db > 0) {
-            await conn.command(['SELECT', this.config.db])
-          }
-          this.conn = conn
-          return conn
+          this.io = io
+          return io
         } catch (err) {
-          conn.close()
+          io.disconnect(false)
           throw err
         }
       })().finally(() => {
@@ -367,20 +223,22 @@ export class RedisClient {
     let healthy = false
     try {
       for (let attempt = 0; ; attempt++) {
-        const conn = await this.ensureConnection()
+        const io = await this.ensureConnection()
         try {
-          const reply = await conn.command(args)
+          const [cmd, ...rest] = args
+          const reply = await io.call(String(cmd), ...rest)
           healthy = true
-          return reply
+          return reply as RespValue
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
-          if (!/READONLY|NOREPLICAS|LOADING|connection closed|socket not connected/i.test(msg)) {
-            healthy = err instanceof RedisReplyError
+          const isReplyError = err instanceof Error && err.name === 'ReplyError'
+          if (!failoverPattern.test(msg)) {
+            healthy = isReplyError
+            if (!isReplyError) this.dropConnection(io)
             throw err
           }
-          if (this.conn === conn) this.conn = undefined
-          conn.close()
-          if (attempt || this.closed) throw err
+          this.dropConnection(io)
+          if (attempt || this.closed || (Date.now() < this.retryAt && mode !== 'invalidate')) throw err
         }
       }
     } finally {
@@ -392,9 +250,9 @@ export class RedisClient {
 
   async close(): Promise<void> {
     this.closed = true
-    const conn = this.conn
-    this.conn = undefined
-    conn?.close()
+    const io = this.io
+    this.io = undefined
+    if (io) io.disconnect(false)
   }
 }
 
