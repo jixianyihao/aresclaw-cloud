@@ -1,24 +1,24 @@
 import { matchesInstance } from './instance-compat.js'
 import { hash } from 'node:crypto'
 import type { GatewayCache } from '../storage/redis.js'
-import { TaskBusy, hasNativeWork, nextAlarm, type NativePolicy } from '../agent/native.js'
+import { TaskBusy, hasNativeWork, type NativePolicy } from '../agent/native.js'
 import type { Ownership } from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import { InvalidBusinessTemplate, type SandboxProfile } from '../agent/templates.js'
 import { boundProfileCode, type SandboxRecord, type Sandboxes } from '../agent/sandboxes.js'
 import { isEmptyWorkspace, loadUserState, userArchiveRoot } from '../storage/user-state.js'
-import { buildCheckpoint } from './checkpoint.js'
 import { lifecycleTiming, type SandboxPolicy } from './lifecycle-policy.js'
 import { SandboxRun, type BackupControl } from './sandbox-run.js'
-import type { StorageBackend, SyncReason, UserIndex, UserManifest } from '../storage/types.js'
+import type { StorageBackend, SyncReason, UserManifest } from '../storage/types.js'
 import { DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
 import type { WebGrant } from '../auth/web-oauth.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 import { GovernanceObserver } from './governance-observer.js'
 import { logError } from '../server/log.js'
-import { pauseExpired, PoolGovernanceLoop, REDIS_ACTIVITY_GRACE_MS } from './governance-loop.js'
+import { PoolGovernanceLoop } from './governance-loop.js'
 import { SandboxRouteCoordinator } from './route-cache.js'
 import { SandboxManager } from './sandbox-manager.js'
+import { SandboxSleepCoordinator } from './sleep-coordinator.js'
 import type {
   AccountPoolOptions,
   ActiveEntry,
@@ -48,8 +48,10 @@ function applyProfile(handle: SandboxHandle, profile?: SandboxProfile) {
 }
 
 /**
- * Core sandbox lifecycle state machine (open / sync / pause / stop / destroy).
- * Delegates hot-route caching & DSH cookie handshakes to `SandboxRouteCoordinator`,
+ * Core sandbox lifecycle state machine (wake / open / locking / facade).
+ * Delegates hot-route caching & DSH handshakes to `SandboxRouteCoordinator`,
+ * sandbox catalog/policy CRUD to `SandboxManager`,
+ * checkpoint sync / pause / destroy to `SandboxSleepCoordinator`,
  * periodic sweeps & leader election to `PoolGovernanceLoop`,
  * and catalog/metrics side-effects to `PoolLifecycleObserver` listeners.
  */
@@ -82,6 +84,7 @@ export class AccountSandboxPool {
 
   private readonly router: SandboxRouteCoordinator
   private readonly sandboxManager: SandboxManager
+  private readonly sleeper: SandboxSleepCoordinator
   private readonly loop: PoolGovernanceLoop
 
   constructor(options: AccountPoolOptions) {
@@ -132,6 +135,35 @@ export class AccountSandboxPool {
       withUserLock: (k, fn) => this.withUserLock(k, fn),
       withTransitionLock: (k, fn) => this.withTransitionLock(k, fn),
       ensureAttachedRunning: (u, sandboxId, owner, opts) => this.ensureAttachedRunning(u, sandboxId, owner, opts),
+    })
+
+    this.sleeper = new SandboxSleepCoordinator({
+      entries: this.entries,
+      pins: this.pins,
+      sandboxes: this.sandboxes,
+      governance: this.governance,
+      cache: this.cache,
+      native: this.native,
+      runtime: this.runtime,
+      storage: this.storage,
+      control: this.control,
+      router: this.router,
+      clock: this.clock,
+      getUserSessionState: this.getUserSessionState,
+      activeGrant: this.activeGrant,
+      onSandboxDestroyed: this.onSandboxDestroyed,
+      emit: (sandboxId, type, detail, elapsedMs) => this.emit(sandboxId, type, detail, elapsedMs),
+      hasObservers: () => this.observers.length > 0,
+      notify: (hook, payload) => this.notify(hook, payload),
+      assertOwnedSandbox: (u, id) => this.assertOwnedSandbox(u, id),
+      effectiveTiming: (u, row) => this.effectiveTiming(u, row),
+      withUserLock: (k, fn) => this.withUserLock(k, fn),
+      withTransitionLock: (k, fn) => this.withTransitionLock(k, fn),
+      ensureAttachedRunning: (u, id, owner, opts) => this.ensureAttachedRunning(u, id, owner, opts),
+      markRunning: (entry, owner, pausedRevision) => this.markRunning(entry, owner, pausedRevision),
+      detachLocalEntry: (key, entry) => this.detachLocalEntry(key, entry),
+      matchesPause: (entry, current) => this.matchesPause(entry, current),
+      sharedActivityAt: (row, redisActive) => this.loop.sharedActivityAt(row, redisActive),
     })
 
     this.loop = new PoolGovernanceLoop({
@@ -1019,391 +1051,36 @@ export class AccountSandboxPool {
     return { readAndVerify: verified - started, import: this.clock() - verified }
   }
 
-  // ---- Sync, Pause & Destroy ----
+  // ---- Sync, Pause & Destroy Delegation ----
 
-  private async syncEntry(
-    entry: ActiveEntry,
-    reason: SyncReason,
-    mode: 'live' | 'pause' | 'stop',
-    owner?: Ownership,
-    grant?: WebGrant,
-  ): Promise<UserManifest | null> {
-    const user = entry.handle.user
-    const sandboxId = entry.sandboxId
-    const manifestKey = userManifestKey(user, sandboxId)
-    entry.lastSyncAttemptAt = this.clock()
-
-    await owner?.check()
-    const prevManifest = await this.storage.getJson<UserManifest>(manifestKey)
-    if (prevManifest && prevManifest.user !== user) throw new Error('Unexpected archive owner')
-    if (this.native && !entry.dshCookie) {
-      await this.router.bindDsh(entry, grant ?? await this.activeGrant?.(user))
-    }
-    let allowSchedule = Boolean(this.native)
-    if (allowSchedule && this.governance) {
-      const eff = await this.governance.resolveEffectivePolicy(user, entry.profile).catch(() => null)
-      if (eff) allowSchedule = eff.scheduleEnabled
-    }
-    const nextWakeAt = allowSchedule ? await nextAlarm(entry) : undefined
-    if (mode !== 'live' && this.native && reason !== 'shutdown') {
-      if ((nextWakeAt != null && nextWakeAt <= this.clock() + this.native.earlyMs) ||
-          (await hasNativeWork(entry)) || this.pins.has(sandboxId)) {
-        throw new TaskBusy()
-      }
-    }
-    if (mode === 'stop') {
-      entry.state = 'syncing'
-      await this.control.stopDsh(entry.handle)
-      entry.liveHandoff = false
-    }
-    const fp = await this.control.fingerprint(entry.handle)
-    const guestSnapshot = await entry.run?.snapshot(entry.handle, reason === 'periodic')
-    const skipped = Math.max(entry.run?.skippedLargeFiles ?? 0, fp.oversizedFiles?.length ?? 0)
-    if (entry.run) entry.run.skippedLargeFiles = skipped
-    // Unmanaged runtimes also discard the live workspace after the final archive.
-    if (mode !== 'live' && entry.run?.row.backupEnabled !== false && skipped > 0) {
-      throw Error('sandbox-backup-incomplete-large-files')
-    }
-    const updatedAt = this.clock()
-    const profilePersist = entry.profile ? entry.profile.profilePersist : (entry.handle.profilePersist ?? true)
-    const result = await buildCheckpoint({
-      storage: this.storage, control: this.control, handle: entry.handle,
-      checkpoint: entry.checkpoint, fp, reason, prevManifest, nextWakeAt, updatedAt,
-      policy: entry.run?.row, profilePersist, guestSnapshot,
-    })
-    if (!result) {
-      this.emit(sandboxId, 'sync-skipped', `rev=${prevManifest!.revision}`)
-      return prevManifest
-    }
-    const { manifest, expectedRevision, detail } = result
-    if (nextWakeAt != null) await owner?.reserveAlarm(nextWakeAt)
-    else await owner?.check()
-    const published = await this.storage.putManifestIfRevision(manifestKey, manifest, expectedRevision)
-    await owner?.checkpoint(nextWakeAt ?? null, manifest.revision)
-
-    entry.checkpoint = { manifestHash: published.sha256, fp }
-    entry.lastSyncedAt = updatedAt
-    entry.lastSyncReason = reason
-    entry.syncError = null
-    entry.syncFailures = 0
-    entry.retryAfter = 0
-    this.emit(sandboxId, 'sync-ok', detail)
-
-    if (this.observers.length) {
-      const idx = await this.storage.getJson<UserIndex>(manifest.indexBlob.key).catch(() => null)
-      await this.notify('onSynced', {
-        user, sandboxId, manifest, index: idx,
-        guestSnapshot, oversizedSkippedCount: fp.oversizedFiles?.length ?? 0,
-        nextWakeAt: nextWakeAt ?? null, syncedAt: updatedAt,
-      })
-    }
-    return manifest
+  sync(user: string, reason: SyncReason = 'manual', sandboxId = user, grant?: WebGrant): Promise<UserManifest | null> {
+    return this.sleeper.sync(user, reason, sandboxId, grant)
   }
 
-  async sync(user: string, reason: SyncReason = 'manual', sandboxId = user, grant?: WebGrant): Promise<UserManifest | null> {
-    await this.assertOwnedSandbox(user, sandboxId)
-    return this.withUserLock(sandboxId, async () => {
-      return this.withTransitionLock(sandboxId, async (owner) => {
-        const entry = await this.ensureAttachedRunning(user, sandboxId, owner, { bumpEpoch: false })
-        if (!entry) return this.storage.getJson<UserManifest>(userManifestKey(user, sandboxId))
-        if (entry.pendingDestroy) return entry.pendingDestroy.manifest
-        if (entry.paused) return entry.paused.manifest
-        try {
-          return await this.syncEntry(entry, reason, 'live', owner, grant)
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          entry.syncError = msg
-          entry.syncFailures++
-          entry.retryAfter = this.clock() + Math.min(30_000, 2_000 * 2 ** Math.min(entry.syncFailures, 4))
-          this.emit(sandboxId, 'sync-error', msg.slice(0, 200))
-          throw err
-        }
-      })
-    })
-  }
-
-  private async checkIdleReady(user: string, row: SandboxRecord) {
-    const timing = await this.effectiveTiming(user, row)
-    // Attaching here is maintenance, not user activity. Apply a grace window if Redis is down.
-    let redisActive: number | null = null
-    let redisUnavailable = false
-    if (this.cache) {
-      try { redisActive = await this.cache.getActivity(row.sandboxId, 'throw') }
-      catch { redisUnavailable = true }
-    }
-    const active = this.loop.sharedActivityAt(row, redisActive)
-    const graceMs = redisUnavailable ? REDIS_ACTIVITY_GRACE_MS : 0
-    if (timing.idleMs == null || this.clock() - active < timing.idleMs + graceMs) throw new TaskBusy()
-    return timing
-  }
-
-  async sleep(
+  sleep(
     user: string,
     reason: SyncReason = 'sleep',
     target?: SleepCommand,
     sandboxId = user,
   ): Promise<UserManifest | null> {
-    const command = target?.action === 'idle' ? undefined : target
-    const expiring = command?.action === 'expire' ? this.entries.get(sandboxId)?.paused : undefined
-    if (reason !== 'shutdown') await this.assertOwnedSandbox(user, sandboxId)
-    return this.withUserLock(sandboxId, async () => {
-      const manifestKey = userManifestKey(user, sandboxId)
-      const existingBeforeLock = this.entries.get(sandboxId)
-      if (reason === 'shutdown' && existingBeforeLock &&
-          (existingBeforeLock.paused?.durable || (!existingBeforeLock.paused && existingBeforeLock.liveHandoff))) {
-        try {
-          if (existingBeforeLock.paused) return existingBeforeLock.paused.manifest
-          return await this.withTransitionLock(sandboxId, async (owner) => {
-            const attached = await this.ensureAttachedRunning(user, sandboxId, owner, { bumpEpoch: false })
-            return attached ? await this.syncEntry(attached, reason, 'live', owner) : null
-          })
-        } catch {
-          this.emit(sandboxId, 'sync-error', 'shutdown-checkpoint-failed')
-          return null
-        } finally {
-          this.detachLocalEntry(sandboxId, existingBeforeLock)
-        }
-      }
-
-      return this.withTransitionLock(sandboxId, async (owner) => {
-        if (command?.action === 'expire') {
-          const paused = this.entries.get(sandboxId)
-          if (!paused?.paused || paused.paused !== expiring || paused.handle.id !== command.id || this.pins.has(sandboxId)) return null
-          if (!paused.run) return null
-          const timing = await this.effectiveTiming(user, paused.run.row)
-          if (!pauseExpired(paused.run.row, this.clock(), timing.pauseRetentionMs)) return null
-          return this.finishDestroy(paused, paused.paused.manifest, owner)
-        }
-        const wasLocal = this.entries.has(sandboxId)
-        if (!wasLocal && target?.action === 'idle' && this.sandboxes) {
-          const current = await this.sandboxes.get(sandboxId)
-          if (!current || current.ownerSub !== user || current.state !== 'running' ||
-              current.cubeSandboxId !== target.id || current.leaseEpoch !== target.epoch) throw new TaskBusy()
-          await this.checkIdleReady(user, current)
-        }
-        const entry = await this.ensureAttachedRunning(user, sandboxId, owner, { expectedId: target?.id, bumpEpoch: false })
-        const abortAttached = (): never => {
-          if (!wasLocal && entry && this.entries.get(sandboxId) === entry) this.detachLocalEntry(sandboxId, entry)
-          throw new TaskBusy()
-        }
-        if (!entry && command?.action === 'destroy' && command.id) {
-          return this.discardDetachedLocked(user, sandboxId, { id: command.id }, owner)
-        }
-        if (target && (!entry || entry.handle.id !== target.id)) abortAttached()
-        if (target?.action === 'idle' && entry?.run?.row.leaseEpoch !== target.epoch) abortAttached()
-        if (command?.action === 'turn' && !entry?.run?.row.ephemeral) {
-          if (entry) entry.turnEnded = false
-          if (!wasLocal && entry && this.entries.get(sandboxId) === entry) this.detachLocalEntry(sandboxId, entry)
-          return null
-        }
-        if (this.sandboxes && reason === 'logout') return entry?.paused?.manifest ?? null
-        if (!entry && reason === 'logout' && this.runtime.discardPaused && this.native && owner) {
-          const manifest = await this.storage.getJson<UserManifest>(manifestKey)
-          await owner.check()
-          if (manifest && !this.pins.has(sandboxId) && !this.getUserSessionState(user).activeCount) {
-            await this.runtime.discardPaused(sandboxId, manifest, false, user)
-          }
-          return manifest
-        }
-        if (!entry) return this.storage.getJson<UserManifest>(manifestKey)
-
-        const explicit = command?.action === 'pause' || command?.action === 'destroy'
-        if (this.pins.has(sandboxId) || (explicit && entry.wsConnections > 0) ||
-            (command?.action === 'pause' && entry.pendingDestroy) ||
-            (!command && reason !== 'shutdown' && entry.protectUntil > this.clock())) abortAttached()
-        await entry.renewing
-        if (this.entries.get(sandboxId) !== entry) return this.storage.getJson<UserManifest>(manifestKey)
-        if (entry.pendingDestroy) return this.finishDestroy(entry, entry.pendingDestroy.manifest, owner)
-        if (entry.paused) {
-          const { manifest } = entry.paused
-          if (reason === 'shutdown' || reason === 'logout' || command?.action === 'destroy') {
-            return this.finishDestroy(entry, manifest, owner)
-          }
-          return manifest
-        }
-        let idlePolicy = entry.run?.row.idlePolicy ?? 'pause'
-        // Both user interfaces request sleep. Neither implicitly authorizes losing persistent files.
-        if (reason === 'sleep' && entry.run && !entry.run.row.ephemeral && !entry.run.row.backupEnabled) {
-          idlePolicy = 'pause'
-        }
-        if (reason === 'idle' && command?.action === 'pause' && entry.run) {
-          // Quota eviction may choose an LRU candidate, but must respect the effective policy.
-          const effectivePolicy = this.governance
-            ? (await this.effectiveTiming(user, entry.run.row)).idlePolicy
-            : entry.run.row.idlePolicy
-          if (effectivePolicy !== 'pause') abortAttached()
-        }
-        if (!command && reason === 'idle' && entry.run) {
-          let timing
-          try {
-            timing = await this.checkIdleReady(user, entry.run.row)
-          } catch (err) {
-            if (err instanceof TaskBusy) abortAttached()
-            throw err
-          }
-          if (!entry.run.row.ephemeral) idlePolicy = timing.idlePolicy
-        }
-        const wantsPause = command ? command.action === 'pause'
-          : (reason === 'sleep' || reason === 'idle') && idlePolicy === 'pause'
-        const pause = wantsPause && this.runtime.connect ? this.runtime.pause?.bind(this.runtime) : undefined
-        if (wantsPause && !pause && (command || entry.run)) abortAttached()
-
-        let manifest: UserManifest | null
-        try {
-          if (pause) entry.state = 'syncing'
-          manifest = await this.syncEntry(entry, reason, pause ? 'pause' : 'stop', owner)
-          if (pause && (this.pins.has(sandboxId) || (this.native && await hasNativeWork(entry)))) throw new TaskBusy()
-        } catch (err) {
-          if (pause) entry.state = 'running'
-          if (err instanceof TaskBusy) throw err
-          const msg = err instanceof Error ? err.message : String(err)
-          entry.syncError = msg
-          entry.syncFailures++
-          entry.retryAfter = this.clock() + Math.min(30_000, 2_000 * 2 ** Math.min(entry.syncFailures, 4))
-          this.emit(sandboxId, 'sync-error', `abort-destroy: ${msg.slice(0, 160)}`)
-          await owner?.check()
-          await this.runtime.extend(entry.handle).catch(() => {})
-          if (entry.state === 'running') throw err
-          try {
-            const restarted = await this.control.startDshAndWait(entry.handle)
-            if (!restarted.launchPath) throw new Error('DSH restarted without launchPath')
-            entry.webCookies = new WeakMap()
-            await this.router.bindDsh(entry, await this.activeGrant?.(user), restarted.launchPath)
-            await this.markRunning(entry, owner)
-          } catch (restartErr) {
-            entry.state = 'error'
-            entry.lastError = restartErr instanceof Error ? restartErr.message : String(restartErr)
-          }
-          throw err
-        }
-
-        await this.invalidateRoute(sandboxId)
-
-        if (pause && manifest) {
-          const started = this.clock()
-          try {
-            if (!await pause(entry.handle)) throw new TaskBusy()
-            if (owner && this.runtime.savePaused && this.runtime.detach && this.runtime.saveRunning) {
-              await owner.check()
-              const durable = await this.runtime.savePaused(entry.handle, manifest.revision)
-              entry.paused = { manifest, checkedAt: this.clock(), durable }
-            }
-          } catch (err) {
-            if (err instanceof TaskBusy) {
-              entry.state = 'running'
-              await this.router.publishRouteCache(sandboxId, entry)
-            } else {
-              entry.paused = { manifest, checkedAt: this.clock() }
-              entry.state = 'error'
-              entry.lastError = 'pause-unconfirmed'
-              this.emit(sandboxId, 'error', entry.lastError)
-            }
-            throw err
-          }
-          entry.paused ??= { manifest, checkedAt: this.clock() }
-          entry.state = 'paused'
-          await entry.run?.paused()
-          const nowPaused = this.clock()
-          const runtimeSec = Math.max(0, Math.round((nowPaused - entry.runningSince) / 1000))
-          this.emit(sandboxId, 'sandbox-paused', sandboxId, { pause: nowPaused - started })
-          await this.notify('onPaused', { user, sandboxId, at: nowPaused, runtimeSec })
-          return manifest
-        }
-
-        const beforeDestroy = this.clock()
-        const runtimeSec = entry.paused ? 0 : Math.max(0, Math.round((beforeDestroy - entry.runningSince) / 1000))
-        await this.finishDestroy(entry, manifest, owner)
-        this.emit(sandboxId, 'sleep', `${reason} rev=${manifest?.revision ?? 0}`)
-        await this.notify('onStopped', { user, sandboxId, reason, at: beforeDestroy, runtimeSec })
-        return manifest
-      })
-    })
+    return this.sleeper.sleep(user, reason, target, sandboxId)
   }
 
-  private async finishDestroy(entry: ActiveEntry, manifest: UserManifest | null, owner?: Ownership) {
-    const sandboxId = entry.sandboxId
-    if (entry.paused && this.sandboxes) {
-      if (!owner || !entry.run) throw new TaskBusy()
-      if (!this.matchesPause(entry, await this.sandboxes.get(sandboxId))) {
-        this.detachLocalEntry(sandboxId, entry)
-        return null
-      }
-      entry.run.row = await this.sandboxes.claim(sandboxId, owner.holder, undefined, {
-        bumpEpoch: false, ownerSub: entry.handle.user,
-      })
-    } else if (entry.pendingDestroy && this.sandboxes) {
-      if (!owner || !entry.run || !entry.pendingDestroy.holder) throw new TaskBusy()
-      const row = await this.sandboxes.reclaimDestroy(entry.run.row, entry.pendingDestroy.holder, owner.holder)
-      if (!row) {
-        await owner.check()
-        this.detachLocalEntry(sandboxId, entry)
-        return null
-      }
-      entry.run.row = row
-    }
-    entry.pendingDestroy = { manifest, holder: owner?.holder }
-    await this.invalidateRoute(sandboxId)
-    try {
-      await owner?.check()
-      if (entry.paused?.durable && this.sandboxes && this.runtime.discardPaused) {
-        await this.runtime.discardPaused(sandboxId, entry.paused.manifest, true, entry.handle.user)
-        this.runtime.detach?.(entry.handle)
-      } else {
-        await this.runtime.destroy(entry.handle)
-      }
-    } catch (error) {
-      entry.state = 'error'
-      entry.lastError = 'destroy-unconfirmed'
-      entry.retryAfter = this.clock() + 5000
-      this.emit(sandboxId, 'error', entry.lastError)
-      throw error
-    }
-    await this.forget(sandboxId, entry)
-    return manifest
+  private finishDestroy(entry: ActiveEntry, manifest: UserManifest | null, owner?: Ownership) {
+    return this.sleeper.finishDestroy(entry, manifest, owner)
   }
 
-  private async forget(sandboxId: string, entry: ActiveEntry, reason = 'destroyed') {
-    this.entries.delete(sandboxId)
-    await this.invalidateRoute(sandboxId)
-    this.onSandboxDestroyed?.(entry.handle)
-    await entry.run?.end(reason)
-    if (reason === 'lost') {
-      await this.notify('onStopped', {
-        user: entry.handle.user, sandboxId, reason: 'lost', at: this.clock(), runtimeSec: 0,
-      })
-    }
+  private forget(sandboxId: string, entry: ActiveEntry, reason = 'destroyed') {
+    return this.sleeper.forget(sandboxId, entry, reason)
   }
 
-  private async discardDetachedLocked(
+  private discardDetachedLocked(
     user: string,
     sandboxId: string,
     target: { id: string } | { pause: SandboxRecord },
     owner?: Ownership,
   ) {
-    if (!this.sandboxes || !this.native || !owner || !this.runtime.discardPaused || this.pins.has(sandboxId)) throw new TaskBusy()
-    const row = await this.sandboxes.get(sandboxId)
-    if (!row || row.ownerSub !== user || row.state !== 'paused' || !row.cubeSandboxId) throw new TaskBusy()
-    if ('id' in target) {
-      if (target.id !== row.cubeSandboxId) throw new TaskBusy()
-    } else {
-      const { pause } = target
-      if (pause.cubeSandboxId !== row.cubeSandboxId || pause.leaseEpoch !== row.leaseEpoch || pause.pausedAt !== row.pausedAt) return null
-      const timing = await this.effectiveTiming(user, row)
-      if (!pauseExpired(row, this.clock(), timing.pauseRetentionMs)) return null
-    }
-    const manifest = await this.storage.getJson<UserManifest>(userManifestKey(user, sandboxId))
-    if (!manifest || manifest.user !== user || !matchesInstance(manifest, sandboxId, row.cubeSandboxId)) throw new TaskBusy()
-    const current = await this.sandboxes.claim(sandboxId, owner.holder, undefined, { bumpEpoch: false, ownerSub: user })
-    if (current.state !== 'paused' || current.cubeSandboxId !== row.cubeSandboxId || this.pins.has(sandboxId)) throw new TaskBusy()
-    if ('pause' in target && (current.leaseEpoch !== row.leaseEpoch || current.pausedAt !== row.pausedAt ||
-        !current.backupEnabled || current.lastSnapshotId !== row.lastSnapshotId)) throw new TaskBusy()
-    await owner.check()
-    await this.runtime.discardPaused(sandboxId, manifest, true, user)
-    await this.sandboxes.update(sandboxId, current.leaseEpoch, { state: 'terminated' })
-    await this.sandboxes.release(sandboxId, current.leaseEpoch, 'destroyed')
-    await this.invalidateRoute(sandboxId)
-    await this.notify('onStopped', { user, sandboxId, reason: 'expired', at: this.clock(), runtimeSec: 0 })
-    return manifest
+    return this.sleeper.discardDetachedLocked(user, sandboxId, target, owner)
   }
 
   // ---- Background Governance Loop Delegation ----
