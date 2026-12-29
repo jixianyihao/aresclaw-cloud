@@ -32,9 +32,7 @@ const selectSandboxes = `
 const usageRows = `
   SELECT owner_sub, 1 AS boxes, session_count, artifact_count, s3_bytes, sessions_s3_bytes, artifacts_s3_bytes FROM sandboxes
   UNION ALL
-  SELECT owner_sub, 0, session_count, artifact_count, s3_bytes, sessions_s3_bytes, artifacts_s3_bytes FROM ac_retained_archives
-  UNION ALL
-  SELECT record_key, 0, 0, artifact_count, 0, 0, artifacts_s3_bytes FROM ac_migration_archive WHERE source='account'`
+  SELECT owner_sub, 0, session_count, artifact_count, s3_bytes, sessions_s3_bytes, artifacts_s3_bytes FROM ac_retained_archives`
 
 export class SandboxCatalog {
   constructor(

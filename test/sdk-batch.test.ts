@@ -335,16 +335,14 @@ it('waits for a crashed pre-dispatch reservation to expire before retrying a bat
   assert.deepEqual(await db.rows('SELECT * FROM sandbox_runs WHERE ended_at IS NULL'), [])
 })
 
-it('continues a pre-upgrade queued turn without creating a new DSH session', async t => {
-  const { db, stats, tasks, worker, idle, result } = await fixture(t)
-  const input = parseInput({ prompt: 'continue', session_id: 'existing' }, true, false)
+it('continues a queued turn in the target sandbox without creating a new DSH session', async t => {
+  const { stats, tasks, worker, idle, result } = await fixture(t)
+  const input = parseInput({ prompt: 'continue', session_id: 'existing', sandbox_id: 'sb-original' }, true, false)
   const row = await tasks.enqueue('client:alice', 'previous', input)
-  await db.rows('UPDATE ac_runs SET payload=? WHERE id=?',
-    JSON.stringify({ ...input, workspaceId: 'ws-original' }), row.id)
   idle.resolve()
   await worker.tick()
   assert.equal((await result(row.id)).state, 'succeeded')
-  assert.deepEqual(stats.prompted, [['cube-ws-original', 'existing']])
+  assert.deepEqual(stats.prompted, [['cube-sb-original', 'existing']])
   assert.deepEqual(stats.createdIn, [])
 })
 

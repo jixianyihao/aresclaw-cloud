@@ -186,26 +186,22 @@ it('concurrent SDK submissions and plan scans are idempotent, scoped and cancell
     await tasks.change(owner, repeat.id, 'delete')
   }))
 
-it('reuses pre-upgrade tickets and dispatches historical schedules to the original sandbox', () =>
+it('reuses idempotency tickets and dispatches schedules to the original sandbox', () =>
   testDb(async db => {
     const owner = randomUUID()
     const tasks = new Tasks(db)
-    const target = { ...input, mode: 'personal' as const, sessionId: 'prior-turn', sandboxId: 'ws-prior' }
-    const { sandboxId, ...rest } = target
-    const legacy = { workspaceId: sandboxId, ...rest }
+    const target = { ...input, mode: 'personal' as const, sessionId: 'prior-turn', sandboxId: 'sb-prior' }
     const run = await tasks.enqueue(owner, 'old-run', target)
-    await db.rows('UPDATE ac_runs SET payload=? WHERE id=?', JSON.stringify(legacy), run.id)
     const retry = await tasks.enqueue(owner, 'old-run', target)
     assert.equal(retry.id, run.id)
-    assert.equal(runView(retry).sandbox_id, sandboxId)
-    await assert.rejects(tasks.enqueue(owner, 'old-run', { ...target, sandboxId: 'ws-other' }), { status: 409 })
+    assert.equal(runView(retry).sandbox_id, target.sandboxId)
+    await assert.rejects(tasks.enqueue(owner, 'old-run', { ...target, sandboxId: 'sb-other' }), { status: 409 })
 
     const timing = { at: new Date(0).toISOString(), timezone: 'UTC' }
     const plan = await tasks.plan(owner, 'old-plan', { ...target, ...timing })
-    await db.rows('UPDATE ac_schedules SET payload=? WHERE id=?', JSON.stringify({ ...legacy, ...timing }), plan.id)
     const retried = await tasks.plan(owner, 'old-plan', { ...target, ...timing })
     assert.equal(retried.id, plan.id)
-    assert.equal(scheduleView(retried).sandbox_id, sandboxId)
+    assert.equal(scheduleView(retried).sandbox_id, target.sandboxId)
     await tasks.fireDue()
     const [dispatched] = await db.rows<Run>('SELECT * FROM ac_runs WHERE schedule_id=?', plan.id)
     assert.deepEqual(JSON.parse(dispatched!.payload), target)

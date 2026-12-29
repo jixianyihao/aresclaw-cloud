@@ -159,21 +159,12 @@ async function fixture(t: TestContext, seeded = true) {
   return {processPool,db,keys,store,state,user,id:cubeId,manifest,env,cfg,storage,key}
 }
 
-it('resumes an existing pause with a v1 manifest and sealed binding, then writes the two current IDs', async t => {
-  const { processPool, db, store, state, user, id: cubeId, manifest, key, storage } = await fixture(t)
-  const oldId = createHash('sha256').update(cubeId).digest('hex').slice(0, 12)
+it('resumes a paused sandbox with matching manifest and sealed binding across gateway restart', async t => {
+  const { processPool, store, state, user, id: cubeId, manifest } = await fixture(t)
   const record = await store.load(user, manifest)
   assert.ok(record)
-  const { id, ...payload } = record
-  assert.equal(id, cubeId)
-  const sealed = key.seal(JSON.stringify(payload), JSON.stringify(['cube-pause-v1', user, oldId, 1]))
-  await db.rows('UPDATE ac_paused_sandboxes SET sealed=? WHERE sandbox_id=?', sealed, user)
-  await db.rows('UPDATE ac_sandbox_keys SET envd_token=? WHERE cube_sandbox_id=?',
-    key.seal('fixture-envd', 'envd:' + oldId), cubeId)
-  const legacy = { ...manifest, sandboxId: oldId }
-  delete legacy.cubeSandboxId
-  await storage.putJson(userManifestKey(user), legacy)
-  await assert.rejects(store.load(user, { ...legacy, sandboxId: '000000000000' }), /mismatch/)
+  assert.equal(record.id, cubeId)
+  await assert.rejects(store.load(user, { ...manifest, cubeSandboxId: 'wrong-cube' }), /mismatch/)
   const first = processPool()
   assert.equal((await first.wake(user)).handle.id, cubeId)
   const saved = await first.sleep(user)

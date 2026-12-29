@@ -205,14 +205,6 @@ export class Sandboxes {
           s3_bytes,session_count,sessions_s3_bytes,artifact_count,artifacts_s3_bytes
         FROM sandboxes WHERE sandbox_id=? AND (repo_initialized OR last_snapshot_id IS NOT NULL OR last_sync_revision>0
           OR s3_bytes+sessions_s3_bytes+artifacts_s3_bytes>0 OR session_count+artifact_count>0)`, sandboxId)
-      // Retain the original usage and audit trail without keeping a live foreign key.
-      const payload = this.db.dialect === 'pg' ? 'row_to_json(r)::text' : `json_object(
-        'run_id',run_id,'sandbox_id',sandbox_id,'cube_sandbox_id',cube_sandbox_id,'lease_epoch',lease_epoch,
-        'principal_type',principal_type,'principal_id',principal_id,'pool_label',pool_label,'cpu_mcpu',cpu_mcpu,
-        'mem_mb',mem_mb,'started_at',started_at,'ended_at',ended_at,'end_reason',end_reason,
-        'expires_ms',expires_ms,'request_id',request_id,'worker_id',worker_id)`
-      await rows(`INSERT INTO ac_migration_archive(source,record_key,payload)
-        SELECT 'deleted-sandbox-run',run_id,${payload} FROM sandbox_runs r WHERE sandbox_id=?`, sandboxId)
       await rows('DELETE FROM sandbox_runs WHERE sandbox_id=? AND ended_at IS NOT NULL', sandboxId)
       await rows('DELETE FROM ac_environments WHERE account=?', sandboxId)
       await rows('DELETE FROM sandboxes WHERE sandbox_id=? AND owner_sub=?', sandboxId, ownerSub)

@@ -17,7 +17,7 @@ export interface UpstreamProviderConfig {
 
 export interface ModelProxyOptions {
   /** Only the independent CubeSandbox relay resolves credentials from shared state. */
-  cubeKeys?: Pick<SandboxKeys, 'getActive' | 'getLegacyTokenKey'>
+  cubeKeys?: Pick<SandboxKeys, 'getActive'>
   /** Legacy single-provider mode (used when `providers` is omitted). */
   upstreamBaseUrl?: string
   upstreamApiKey?: string
@@ -25,9 +25,9 @@ export interface ModelProxyOptions {
   providers?: Record<string, UpstreamProviderConfig>
 }
 
-function cubeToken(user: string, sandboxId: string, secret: string, legacy = false): string {
+function cubeToken(user: string, sandboxId: string, secret: string): string {
   const digest = createHmac('sha256', secret).update(JSON.stringify(['ac-model-v1', user, sandboxId])).digest('hex').slice(0, 48)
-  return (legacy ? 'ac_mp_' : 'ac_mp_v2_') + sandboxId + '_' + digest
+  return 'ac_mp_v2_' + sandboxId + '_' + digest
 }
 
 /**
@@ -90,12 +90,11 @@ export class ModelProxy {
     if (!presented) return false
     const presentedBuf = Buffer.from(presented, 'utf8')
     if (this.cubeKeys) {
-      const current = /^ac_mp_v2_([\w-]+)_[a-f0-9]{48}$/.exec(presented)?.[1]
-      const id = current ?? /^ac_mp_([a-f0-9]{12})_[a-f0-9]{48}$/.exec(presented)?.[1]
+      const id = /^ac_mp_v2_([\w-]+)_[a-f0-9]{48}$/.exec(presented)?.[1]
       if (!id) return false
-      const key = current ? await this.cubeKeys.getActive(id) : await this.cubeKeys.getLegacyTokenKey(id)
+      const key = await this.cubeKeys.getActive(id)
       if (!key?.envd_token || key.provider !== 'cubesandbox' || !key.cube_sandbox_id) return false
-      return timingSafeEqual(presentedBuf, Buffer.from(cubeToken(key.account, id, key.envd_token, !current)))
+      return timingSafeEqual(presentedBuf, Buffer.from(cubeToken(key.account, id, key.envd_token)))
     }
     for (const binding of this.tokens.values()) {
       if (presentedBuf.byteLength === binding.tokenBuf.byteLength && timingSafeEqual(presentedBuf, binding.tokenBuf)) {

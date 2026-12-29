@@ -1,4 +1,3 @@
-import { matchesInstance } from './instance-compat.js'
 import { TaskBusy, hasNativeWork, nextAlarm, type NativePolicy } from '../agent/native.js'
 import type { Ownership } from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
@@ -277,7 +276,9 @@ export class SandboxSleepCoordinator {
       if (!pauseExpired(row, this.deps.clock(), timing.pauseRetentionMs)) return null
     }
     const manifest = await this.deps.storage.getJson<UserManifest>(manifestKeyOf(user, sandboxId))
-    if (!manifest || manifest.user !== user || !matchesInstance(manifest, sandboxId, row.cubeSandboxId)) throw new TaskBusy()
+    if (!manifest || manifest.user !== user || manifest.sandboxId !== sandboxId || manifest.cubeSandboxId !== row.cubeSandboxId) {
+      throw new TaskBusy()
+    }
     const current = await sandboxes.claim(sandboxId, owner.holder, undefined, { bumpEpoch: false, ownerSub: user })
     if (current.state !== 'paused' || current.cubeSandboxId !== row.cubeSandboxId || await this.deps.isPinned(sandboxId)) throw new TaskBusy()
     if ('pause' in target && (current.leaseEpoch !== row.leaseEpoch || current.pausedAt !== row.pausedAt ||

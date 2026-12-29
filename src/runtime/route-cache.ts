@@ -1,4 +1,3 @@
-import { openInstanceSecret } from './instance-compat.js'
 import { hash } from 'node:crypto'
 import type { Sandboxes } from '../agent/sandboxes.js'
 import type { SecretBox } from '../auth/seal.js'
@@ -47,7 +46,7 @@ export class SandboxRouteCoordinator {
   openCookie(value: string | null, sandboxId: string, cubeSandboxId: string): string | undefined {
     if (!value || !this.deps.sealBox) return undefined
     try {
-      return openInstanceSecret(this.deps.sealBox, value, cubeSandboxId, id => 'dsh:' + sandboxId + ':' + id)
+      return this.deps.sealBox.open(value, 'dsh:' + sandboxId + ':' + cubeSandboxId)
     } catch {
       // Expired or unavailable login state is recovered by the DSH handshake.
       return undefined

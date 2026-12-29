@@ -67,7 +67,6 @@ export interface AppConfig {
   webAssets?: string
   accountsFile?: string
   accountsEnv?: string
-  legacyAccountsDir?: string
   allowDevAccounts: boolean
   autoLoginUser?: string
   upstreamModelBaseUrl?: string
@@ -224,7 +223,6 @@ export function loadConfig(): AppConfig {
     publicDir: path.join(PACKAGE_ROOT, 'public'),
     accountsFile: process.env.ARES_ACCOUNTS_FILE || undefined,
     accountsEnv: process.env.ARES_ACCOUNTS || undefined,
-    legacyAccountsDir: process.env.ARES_LEGACY_ACCOUNTS_DIR || undefined,
     allowDevAccounts: mode === 'local' && process.env.ARES_DISABLE_DEV_ACCOUNTS !== '1',
     autoLoginUser: process.env.ARES_AUTO_LOGIN_USER?.trim() || undefined,
     upstreamModelBaseUrl: cube?.pluginMode ? undefined : process.env.DEEPSEEK_BASE_URL || (process.env.DEEPSEEK_API_KEY ? 'https://api.deepseek.com/anthropic' : undefined),

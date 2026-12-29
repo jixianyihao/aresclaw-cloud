@@ -302,7 +302,7 @@ test('single-file export binds sandbox, owner, canonical home path and full snap
   const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
     db.prepare(sql).all(...args) as T[]
   const dump = (account: string) =>
-    dumpSandboxFile(rows, account, '/home/user/workspace/report.md', new PassThrough(), { DUMP_WORKSPACE: 'alice' })
+    dumpSandboxFile(rows, account, '/home/user/workspace/report.md', new PassThrough(), { DUMP_SANDBOX_ID: 'alice' })
   assert.equal(filePath('/home/user/.dsh/profiles/p.txt'), '/home/user/.dsh-cloud/profiles/p.txt')
   assert.equal(filePath('/home/user/workspace/文件.txt'), '/workspace/project/文件.txt')
   for (const invalid of ['/home/user/', '/home/user/.ssh/id', '/home/user/.dsh/../file',

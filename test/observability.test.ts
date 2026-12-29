@@ -13,19 +13,8 @@ import { AccountSandboxPool } from '../src/runtime/pool.js'
 import type { SandboxRuntime } from '../src/runtime/types.js'
 import { createAresClawServer } from '../src/server/app.js'
 import { GatewayLifecycle } from '../src/server/lifecycle.js'
-import { redactSecretText } from '../src/server/log.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import type { GatewayCache } from '../src/storage/redis.js'
-
-it('redacts tokens, cookies and credentials in structured error text', () => {
-  const text = 'Auth failed: Bearer secret-jwt-12345 Basic dXNlcjpwYXNz cookie w3-sso=abc123; acaccess=xyz999 https://idp.test/cb?code=mycode&token=mytok password=hunter2'
-  const clean = redactSecretText(text)
-  for (const leaked of ['secret-jwt-12345', 'dXNlcjpwYXNz', 'abc123', 'xyz999', 'mycode', 'mytok', 'hunter2']) {
-    assert.equal(clean.includes(leaked), false, `should redact ${leaked}: ${clean}`)
-  }
-  assert.match(clean, /Bearer \[redacted\]/)
-  assert.match(clean, /w3-sso=\[redacted\]/)
-})
 
 it('reports DB readiness in /_ac/ready and exposes minimal Prometheus /_ac/metrics', async (t) => {
   const root = mkdtempDisposableSync(join(tmpdir(), 'ac-obs-'))

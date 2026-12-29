@@ -25,7 +25,7 @@ export async function dumpSandboxFile(
   env: NodeJS.ProcessEnv = process.env,
   sandboxId = account,
 ) {
-  const authorized = env.DUMP_SANDBOX_ID ?? env.DUMP_WORKSPACE
+  const authorized = env.DUMP_SANDBOX_ID
   if (!validUsername(account) || !validSandboxId(sandboxId) || sandboxId !== authorized) {
     throw Error('Unauthorized sandbox')
   }

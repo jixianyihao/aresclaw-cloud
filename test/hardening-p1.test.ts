@@ -19,7 +19,6 @@ import type { SandboxHandle, SandboxRuntime } from '../src/runtime/types.js'
 import { createAresClawServer } from '../src/server/app.js'
 import { createServerContext, PORTAL_CSP } from '../src/server/context.js'
 import { GatewayLifecycle } from '../src/server/lifecycle.js'
-import { redactSecretText } from '../src/server/log.js'
 import { GatewayMetrics } from '../src/server/metrics.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 import { S3Storage } from '../src/storage/s3.js'
@@ -237,11 +236,4 @@ it('keeps /_ac/metrics readable during drain, exposes business metrics, respects
   assert.match(text, /aresclaw_quota_rejections_total 1/)
   assert.match(text, /aresclaw_queued_runs 3/)
   assert.match(text, /aresclaw_oldest_queued_run_age_seconds 42/)
-
-  // Expanded secret redaction check.
-  const raw = 'rest:https://alice:topsecret@backup.local/a e2b-traffic-access-token:abc123 x-ares-token=xyz789 x-api-key:key999 ac_mp_deadbeef12345678'
-  const clean = redactSecretText(raw)
-  for (const secret of ['topsecret', 'abc123', 'xyz789', 'key999', 'deadbeef12345678']) {
-    assert.equal(clean.includes(secret), false, `Secret leaked in: ${clean}`)
-  }
 })

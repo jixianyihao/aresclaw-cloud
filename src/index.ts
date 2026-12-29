@@ -36,9 +36,6 @@ function buildAccountStore(config: AppConfig): AccountStore {
   if (config.accountsEnv) {
     return AccountStore.fromEnvString(config.accountsEnv)
   }
-  if (config.legacyAccountsDir) {
-    return AccountStore.fromLegacySha256Dir(config.legacyAccountsDir)
-  }
   if (config.allowDevAccounts) {
     const store = new AccountStore()
     const devPass1 = process.env.ARES_DEV_PASS_DEMO1 || 'dev-demo1'
@@ -80,9 +77,6 @@ async function main(): Promise<void> {
   const box = stateKey ? new SecretBox(stateKey) : undefined
   if (config.cube?.pluginMode && process.env.ARES_DATABASE_URL && !box) {
     throw Error('ARES_STATE_KEY is required for a persistent plugin gateway')
-  }
-  if (process.env.ARES_DATABASE_URL && stateKey) {
-    await sessions.restorePasswords(database, accounts, stateKey, Boolean(oauth || config.autoLoginUser))
   }
   if (process.env.ARES_DATABASE_URL || cache) {
     sessions.enableSharedState({ db: process.env.ARES_DATABASE_URL ? database : undefined, cache })

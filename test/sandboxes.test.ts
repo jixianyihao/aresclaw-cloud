@@ -100,12 +100,10 @@ it('allows deletion only after a never-bound startup reservation expires', () =>
     await db.rows('UPDATE sandbox_runs SET expires_ms=1 WHERE sandbox_id=?', sandboxId)
     await b.deleteSandbox(account, sandboxId)
     await assert.rejects(run.bind('late'), { statusCode: 409 })
-    const archived = await db.rows("SELECT payload FROM ac_migration_archive WHERE source='deleted-sandbox-run'")
-    const saved = archived.map(r => JSON.parse(String(r.payload))).find(r => r.sandbox_id === sandboxId)
-    assert.equal(saved?.end_reason, 'reservation-expired')
+    assert.equal(await a.get(sandboxId), null)
   }))
 
-it('archives completed runs on delete and refuses to remove live reservations', () =>
+it('deletes completed runs on delete and refuses to remove live reservations', () =>
   fixture(async (db, a, b) => {
     const account = randomUUID()
     const profile = { ...BUILTIN_PROFILES.developer!, cubeTemplateId: 'dev' }
@@ -123,8 +121,6 @@ it('archives completed runs on delete and refuses to remove live reservations', 
     await assert.rejects(b.deleteSandbox('other', sandboxId), { statusCode: 409 })
     await b.deleteSandbox(account, sandboxId)
     assert.equal(await a.get(sandboxId), null)
-    const archived = await db.rows("SELECT payload FROM ac_migration_archive WHERE source='deleted-sandbox-run'")
-    assert.ok(archived.some(x => JSON.parse(String(x.payload)).cube_sandbox_id === id))
     const stale = await new Environments(db, 60_000).acquire(sandboxId)
     await assert.rejects(a.claim(sandboxId, stale.holder, undefined, { ownerSub: account }), { statusCode: 409 })
     await stale.release()

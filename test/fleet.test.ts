@@ -18,6 +18,7 @@ import { Sandboxes } from '../src/agent/sandboxes.js'
 import { AccountStore } from '../src/auth/accounts.js'
 import { SecretBox } from '../src/auth/seal.js'
 import { SessionStore } from '../src/auth/sessions.js'
+import { WebOAuth } from '../src/auth/web-oauth.js'
 import { loadConfig } from '../src/config.js'
 import { CubeSandboxRuntime } from '../src/runtime/cubesandbox.js'
 import { AccountSandboxPool } from '../src/runtime/pool.js'
@@ -191,10 +192,17 @@ async function setup(t: TestContext) {
   }
   const nowRef = { now: Date.now() }
 
+  const oauth = WebOAuth.fromEnvironment(origin.origin, accounts, {
+    ARES_WEB_OAUTH_ISSUER: 'https://idp.example.test',
+    ARES_WEB_OAUTH_CLIENT_ID: 'ac-fleet',
+    ARES_WEB_OAUTH_CLIENT_SECRET: 'fleet-secret',
+    ARES_WEB_OAUTH_USER_CLAIM: 'sub',
+    ARES_STATE_KEY: key,
+  })!
+
   async function replica() {
-    const sessions = new SessionStore({ ttlMs: 60000, cookieSecure: true })
-    await sessions.restorePasswords(db, accounts, key)
-    sessions.enableSharedState({ db, cache })
+    const sessions = new SessionStore({ ttlMs: 60000, cookieSecure: true, db, cache })
+    sessions.useWebOAuth(oauth)
     const lifecycle = new GatewayLifecycle()
     const runtime = new CubeSandboxRuntime(config.cube, 180_000, config.guestDir, undefined, keys, resumeStore)
     let failure: string | undefined
@@ -223,7 +231,7 @@ async function setup(t: TestContext) {
     const agent = new AgentApi(clients, new Tasks(db), new Files(storage), {
       pool, sandboxes, db, cache, sandbox() { throw Error('status must not open a VM') },
     })
-    const server = createAresClawServer({ config, accounts, pool, storage, sessions, lifecycle, agent })
+    const server = createAresClawServer({ config, accounts, oauth, pool, storage, sessions, lifecycle, agent })
     const address = await listen(t, server)
     return {
       lifecycle, sessions, server, pool, runtime, address,
@@ -237,8 +245,13 @@ async function setup(t: TestContext) {
   const replicaB = await replica()
   const replicaC = await replica()
   const login = async (user: string) => {
-    const session = await replicaA.sessions.createPassword(user)
-    return replicaA.sessions.cookieName + '=' + session.token
+    const session = replicaA.sessions.create(user)
+    const grant = (oauth as unknown as { grant: (u: string, c: Record<string, unknown>) => unknown }).grant(user, {
+      sub: user, nonce: 'n-' + user, access: 'sso-' + user, refresh: 'ref-' + user,
+      expires: Date.now() + 3_600_000, revision: 0,
+    })
+    session.oauth = grant as never
+    return replicaA.sessions.buildSetCookie(session.token).split(';')[0]!
   }
   const cookie = await login('alice')
   const sendTo = (target: { url: string }, path: string, init: RequestInit = {}) => fetch(target.url + path, {
@@ -291,23 +304,6 @@ it('sweeps expired commands left by a previous gateway without deleting fresh re
   assert.deepEqual((await db.rows('SELECT job_id FROM ac_sandbox_jobs')).map(r => r.job_id), ['fresh'])
 })
 
-it('reuses an existing DSH login after migration and ignores cached routes with obsolete IDs', async t => {
-  const { db, cache, sandboxId, cubeId, replicaB, sendTo, calls, cubeApiCalls } = await setup(t)
-  const box = new SecretBox(key)
-  const fingerprint = createHash('sha256').update(cubeId).digest('hex').slice(0, 12)
-  await db.rows('UPDATE sandboxes SET dsh_cookie_enc=? WHERE sandbox_id=?',
-    box.seal('dsh=prior', 'dsh:' + sandboxId + ':' + fingerprint), sandboxId)
-  const oldRoute = { user: 'alice', id: fingerprint, serviceUrl: replicaB.url, launchPath: '/?token=stale' }
-  cache.routes.set(sandboxId, box.seal(JSON.stringify(oldRoute), 'route:' + sandboxId))
-  const response = await sendTo(replicaB, '/api/ping')
-  assert.equal(response.status, 200)
-  assert.equal(calls.length, 1)
-  const request = JSON.parse(calls[0]!)
-  assert.equal(request.cookie, 'dsh=prior')
-  assert.equal(request.cubeId, cubeId)
-  assert.deepEqual(cubeApiCalls, [])
-})
-
 it('routes authenticated HTTP directly from any replica to CubeProxy with zero hops, zero connect() and zero owner lease', async t => {
   const { login, replicaA, replicaB, replicaC, sendTo, calls, cubeApiCalls, cubeId, cache } = await setup(t)
   const payload = JSON.stringify({ text: '完整对话', account: 'bob' })
@@ -326,9 +322,10 @@ it('routes authenticated HTTP directly from any replica to CubeProxy with zero h
   assert.equal((await sendTo(replicaB, '/_ac/api/activity', { method: 'POST' })).status, 204)
   assert.equal((await sendTo(replicaB, path, { headers: { cookie: await login('bob') } })).status, 503)
   assert.equal((await sendTo(replicaB, path, { headers: { origin: 'https://bad.example.test' } })).status, 403)
-  assert.equal(calls.length, 3)
-  assert.deepEqual(JSON.parse(calls[0]!), {
-    url: path, body: payload, cookie: 'dsh=owner', cubeId, port: '3081', traffic: 'cube-traffic-secret',
+  const proxied = calls.filter(c => c !== 'dsh-auth')
+  assert.equal(proxied.length, 3)
+  assert.deepEqual(JSON.parse(proxied[0]!), {
+    url: path, body: payload, cookie: 'dsh=shared-cookie', cubeId, port: '3081', traffic: 'cube-traffic-secret',
   })
 })
 
@@ -351,7 +348,7 @@ it('survives sudden SIGKILL-like pod crash with immediate zero-503 failover for 
   t.after(() => socket.destroy())
   socket.write('hello-after-crash')
   assert.equal((await once(socket, 'data'))[0].toString(), 'hello-after-crash')
-  assert.ok(calls.includes(`ws:dsh=owner:${cubeId}:3081`))
+  assert.ok(calls.includes(`ws:dsh=shared-cookie:${cubeId}:3081`))
   assert.equal(cubeApiCalls.length, 0)
 })
 
@@ -610,7 +607,7 @@ it('drains open WebSockets with restart code 1012 while separating readiness and
   t.after(() => socket.destroy())
   socket.write('ping')
   assert.equal((await once(socket, 'data'))[0].toString(), 'ping')
-  assert.ok(calls.includes(`ws:dsh=owner:${cubeId}:3081`))
+  assert.ok(calls.includes(`ws:dsh=shared-cookie:${cubeId}:3081`))
   const closed = once(socket, 'data')
   const draining = replicaB.lifecycle.drain(500)
   assert.deepEqual((await closed)[0], Buffer.from([0x88, 2, 3, 0xf4]))
@@ -632,7 +629,7 @@ it('observes turn completion directly at the serving replica while forwarding th
   let received = head.toString()
   while (!received.includes('turn/end')) received += (await once(socket, 'data'))[0].toString()
   assert.match(received, /turn\/start/)
-  assert.deepEqual(calls, [`ws:dsh=owner:${cubeId}:3081`, 'complete:alice'])
+  assert.deepEqual(calls.filter(c => c !== 'dsh-auth'), [`ws:dsh=shared-cookie:${cubeId}:3081`, 'complete:alice'])
 })
 
 it('only accepts matching live DSH turn events across frame and TCP boundaries', () => {

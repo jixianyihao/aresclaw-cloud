@@ -1,4 +1,3 @@
-import { matchesInstance } from './instance-compat.js'
 import { hash } from 'node:crypto'
 import type { GatewayCache } from '../storage/redis.js'
 import { TaskBusy, hasNativeWork, type NativePolicy } from '../agent/native.js'
@@ -488,7 +487,8 @@ export class AccountSandboxPool {
         lastSyncReason: shared.lastSyncReason ?? (manifest?.user === user ? manifest.reason : null),
       }
     }
-    if (shared.state === 'paused' && manifest && manifest.user === user && shared.id && matchesInstance(manifest, sandboxId, shared.id)) {
+    if (shared.state === 'paused' && manifest && manifest.user === user && shared.id &&
+        manifest.sandboxId === sandboxId && manifest.cubeSandboxId === shared.id) {
       return { ...shared, lastSyncedAt: manifest.updatedAt, lastSyncReason: manifest.reason }
     }
     if (this.sandboxes && shared.state === 'paused') return this.getStatus(sandboxId)

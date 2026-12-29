@@ -25,11 +25,8 @@ export type Input = {
 }
 export type Plan = Input & { cron?: string; timezone: string; at?: string }
 
-// Historical runs and schedules remain immutable. Normalize the old JSON key only when reading storage.
 export function readPayload<T extends Input = Input>(payload: string): T {
-  const { workspaceId, ...input } = JSON.parse(payload) as T & { workspaceId?: string }
-  if (workspaceId !== undefined) input.sandboxId ??= workspaceId
-  return input as T
+  return JSON.parse(payload) as T
 }
 
 export type Run = {
@@ -298,7 +295,7 @@ export class Tasks {
       `SELECT id, created_ms, output${cast}->>'artifacts' AS artifacts
        FROM ac_runs WHERE owner=? AND session_id=? AND state='succeeded' AND output IS NOT NULL
          AND payload${cast}->>'mode'='personal'
-         AND COALESCE(payload${cast}->>'sandboxId', payload${cast}->>'workspaceId', ?)=?
+         AND COALESCE(payload${cast}->>'sandboxId', ?)=?
        ORDER BY created_ms DESC, id DESC`,
       owner, ref.session_id, account, ref.sandbox_id,
     )

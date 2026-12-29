@@ -132,7 +132,7 @@ export async function authRoutes(app: FastifyInstance, ctx: ServerContext): Prom
     }
     sessions.clearFailures(ip)
     const oldToken = sessions.readCookie(req.raw)
-    const session = await sessions.createPassword(user, oldToken)
+    const session = sessions.create(user, oldToken)
     return reply
       .code(303)
       .header('set-cookie', sessions.buildSetCookie(session.token))

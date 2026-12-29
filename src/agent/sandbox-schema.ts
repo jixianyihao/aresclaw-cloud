@@ -1,5 +1,4 @@
 import type { Database } from './db.js'
-import { prepareSqliteSandboxes, mergeSqliteMetrics } from './sqlite-sandboxes.js'
 
 const usageColumns = [
   'file_count INTEGER NOT NULL DEFAULT 0',
@@ -20,15 +19,6 @@ const usageColumns = [
   'cpu_mcpu INTEGER NOT NULL DEFAULT 1000 CHECK (cpu_mcpu > 0)',
   'mem_mb INTEGER NOT NULL DEFAULT 2048 CHECK (mem_mb > 0)',
 ]
-
-const archiveSchema = `CREATE TABLE IF NOT EXISTS ac_migration_archive (
-    source TEXT NOT NULL,
-    record_key TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    artifact_count INTEGER NOT NULL DEFAULT 0,
-    artifacts_s3_bytes BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (source, record_key)
-)`
 
 // Standalone gateways also initialize empty development databases without deploy/ assets.
 export const sandboxSchema = `
@@ -114,17 +104,7 @@ CREATE TABLE IF NOT EXISTS tenant_quotas (
 `
 
 export async function ensureSandboxSchema(db: Database): Promise<void> {
-  await db.write('aresclaw.schema', rows => installSandboxSchema(rows, db.dialect))
-}
-
-export async function installSandboxSchema(rows: Database['rows'], dialect: Database['dialect']) {
-  if (dialect === 'pg') {
-    const legacy = await rows(`SELECT 1 WHERE to_regclass('workspaces') IS NOT NULL
-      OR to_regclass('user_sandboxes') IS NOT NULL OR to_regclass('user_projects') IS NOT NULL`)
-    if (legacy.length) throw Error('Existing sandbox database requires the numbered migrations before gateway startup')
-  }
-  await rows(archiveSchema)
-  if (dialect === 'sqlite') await prepareSqliteSandboxes(rows, usageColumns)
-  for (const statement of sandboxSchema.trim().split(';')) if (statement.trim()) await rows(statement)
-  if (dialect === 'sqlite') await mergeSqliteMetrics(rows)
+  await db.write('aresclaw.schema', async (rows) => {
+    for (const statement of sandboxSchema.trim().split(';')) if (statement.trim()) await rows(statement)
+  })
 }

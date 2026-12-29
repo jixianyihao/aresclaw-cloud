@@ -46,7 +46,7 @@ async function fixture(t: TestContext) {
     )
     return { ...entry, run_id, created_at }
   }
-  const first = await save('first', { workspaceId: a.sandbox_id }) // Pre-upgrade payload
+  const first = await save('first', { sandboxId: a.sandbox_id })
   const second = await save('second', { sandboxId: a.sandbox_id })
   const otherBox = await save('sandbox B', { sandboxId: b.sandbox_id })
   const home = await save('default', {})

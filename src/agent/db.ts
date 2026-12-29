@@ -1,5 +1,3 @@
-import { legacyFingerprint, openInstanceSecret } from '../runtime/instance-compat.js'
-import { upgradeBindings, keySchema } from './instance-bindings.js'
 import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -63,7 +61,13 @@ const schema = [
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, ticket TEXT NOT NULL, payload TEXT NOT NULL,
     state TEXT NOT NULL, next_ms BIGINT, created_ms BIGINT NOT NULL, UNIQUE(owner,ticket))`,
   `CREATE INDEX IF NOT EXISTS ac_next_schedule ON ac_schedules (state,next_ms)`,
-  ...keySchema,
+  `CREATE TABLE IF NOT EXISTS ac_sandbox_keys (
+    cube_sandbox_id TEXT PRIMARY KEY NOT NULL, sandbox_id TEXT NOT NULL, account TEXT NOT NULL,
+    provider TEXT NOT NULL, envd_token TEXT NOT NULL,
+    created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL, revoked_ms BIGINT)`,
+  `CREATE INDEX IF NOT EXISTS ac_sandbox_keys_account ON ac_sandbox_keys (account,created_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_paused_sandboxes (
+    sandbox_id TEXT PRIMARY KEY, cube_sandbox_id TEXT NOT NULL UNIQUE, revision BIGINT NOT NULL, sealed TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS ac_sandbox_jobs (
     job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, account TEXT NOT NULL,
     state TEXT NOT NULL, result_json TEXT, error TEXT, expires_ms BIGINT NOT NULL)`,
@@ -113,7 +117,6 @@ export async function openDatabase(dir: string, url?: string): Promise<Database>
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const path = join(realpathSync.native(dir), 'agent.db')
     const sqlite = new DatabaseSync(path)
-    sqlite.function('legacy_fingerprint', { deterministic: true }, id => legacyFingerprint(String(id)))
     sqlite.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
     const rows = async <T extends Row>(sql: string, ...args: Param[]) => {
       const q = sql.replaceAll('db_now_ms()', "CAST(unixepoch('subsec')*1000 AS INTEGER)")
@@ -144,7 +147,6 @@ export async function openDatabase(dir: string, url?: string): Promise<Database>
     // CREATE TABLE IF NOT EXISTS alone can race on a fresh PostgreSQL database.
     await db.write('aresclaw.schema', async rows => {
       for (const statement of schema) await rows(statement)
-      await upgradeBindings(rows, db.dialect)
     })
     return db
   } catch (error) {
@@ -373,23 +375,13 @@ export class SandboxKeys {
     )
   }
 
-  // Only an already-provisioned model proxy token can require the old prefix.
-  async getLegacyTokenKey(prefix: string): Promise<SandboxKeyRecord | null> {
-    const digest = this.db.dialect === 'pg'
-      ? "left(encode(sha256(convert_to(cube_sandbox_id,'UTF8')),'hex'),12)"
-      : 'legacy_fingerprint(cube_sandbox_id)'
-    const keys = await this.db.rows<{cube_sandbox_id: string}>(
-      `SELECT cube_sandbox_id FROM ac_sandbox_keys WHERE revoked_ms IS NULL AND ${digest}=? LIMIT 2`, prefix)
-    return keys.length === 1 ? this.getActive(keys[0]!.cube_sandbox_id) : null
-  }
-
   async getActive(cubeSandboxId: string): Promise<SandboxKeyRecord | null> {
     const [row] = await this.db.rows<SandboxKeyRecord>(
       'SELECT * FROM ac_sandbox_keys WHERE cube_sandbox_id=? AND revoked_ms IS NULL',
       cubeSandboxId,
     )
     if (!row) return null
-    if (this.box) row.envd_token = openInstanceSecret(this.box, row.envd_token, cubeSandboxId, id => 'envd:' + id)
+    if (this.box) row.envd_token = this.box.open(row.envd_token, 'envd:' + cubeSandboxId)
     else if (row.envd_token.startsWith('v1:')) throw new Error('Missing ARES_STATE_KEY')
     return row
   }

@@ -1,11 +1,13 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { parseCookie, stringifySetCookie } from 'cookie'
 import type { Database } from '../agent/db.js'
 import type { GatewayCache } from '../storage/redis.js'
-import type { AccountStore } from './accounts.js'
-import { digestToken, PasswordSessionDb } from './session-db.js'
 import type { WebGrant, WebOAuth } from './web-oauth.js'
+
+function digestToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex')
+}
 
 function appendSetCookie(res: ServerResponse, cookie: string, cookieName: string): void {
   const existing = typeof res.getHeader === 'function' ? res.getHeader('set-cookie') : undefined
@@ -50,7 +52,6 @@ interface FailureWindow {
 
 export class SessionStore {
   private sessions = new Map<string, UserSession>()
-  private passwords?: PasswordSessionDb
   private oauth?: WebOAuth
   private readonly dshGrants = new WeakMap<WebGrant, WebGrant>()
   private sharedDb?: Database
@@ -87,29 +88,11 @@ export class SessionStore {
   }
 
   useWebOAuth(oauth: WebOAuth) {
-    if (oauth.secure !== this.cookieSecure || this.passwords || (this.oauth && this.oauth !== oauth)) {
+    if (oauth.secure !== this.cookieSecure || (this.oauth && this.oauth !== oauth)) {
       throw Error('Incompatible Web OAuth session configuration')
     }
     this.oauth = oauth
     this.ttlMs = Math.min(this.ttlMs, 8 * 3600_000)
-  }
-
-  /** Call once at startup before listening. Password changes and deleted accounts invalidate old cookies. */
-  async restorePasswords(db: Database, accounts: AccountStore, bindingKey: string, disabled = false) {
-    if (this.sessions.size || this.passwords || (this.oauth && !disabled)) throw Error('Session store already in use')
-    const persistence = new PasswordSessionDb(db, accounts, bindingKey, this.cookieName)
-    this.sessions = await persistence.load(this.clock(), this.ttlMs, disabled)
-    if (!disabled) this.passwords = persistence
-  }
-
-  async createPassword(user: string, existingToken?: string): Promise<UserSession> {
-    if (!this.passwords) return this.create(user, existingToken)
-    const session = this.issue(user)
-    const previous = existingToken ? digestToken(existingToken) : undefined
-    await this.passwords.save(session, previous)
-    if (previous) this.sessions.delete(previous)
-    this.sessions.set(digestToken(session.token), session)
-    return session
   }
 
   isRateLimited(ip: string): boolean {
@@ -188,12 +171,10 @@ export class SessionStore {
     const hash = digestToken(token)
     const session = this.sessions.get(hash)
     if (!session) return undefined
-    if (session.expiresAt <= this.clock() || this.passwords?.valid(hash, session) === false) {
+    if (session.expiresAt <= this.clock()) {
       this.sessions.delete(hash)
       return undefined
     }
-    // Restored sessions only get a raw token when the browser presents the corresponding cookie.
-    session.token ||= token
     return session
   }
 
@@ -216,7 +197,7 @@ export class SessionStore {
     return opened.session
   }
 
-  /** Stateless shared session lookup: validates password sessions in DB and OAuth revocations across replicas. */
+  /** Stateless shared session lookup: validates OAuth revocations across replicas. */
   async getSharedSession(req: IncomingMessage): Promise<UserSession | undefined> {
     if (this.oauth) {
       const opened = this.openOAuthFromRequest(req)
@@ -228,19 +209,7 @@ export class SessionStore {
       this.sessions.set(opened.hash, opened.session)
       return opened.session
     }
-    if (!this.passwords) return this.getFromRequest(req)
-    const token = this.readCookie(req)
-    if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return
-    const hash = digestToken(token)
-    const session = await this.passwords.find(hash, this.clock(), this.ttlMs)
-    if (!session || session.expiresAt <= this.clock()) {
-      this.sessions.delete(hash)
-      return
-    }
-    session.token = token
-    session.lastActiveAt = this.sessions.get(hash)?.lastActiveAt ?? this.clock()
-    this.sessions.set(hash, session)
-    return session
+    return this.getFromRequest(req)
   }
 
   private async isOAuthRevoked(hash: string): Promise<boolean> {
@@ -456,7 +425,6 @@ export class SessionStore {
     if (!token) return undefined
     const hash = digestToken(token)
     const existing = this.sessions.get(hash)
-    if (this.passwords) await this.passwords.remove(hash)
     if (existing?.oauth || this.oauth) {
       const expiresAt = existing?.expiresAt ?? (this.clock() + this.ttlMs)
       // Keep the local session retryable until the authoritative store confirms revocation.
@@ -542,7 +510,7 @@ export class SessionStore {
     const now = this.clock()
     for (const [hash, expires] of this.revoked) if (expires <= now) this.revoked.delete(hash)
     for (const [hash, s] of this.sessions) {
-      if (s.expiresAt <= now || this.passwords?.valid(hash, s) === false) this.sessions.delete(hash)
+      if (s.expiresAt <= now) this.sessions.delete(hash)
     }
   }
 }

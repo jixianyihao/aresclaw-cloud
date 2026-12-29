@@ -1,4 +1,3 @@
-import { matchesInstance, openInstanceSecret } from './instance-compat.js'
 import type { Database } from '../agent/db.js'
 import type { SecretBox } from '../auth/seal.js'
 import type { UserManifest } from '../storage/types.js'
@@ -71,8 +70,9 @@ export class ResumeStore {
   }
 
   private open(sandboxId: string, row: Marker): ResumeRecord {
-    const payload: ResumePayload = JSON.parse(openInstanceSecret(this.box, row.sealed, row.cube_sandbox_id,
-      id => this.context(sandboxId, id, Number(row.revision))))
+    const payload: ResumePayload = JSON.parse(
+      this.box.open(row.sealed, this.context(sandboxId, row.cube_sandbox_id, Number(row.revision))),
+    )
     validate(row.cube_sandbox_id, payload)
     return { ...payload, id: row.cube_sandbox_id }
   }
@@ -85,7 +85,8 @@ export class ResumeStore {
   async load(sandboxId: string, manifest: UserManifest | null, ownerSub = sandboxId) {
     const row = await this.read(sandboxId)
     if (!row || Number(row.revision) === 0) return null
-    if (!manifest || manifest.user !== ownerSub || !matchesInstance(manifest, sandboxId, row.cube_sandbox_id) ||
+    if (!manifest || manifest.user !== ownerSub || manifest.sandboxId !== sandboxId ||
+        manifest.cubeSandboxId !== row.cube_sandbox_id ||
         !Number.isSafeInteger(manifest.revision) || manifest.revision !== Number(row.revision)) {
       throw Error('CubeSandbox pause manifest mismatch')
     }
