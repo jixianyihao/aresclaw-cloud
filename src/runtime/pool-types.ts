@@ -89,6 +89,7 @@ export interface ActiveEntry {
   dshCookie: string
   webCookies: WeakMap<WebGrant, string>
   state: PoolState
+  lastConfirmedSnapshotId?: string | null
   lastSyncedAt: number | null
   lastSyncReason: SyncReason | null
   lastSyncAttemptAt: number

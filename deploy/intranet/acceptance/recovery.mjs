@@ -45,9 +45,10 @@ export async function restore(web, db, cube, outage, ask = operator) {
   const before = await read()
   requireCheck(before.backup_enabled, 'start-with-backups-enabled')
   const node = await host(cube, before, id)
-  const key = randomBytes(8).toString('hex')
-  const marker = 'ac-check-' + key
-  const file = marker + '.txt'
+  // Keep file name and file payload completely independent so echoing the file name
+  // (e.g. "File not found: ac-check-....txt") can never satisfy content verification.
+  const file = 'ac-check-' + randomBytes(6).toString('hex') + '.txt'
+  const payload = 'VERIFIED-' + randomBytes(12).toString('hex')
   let sessionId = ''
   let fixtureInstance = ''
 
@@ -56,9 +57,9 @@ export async function restore(web, db, cube, outage, ask = operator) {
     sessionId = await web.create()
     const writeTurn = await web.chat(
       sessionId,
-      `请使用 shell 工具执行 printf %s '${marker}' > ./${file} && cat ./${file}，然后仅回复 ${marker}。`,
+      `请使用 shell 工具执行 printf %s '${payload}' > ./${file} && cat ./${file}，然后仅回复 ${payload}。`,
     )
-    requireCheck(writeTurn.response.includes(marker), 'fixture-write-failed')
+    requireCheck(writeTurn.response.includes(payload), 'fixture-write-failed')
     fixtureInstance = before.cube_sandbox_id
 
     const synced = await web.api('/_ac/api/sync', {})
@@ -89,7 +90,7 @@ export async function restore(web, db, cube, outage, ask = operator) {
       sessionId,
       `请使用 shell 工具读取 ./${file} 的内容并仅原样输出，不要修改文件。`,
     )
-    requireCheck(verifyTurn.response.includes(marker), 'fixture-verify-failed')
+    requireCheck(verifyTurn.response.includes(payload), 'fixture-verify-failed')
     fixtureInstance = after.cube_sandbox_id
 
     report({
@@ -142,8 +143,13 @@ export async function failedRestore(web, db, config) {
 
   const active = await listCubeSandboxes(config)
   const newRuns = (await listRuns()).filter(r => !existingRunIds.has(r.run_id))
-  requireCheck(newRuns.length > 0 && newRuns.every(r => r.ended_at && (!r.cube_sandbox_id || !active.has(r.cube_sandbox_id))),
-    'failed-restore-cleanup-unconfirmed')
+  // Require at least one replacement VM to have been allocated & bound (entered restore), then cleaned up.
+  requireCheck(
+    newRuns.length > 0 &&
+      newRuns.some(r => Boolean(r.cube_sandbox_id)) &&
+      newRuns.every(r => r.ended_at && (!r.cube_sandbox_id || !active.has(r.cube_sandbox_id))),
+    'failed-restore-cleanup-unconfirmed',
+  )
 
   report({ stage: 'failed-restore', removed: newRuns.length, seconds: elapsed(start), needs: 'restore-error-and-no-backup-log' })
 }

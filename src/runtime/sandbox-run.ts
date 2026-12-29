@@ -108,11 +108,12 @@ export class SandboxRun {
     }
     await this.bind(handle)
     const cubeSandboxId = handle.cubeSandboxId ?? handle.id
-    const sameRun = restartingDsh && this.row.state === 'running' && this.row.cubeSandboxId === cubeSandboxId
+    const wasLive = this.row.state === 'running' || this.row.state === 'pausing'
+    const sameRun = restartingDsh && wasLive && this.row.cubeSandboxId === cubeSandboxId
     if (this.row.backupEnabled && !sameRun && (this.backup || this.requireGuestBackup)) await this.startBackup(handle)
     this.row = await this.store.update(this.row.sandboxId, this.row.leaseEpoch, {
       state: 'running',
-      activatedAt: this.row.state === 'running' ? undefined : clock(),
+      activatedAt: wasLive ? undefined : clock(),
       cubeSandboxId,
       templateId: String(handle.meta?.cubeTemplate ?? ''),
       vmCreatedAt: handle.createdAt,

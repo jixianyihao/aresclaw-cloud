@@ -166,7 +166,7 @@ for (const takeover of [false, true]) {
     state.now += 6000
     await pool.tick()
     assert.equal(state.destroys, takeover ? 0 : 1)
-    assert.equal((await sandboxes.get(user))?.state, takeover ? 'running' : 'terminated')
+    assert.equal((await sandboxes.get(user))?.state, takeover ? 'pausing' : 'terminated')
     assert.equal((await activeRuns()).length, takeover ? 1 : 0)
   })
 }

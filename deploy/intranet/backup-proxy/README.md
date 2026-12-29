@@ -45,7 +45,7 @@
 | GC 身份 | `GC_DATABASE_URL`、`GC_S3_ACCESS_KEY`、`GC_S3_SECRET_KEY`。允许维护仓库和删除旧对象 |
 | 单文件导出身份 | `DUMP_DATABASE_URL`、`DUMP_S3_ACCESS_KEY`、`DUMP_S3_SECRET_KEY`。只读授权沙盒的 PG 归属、状态和快照，S3 限定该仓库的 List/Get。由运维平台绑定 `DUMP_SANDBOX_ID` |
 
-代理 PG 角色需读取 `sandboxes` 的 `sandbox_id, owner_sub, lease_epoch, backup_enabled, repo_initialized, last_snapshot_id`，并更新 `repo_initialized, last_snapshot_id, updated_at`。GC 角色需读取沙盒状态和快照，在 `ac_environments` 上读取、插入和更新 `account, holder, expires_ms`。无需建表权限。
+代理 PG 角色需读取 `sandboxes` 的 `sandbox_id, owner_sub, lease_epoch, backup_enabled, repo_initialized, last_snapshot_id, last_sync_revision`，并更新 `repo_initialized, last_snapshot_id, last_synced_at, oversized_skipped_count, last_sync_revision, updated_at`。GC 角色需读取沙盒状态和快照，在 `ac_environments` 上读取、插入和更新 `account, holder, expires_ms`。无需建表权限。
 
 ### 快照确认协议
 

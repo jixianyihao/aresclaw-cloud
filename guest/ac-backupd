@@ -202,7 +202,7 @@ def check_backup_mounts():
             check(not line.split(b" ", 5)[4].startswith(prefixes))
 
 
-def recovery_point(config, deadline, snapshot=None, previous=""):
+def recovery_point(config, deadline, snapshot=None, previous="", skipped_large=0):
     repo = urlsplit(config["repository"][5:])
     auth = base64.b64encode(f"{repo.username}:{repo.password}".encode()).decode()
     headers = {"Authorization": "Basic " + auth}
@@ -210,6 +210,7 @@ def recovery_point(config, deadline, snapshot=None, previous=""):
     if snapshot:
         path += "/" + snapshot
         headers["X-Previous-Snapshot"] = previous
+        headers["X-Skipped-Large-Files"] = str(max(0, int(skipped_large)))
     conn = HTTPSConnection(repo.hostname, repo.port, timeout=remaining(deadline))
     try:
         conn.request("POST" if snapshot else "GET", path, headers=headers)
@@ -246,7 +247,7 @@ def backup(config, deadline, forced):
     check(summary["message_type"] == "summary" and
           ((not forced and not snapshot) or SNAPSHOT.fullmatch(snapshot)))
     if snapshot:
-        recovery_point(config, deadline, snapshot, previous)
+        recovery_point(config, deadline, snapshot, previous, len(large))
     pending.unlink()
     (RUN / "last").touch()
     return {"snapshotId": snapshot, "skippedLargeFiles": len(large)}

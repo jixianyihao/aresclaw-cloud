@@ -44,14 +44,30 @@ async function checkLease(db: SandboxDatabase, { account, sandboxId = account, e
   return Boolean(sandbox.repo_initialized)
 }
 
-async function publish(db: SandboxDatabase, { account, sandboxId = account, epoch }: ResticTicket, snapshot?: string, previous = '') {
+async function publish(
+  db: SandboxDatabase,
+  { account, sandboxId = account, epoch }: ResticTicket,
+  snapshot?: string,
+  previous = '',
+  skippedLargeFiles = 0,
+) {
   const { rows } = await db.query(
-    `UPDATE sandboxes
-        SET ${snapshot ? 'last_snapshot_id = $4' : 'repo_initialized = TRUE'}, updated_at = CURRENT_TIMESTAMP
-      WHERE sandbox_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
-        AND repo_initialized = ${snapshot ? "TRUE AND (COALESCE(last_snapshot_id, '') = $5 OR last_snapshot_id = $4)" : 'FALSE'}
-      RETURNING sandbox_id`,
-    snapshot ? [sandboxId, account, epoch, snapshot, previous] : [sandboxId, account, epoch],
+    snapshot
+      ? `UPDATE sandboxes
+            SET last_snapshot_id = $4,
+                last_synced_at = CURRENT_TIMESTAMP,
+                oversized_skipped_count = CAST($6 AS INTEGER),
+                last_sync_revision = CASE WHEN last_snapshot_id = $4 THEN last_sync_revision ELSE last_sync_revision + 1 END,
+                updated_at = CURRENT_TIMESTAMP
+          WHERE sandbox_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
+            AND repo_initialized = TRUE AND (COALESCE(last_snapshot_id, '') = $5 OR last_snapshot_id = $4)
+          RETURNING sandbox_id`
+      : `UPDATE sandboxes
+            SET repo_initialized = TRUE, updated_at = CURRENT_TIMESTAMP
+          WHERE sandbox_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
+            AND repo_initialized = FALSE
+          RETURNING sandbox_id`,
+    snapshot ? [sandboxId, account, epoch, snapshot, previous, String(skippedLargeFiles)] : [sandboxId, account, epoch],
   )
   if (!rows.length) throw new RestError(409)
 }
@@ -208,9 +224,15 @@ async function handle(
   if (commit && req.method === 'POST' && scope === 'backup') {
     const previous = req.headers['x-previous-snapshot'] ?? ''
     if (typeof previous !== 'string' || (previous && !/^[0-9a-f]{64}$/.test(previous))) throw new RestError(400)
+    const rawSkipped = req.headers['x-skipped-large-files']
+    let skippedLargeFiles = 0
+    if (rawSkipped !== undefined) {
+      if (typeof rawSkipped !== 'string' || !/^\d{1,9}$/.test(rawSkipped)) throw new RestError(400)
+      skippedLargeFiles = Number(rawSkipped)
+    }
     const id = commit[1]!
     await options.s3.send(new HeadObjectCommand({ Bucket: options.bucket, Key: root + 'snapshots/' + id }), { abortSignal: signal })
-    await publish(options.database, ticket, id, previous)
+    await publish(options.database, ticket, id, previous, skippedLargeFiles)
     return res.end()
   }
   if (path === '?create=true' && req.method === 'POST') {

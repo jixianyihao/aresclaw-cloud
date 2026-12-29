@@ -85,7 +85,7 @@ it('shows task outcomes without operator settings or raw infrastructure details'
   get('syncBtn').dispatchEvent(new Event('click'))
   await setImmediate()
   assert.deepEqual(posts, ['/_ac/api/sync'])
-  assert.match(get('alertBar').textContent, /已备份快照 abcdef123456.*2 个超大文件未包含/)
+  assert.match(get('alertBar').textContent, /内容已保存（abcdef123456），2 个超大文件未保存/)
 })
 
 it('keeps creation unavailable when no profiles are visible', async () => {

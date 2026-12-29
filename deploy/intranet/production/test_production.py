@@ -155,6 +155,17 @@ class Production(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.config(s3Compat="unknown")
 
+    def test_offline_and_wsl_deploy_scripts(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        for rel in (
+            "deploy/intranet/source/rebuild.sh",
+            "deploy/cubesandbox/wsl-gateway.sh",
+            "deploy/cubesandbox/wsl-verify.sh",
+        ):
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("guest/archive.mjs", text, rel)
+            self.assertNotRegex(text, r"\bsdk\b", rel)
+
 
 if __name__ == "__main__":
     unittest.main()

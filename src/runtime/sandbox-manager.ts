@@ -43,8 +43,8 @@ export class SandboxManager {
     ]
   }
 
-  getUserGovernanceSummary(user: string, storage?: import('../storage/types.js').StorageBackend) {
-    return this.deps.governance?.getUserSandboxSummary(user, this.deps.templates, storage) ?? null
+  getUserGovernanceSummary(user: string) {
+    return this.deps.governance?.getUserSandboxSummary(user, this.deps.templates) ?? null
   }
 
   async effectiveTiming(user: string, row?: SandboxRecord) {

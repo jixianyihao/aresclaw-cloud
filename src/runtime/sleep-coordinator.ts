@@ -118,6 +118,7 @@ export class SandboxSleepCoordinator {
     const syncedAt = isLocalSave ? now : snap.syncedAt
 
     if (created) {
+      entry.lastConfirmedSnapshotId = snapshotId
       entry.lastSyncedAt = syncedAt
       entry.lastSyncReason = reason
       entry.syncError = null
@@ -125,6 +126,11 @@ export class SandboxSleepCoordinator {
       entry.retryAfter = 0
       this.deps.emit(sandboxId, 'sync-ok', snapshotId ? `snap=${snapshotId}` : 'local')
     } else if (reused) {
+      if (snapshotId && snapshotId !== entry.lastConfirmedSnapshotId) {
+        entry.lastConfirmedSnapshotId = snapshotId
+        entry.syncError = null
+        entry.syncFailures = 0
+      }
       entry.lastSyncedAt = syncedAt ?? entry.lastSyncedAt
       this.deps.emit(sandboxId, 'sync-skipped', snapshotId ? `reused=${snapshotId}` : 'reused')
     } else {
@@ -426,9 +432,25 @@ export class SandboxSleepCoordinator {
       this.deps.detachLocalEntry(sandboxId, entry)
       return null
     }
+
+    // Unified Dekker fence for BOTH pause and kill: publish 'pausing' and clear route cache
+    // BEFORE reading schedules, checking active work, or running the final snapshot.
+    await entry.run.pausing()
+    try {
+      await this.deps.router.invalidateRoute(sandboxId)
+      if (await this.deps.isPinned(sandboxId, explicit) ||
+          (explicit && (entry.wsConnections > 0 || this.deps.hasLocalWs(sandboxId)))) {
+        abortAttached()
+      }
+    } catch (err) {
+      await entry.run.revertPausing().catch(() => {})
+      entry.state = 'running'
+      await this.deps.router.publishRouteCache(sandboxId, entry).catch(() => {})
+      throw err
+    }
+
     const summary = await this.syncBeforeSleep(user, entry, reason, pause, owner, explicit)
     if (pause) return this.executePause(user, entry, summary, pause, owner, explicit)
-    await this.deps.router.invalidateRoute(sandboxId)
 
     const beforeDestroy = this.deps.clock()
     const runtimeSec = entry.paused ? 0 : Math.max(0, Math.round((beforeDestroy - entry.runningSince) / 1000))
@@ -484,22 +506,28 @@ export class SandboxSleepCoordinator {
     explicit: boolean,
   ): Promise<SyncSummary> {
     const sandboxId = entry.sandboxId
+    const restoreLive = async () => {
+      await entry.run.revertPausing().catch(() => {})
+      entry.state = 'running'
+      await this.deps.router.publishRouteCache(sandboxId, entry).catch(() => {})
+    }
     try {
       if (pause) entry.state = 'syncing'
       const summary = await this.syncEntry(entry, reason, pause ? 'pause' : 'stop', owner)
       if (pause && (await this.deps.isPinned(sandboxId, explicit) ||
-          (explicit && this.deps.hasLocalWs(sandboxId)) ||
+          (explicit && (entry.wsConnections > 0 || this.deps.hasLocalWs(sandboxId))) ||
           (this.deps.native && await hasNativeWork(entry)))) {
         throw new TaskBusy()
       }
       return summary
     } catch (err) {
-      if (pause) entry.state = 'running'
+      const dshStopped = !pause && entry.state === 'syncing'
+      if (!dshStopped) await restoreLive()
       if (err instanceof TaskBusy) throw err
       this.recordSyncFailure(entry, sandboxId, err, 'abort-destroy: ')
       await owner.check()
       await this.deps.runtime.extend(entry.handle).catch(() => {})
-      if (entry.state === 'running') throw err
+      if (!dshStopped) throw err
       try {
         const restarted = await this.deps.control.startDshAndWait(entry.handle)
         if (!restarted.launchPath) throw new Error('DSH restarted without launchPath')
@@ -525,27 +553,27 @@ export class SandboxSleepCoordinator {
   ): Promise<SyncSummary> {
     const sandboxId = entry.sandboxId
     const started = this.deps.clock()
+    let pauseAttempted = false
     let pauseConfirmed = false
-    let markedPausing = false
     try {
-      // Dekker fence: publish 'pausing' and clear route cache before final busy/pin check so
-      // peer replicas cannot accept new mutating Web work once pause proceeds.
-      await entry.run.pausing()
-      markedPausing = true
-      await this.deps.router.invalidateRoute(sandboxId)
       if (await this.deps.isPinned(sandboxId, explicit) ||
           (explicit && (entry.wsConnections > 0 || this.deps.hasLocalWs(sandboxId))) ||
           (this.deps.native && await hasNativeWork(entry))) {
         throw new TaskBusy()
       }
+      pauseAttempted = true
       if (!await pause(entry.handle)) throw new TaskBusy()
       pauseConfirmed = true
       await owner.check()
     } catch (err) {
-      if (err instanceof TaskBusy) {
-        if (markedPausing) await entry.run.revertPausing().catch(() => {})
+      if (err instanceof TaskBusy || !pauseAttempted) {
+        await entry.run.revertPausing().catch(() => {})
         entry.state = 'running'
-        await this.deps.router.publishRouteCache(sandboxId, entry)
+        await this.deps.router.publishRouteCache(sandboxId, entry).catch(() => {})
+        if (!(err instanceof TaskBusy)) {
+          logError('SANDBOX_PAUSE_PRECHECK_FAILED', { user, sandboxId }, err)
+          this.deps.emit(sandboxId, 'error', 'pause-aborted')
+        }
       } else {
         const durable = Boolean(this.deps.runtime.rejoin && this.deps.runtime.detach)
         entry.paused = { checkedAt: this.deps.clock(), nextWakeAt: summary.nextWakeAt, durable }

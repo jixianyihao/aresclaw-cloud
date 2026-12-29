@@ -85,8 +85,8 @@ python3 production/deploy.py control --site "$site"
 ```sql
 GRANT CONNECT ON DATABASE aresclaw TO ac_restic;
 GRANT USAGE ON SCHEMA public TO ac_restic;
-GRANT SELECT (sandbox_id, owner_sub, lease_epoch, repo_initialized, backup_enabled, last_snapshot_id),
-      UPDATE (repo_initialized, last_snapshot_id, updated_at)
+GRANT SELECT (sandbox_id, owner_sub, lease_epoch, repo_initialized, backup_enabled, last_snapshot_id, last_sync_revision),
+      UPDATE (repo_initialized, last_snapshot_id, last_synced_at, oversized_skipped_count, last_sync_revision, updated_at)
 ON public.sandboxes TO ac_restic;
 ```
 

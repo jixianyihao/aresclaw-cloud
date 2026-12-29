@@ -40,8 +40,9 @@ async function listen(t: TestContext, handler: RequestListener): Promise<string>
 async function fixture(t: TestContext) {
   const db = new DatabaseSync(':memory:')
   db.exec(`CREATE TABLE sandboxes(sandbox_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
-            repo_initialized BOOLEAN, last_snapshot_id TEXT, updated_at TEXT);
-           INSERT INTO sandboxes VALUES ('alice','alice','7',TRUE,FALSE,NULL,NULL)`)
+            repo_initialized BOOLEAN, last_snapshot_id TEXT, last_synced_at TEXT,
+            oversized_skipped_count INTEGER DEFAULT 0, last_sync_revision INTEGER DEFAULT 0, updated_at TEXT);
+           INSERT INTO sandboxes VALUES ('alice','alice','7',TRUE,FALSE,NULL,NULL,0,0,NULL)`)
   t.after(() => db.close())
   const database = {
     async query(sql: string, values: string[]) {
@@ -175,7 +176,7 @@ test('every request binds epoch, owner, sandbox, scope and enabled flag', async 
 test('named sandbox Restic tickets target only that sandbox and reject unknown claims', async t => {
   const { call, db, objects, initialized, row } = await fixture(t)
   initialized()
-  db.exec("INSERT INTO sandboxes VALUES ('sb-extra','alice','7',TRUE,TRUE,NULL,NULL)")
+  db.exec("INSERT INTO sandboxes VALUES ('sb-extra','alice','7',TRUE,TRUE,NULL,NULL,0,0,NULL)")
   const prefix = 'restic/v1/users/alice/sandboxes/sb-extra/'
   objects.set(prefix + 'config', Buffer.from('existing repository'))
   const repository = await issueResticRepository('alice', 7, 'backup', env, 'sb-extra')
@@ -271,7 +272,11 @@ test('unconfirmed uploads and invalid commits leave the last complete snapshot i
   assert.equal((await call('restore', 'POST', target)).status, 403)
   const expected = { 'x-previous-snapshot': hash('original') }
   for (let attempt = 0; attempt < 2; attempt++)
-    assert.equal((await call('backup', 'POST', target, '', expected)).status, 200)
+  assert.equal((await call('backup', 'POST', target, '', { ...expected, 'x-skipped-large-files': '-1' })).status, 400)
+  assert.equal((await call('backup', 'POST', target, '', { ...expected, 'x-skipped-large-files': '3' })).status, 200)
+  assert.equal(row().oversized_skipped_count, 3)
+  assert.ok(row().last_synced_at)
+  assert.ok(Number(row().last_sync_revision) >= 1)
   db.exec("UPDATE sandboxes SET lease_epoch='8'")
   assert.equal((await call('backup', 'POST', target)).status, 409)
   assert.equal(row().last_snapshot_id, hash(snapshot))

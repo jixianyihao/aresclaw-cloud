@@ -248,7 +248,7 @@ export class Sandboxes {
 
   async reclaimDestroy(previous: SandboxRecord, previousHolder: string, holder: string) {
     const [row] = await this.db.rows(`UPDATE sandboxes SET lease_holder=?,updated_at=CURRENT_TIMESTAMP
-      WHERE sandbox_id=? AND owner_sub=? AND sandbox_state='running' AND cube_sandbox_id=?
+      WHERE sandbox_id=? AND owner_sub=? AND sandbox_state IN ('running','pausing') AND cube_sandbox_id=?
         AND lease_epoch=? AND lease_holder=? AND EXISTS (
           SELECT 1 FROM ac_environments WHERE account=? AND holder=? AND expires_ms>db_now_ms()${this.lock}
         ) RETURNING *`,
@@ -364,6 +364,34 @@ export class Sandboxes {
           AND s.cube_sandbox_id=sandbox_runs.cube_sandbox_id
           AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
       )`, runId, sandboxId, cubeSandboxId)
+  }
+
+  async stuckPausing(limit = 32): Promise<Array<{ sandboxId: string; cubeSandboxId: string; leaseEpoch: number }>> {
+    const rows = await this.db.rows(`SELECT s.sandbox_id, s.cube_sandbox_id, s.lease_epoch
+      FROM sandboxes s
+      LEFT JOIN ac_environments e ON e.account=s.sandbox_id
+      WHERE s.sandbox_state='pausing' AND s.cube_sandbox_id IS NOT NULL
+        AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
+      LIMIT ?`, limit)
+    return rows.map(row => ({
+      sandboxId: String(row.sandbox_id), cubeSandboxId: String(row.cube_sandbox_id), leaseEpoch: Number(row.lease_epoch),
+    }))
+  }
+
+  async reconcilePausing(sandboxId: string, leaseEpoch: number, cubeSandboxId: string, target: 'running' | 'paused'): Promise<boolean> {
+    return this.db.write('aresclaw.reconcile', async rows => {
+      const pausedExpr = target === 'paused' ? 'CURRENT_TIMESTAMP' : 'NULL'
+      const [updated] = await rows(`UPDATE sandboxes SET sandbox_state=?, paused_at=${pausedExpr}, updated_at=CURRENT_TIMESTAMP
+        WHERE sandbox_id=? AND lease_epoch=? AND cube_sandbox_id=? AND sandbox_state='pausing'
+          AND NOT EXISTS (SELECT 1 FROM ac_environments e WHERE e.account=sandboxes.sandbox_id AND e.expires_ms>db_now_ms())
+        RETURNING sandbox_id`, target, sandboxId, leaseEpoch, cubeSandboxId)
+      if (!updated) return false
+      if (target === 'paused') {
+        await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP, end_reason='reconciled-paused'
+          WHERE sandbox_id=? AND cube_sandbox_id=? AND ended_at IS NULL`, sandboxId, cubeSandboxId)
+      }
+      return true
+    })
   }
 
   /** Only for confirmed provider 404s. */

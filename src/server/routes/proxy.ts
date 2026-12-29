@@ -41,26 +41,52 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
     const isMutatingWork = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS'
     let releaseWork: (() => void) | undefined
     if (isMutatingWork && typeof pool.beginWebWork === 'function') {
-      const release = await pool.beginWebWork(session.user, sandboxId)
-      if (!release) {
-        const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined)
-        return reply.code(503).send({ error: 'sandbox-sleeping', portal: portalUrl })
+      let closedEarly = false
+      const isClosed = () => closedEarly || req.raw.destroyed || reply.raw.destroyed || reply.raw.writableEnded || reply.raw.closed
+      if (isClosed()) return reply
+      const onEarlyClose = () => { closedEarly = true }
+      reply.raw.once('close', onEarlyClose)
+      req.raw.once('aborted', onEarlyClose)
+      try {
+        const release = await pool.beginWebWork(session.user, sandboxId, isClosed)
+        if (isClosed()) {
+          release?.()
+          return reply
+        }
+        if (!release) {
+          const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined)
+          return reply.code(503).send({ error: 'sandbox-sleeping', portal: portalUrl })
+        }
+        releaseWork = release
+      } finally {
+        reply.raw.off('close', onEarlyClose)
+        req.raw.off('aborted', onEarlyClose)
       }
-      releaseWork = release
     }
 
     reply.hijack()
-    if (releaseWork) reply.raw.once('close', releaseWork)
-    proxyHttpToSandbox(req.raw, reply.raw, active.handle, active.dshCookie, {
-      targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
-      sandboxBasePath: route.basePath || undefined,
-      sandboxId: sandboxId !== session.user ? sandboxId : undefined,
-      onActivity: (key) => {
-        sessions.touch(session.user)
-        pool.recordActivity?.(key)
-      },
-      onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
-    })
+    if (releaseWork) {
+      if (reply.raw.destroyed || reply.raw.closed || reply.raw.writableEnded) {
+        releaseWork()
+        return
+      }
+      reply.raw.once('close', releaseWork)
+    }
+    try {
+      proxyHttpToSandbox(req.raw, reply.raw, active.handle, active.dshCookie, {
+        targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
+        sandboxBasePath: route.basePath || undefined,
+        sandboxId: sandboxId !== session.user ? sandboxId : undefined,
+        onActivity: (key) => {
+          sessions.touch(session.user)
+          pool.recordActivity?.(key)
+        },
+        onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
+      })
+    } catch (err) {
+      releaseWork?.()
+      throw err
+    }
   })
 }
 
@@ -101,23 +127,36 @@ export function createUpgradeHandler(ctx: ServerContext) {
       socket.destroy()
       return
     }
-    const releaseWs = typeof pool.beginWs === 'function' ? await pool.beginWs(sandboxId) : undefined
-    if (socket.destroyed || (lifecycle && !lifecycle.ready)) {
+    let wsClosedEarly = false
+    const onWsEarlyClose = () => { wsClosedEarly = true }
+    socket.once('close', onWsEarlyClose)
+    let releaseWs: (() => Promise<void>) | undefined
+    try {
+      releaseWs = typeof pool.beginWs === 'function' ? await pool.beginWs(sandboxId) : undefined
+    } finally {
+      socket.off('close', onWsEarlyClose)
+    }
+    if (wsClosedEarly || socket.destroyed || (lifecycle && !lifecycle.ready)) {
       void releaseWs?.()
       socket.destroy()
       return
     }
     if (releaseWs) socket.once('close', () => { void releaseWs() })
-    proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
-      targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
-      onWsCountChange: (key, delta) => {
-        if (!releaseWs) pool.adjustWsCount(key, delta)
-        if (delta > 0) {
-          sessions.touch(session.user)
-          pool.recordActivity?.(key)
-        }
-      },
-      onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
-    })
+    try {
+      proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
+        targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
+        onWsCountChange: (key, delta) => {
+          if (!releaseWs) pool.adjustWsCount(key, delta)
+          if (delta > 0) {
+            sessions.touch(session.user)
+            pool.recordActivity?.(key)
+          }
+        },
+        onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
+      })
+    } catch (err) {
+      void releaseWs?.()
+      throw err
+    }
   }
 }

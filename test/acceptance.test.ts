@@ -172,12 +172,94 @@ test('failed-restore rejects draining 503 and unentered restores, and passes onl
   wakeError = 'restore-failed'
   await assert.rejects(() => failedRestore(web, db, cube), /restore-attempt-not-entered/)
 
-  // 4) Wake enters restore (bumps epoch, records ended run, cleans VM) -> passes!
+  // 4) Wake enters restore, but VM creation failed before binding cube_sandbox_id -> must fail!
   onWake = () => {
     epoch = '2'
+    runs = [{ run_id: 'r0', cube_sandbox_id: null, ended_at: '2026-12-29T00:00:00Z', end_reason: 'startup-failed' }]
+  }
+  await assert.rejects(() => failedRestore(web, db, cube), /failed-restore-cleanup-unconfirmed/)
+
+  // 5) Wake allocates VM (cube_sandbox_id bound), restore fails, and VM is cleaned up -> passes!
+  onWake = () => {
+    epoch = '3'
     runs = [{ run_id: 'r1', cube_sandbox_id: 'cube-dead', ended_at: '2026-12-29T00:00:00Z', end_reason: 'startup-failed' }]
   }
   await failedRestore(web, db, cube)
+})
+
+test('cycle recovery rejects echoing missing filename and requires independent restored file payload', async t => {
+  const { restore } = await import('../deploy/intranet/acceptance/recovery.mjs')
+  t.mock.method(console, 'log', () => {})
+  let step = 0
+  let writtenPayload = ''
+  let verifyMode: 'echo-missing-filename' | 'real-payload' = 'echo-missing-filename'
+
+  const runRestore = async () => {
+    step = 0
+    writtenPayload = ''
+    let cubeId = 'cube-1'
+    let snap = '0'.repeat(64)
+    let epoch = '1'
+    const db = {
+      async query() {
+        return {
+          rows: [{
+            sandbox_id: 'lab', cube_sandbox_id: cubeId, backup_enabled: true,
+            last_snapshot_id: snap, lease_epoch: epoch, sandbox_state: 'running',
+          }],
+        }
+      },
+    }
+    const cube = {
+      async query(_sql: string, [id]: string[]) {
+        return { rows: [{ host_id: id === 'cube-1' ? 'node-a' : 'node-b' }] }
+      },
+    }
+    const web = {
+      account: 'lab',
+      async wake() {
+        step++
+        if (step === 2) { cubeId = 'cube-2'; epoch = '2' }
+        return 'lab'
+      },
+      async state() { return { sandbox_id: 'lab' } },
+      async create() { return 'sess-1' },
+      async api(path: string) {
+        if (path === '/_ac/api/sync') {
+          snap = '1'.repeat(64)
+          return { snapshotId: snap }
+        }
+        return {}
+      },
+      async rpc(method: string) {
+        if (method === 'session/list') return { items: [{ sessionId: 'sess-1' }] }
+        return {}
+      },
+      async chat(_sid: string, prompt: string) {
+        const writeMatch = /printf %s '(VERIFIED-[0-9a-f]+)' > \.\/(ac-check-[0-9a-f]+\.txt)/.exec(prompt)
+        if (writeMatch) {
+          writtenPayload = writeMatch[1]!
+          return { response: writtenPayload }
+        }
+        const readMatch = /读取 \.\/(ac-check-[0-9a-f]+\.txt)/.exec(prompt)
+        if (readMatch) {
+          // Verify prompt MUST NOT leak the expected payload!
+          assert.ok(!prompt.includes(writtenPayload), 'verify prompt leaked expected payload')
+          return verifyMode === 'echo-missing-filename'
+            ? { response: `File not found: ${readMatch[1]}` }
+            : { response: writtenPayload }
+        }
+        return { response: 'OK' }
+      },
+    }
+    await restore(web, db, cube, false, async () => 'ready')
+  }
+
+  verifyMode = 'echo-missing-filename'
+  await assert.rejects(runRestore, /fixture-verify-failed/)
+
+  verifyMode = 'real-payload'
+  await runRestore()
 })
 
 test('long task never polls during quiet window and rejects a short turn despite elapsed client timer', async t => {

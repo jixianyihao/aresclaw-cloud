@@ -103,7 +103,6 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
       const handled = await handlePortalApi(req.raw, reply.raw, url, session.user, {
         pool,
         sessions,
-        storage,
         session,
         sandboxId,
       })

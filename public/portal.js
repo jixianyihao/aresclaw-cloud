@@ -361,12 +361,12 @@ el('wakeBtn').addEventListener('click', () => {
 el('syncBtn').addEventListener('click', () => {
   void runAction('正在备份…', async () => {
     const res = await api(sandboxPath('/_ac/api/sync'), { method: 'POST' })
-    const skipped = Number(res.skippedLargeFiles) > 0 ? `，${res.skippedLargeFiles} 个超大文件未包含` : ''
+    const skipped = Number(res.skippedLargeFiles) > 0 ? `，${res.skippedLargeFiles} 个超大文件未保存，请及时下载` : ''
     showAlert(res.snapshotId
-      ? `已备份快照 ${res.snapshotId.slice(0, 12)}${skipped}。`
-      : res.backupEnabled === false && !res.updatedAt
-        ? '当前沙盒未开启云端备份，数据保留在实例内。'
-        : res.updatedAt ? `内容已保存${skipped}。` : '当前沙盒未运行，无需备份。')
+      ? `内容已保存（${res.snapshotId.slice(0, 12)}）${skipped}。`
+      : res.updatedAt
+        ? `内容已保存${skipped}。`
+        : res.backupEnabled === false ? '当前沙盒无需手动保存。' : '当前沙盒已休眠。')
   })
 })
 

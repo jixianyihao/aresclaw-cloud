@@ -296,6 +296,7 @@ export class PoolGovernanceLoop {
 
   private async reconcile(): Promise<void> {
     const { lost } = await this.host.runtime.reconcile!()
+    const allLost = new Set(lost)
     await this.host.sandboxes.lost(lost)
     if (this.host.runtime.probeState) {
       const dangling = await this.host.sandboxes.danglingPausedRuns()
@@ -304,9 +305,31 @@ export class PoolGovernanceLoop {
           await this.host.sandboxes.releaseRunIfPaused(run.runId, run.sandboxId, run.cubeSandboxId)
         }
       }
+      const stuck = await this.host.sandboxes.stuckPausing()
+      for (const row of stuck) {
+        const live = await this.host.runtime.probeState(row.cubeSandboxId)
+        if (live === 'paused' || live === 'running') {
+          const healed = await this.host.sandboxes.reconcilePausing(row.sandboxId, row.leaseEpoch, row.cubeSandboxId, live)
+          if (healed) {
+            if (live === 'paused') await this.host.invalidateRoute(row.sandboxId)
+            const local = this.host.entries.get(row.sandboxId)
+            if (local && local.handle.id === row.cubeSandboxId && local.state === 'error') {
+              await this.host.withUserLock(row.sandboxId, async () => {
+                if (this.host.entries.get(row.sandboxId) === local && local.state === 'error') {
+                  this.host.detachLocalEntry(row.sandboxId, local)
+                }
+              })
+            }
+          }
+        } else if (live === 'missing') {
+          await this.host.sandboxes.lost(new Set([row.cubeSandboxId]))
+          await this.host.invalidateRoute(row.sandboxId)
+          allLost.add(row.cubeSandboxId)
+        }
+      }
     }
     for (const [sandboxId, entry] of this.host.entries) {
-      if (!lost.has(entry.handle.id)) continue
+      if (!allLost.has(entry.handle.id)) continue
       await this.host.withUserLock(sandboxId, async () => {
         if (this.host.entries.get(sandboxId) !== entry) return
         this.host.runtime.detach?.(entry.handle)

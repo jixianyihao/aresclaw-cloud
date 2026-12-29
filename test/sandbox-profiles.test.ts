@@ -301,11 +301,13 @@ it('authorizes backup-proxy and GC by (sandbox_id, owner_sub, epoch) with unifie
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
   db.exec(`CREATE TABLE sandboxes(sandbox_id TEXT, owner_sub TEXT, lease_epoch TEXT, backup_enabled BOOLEAN,
-            repo_initialized BOOLEAN, last_snapshot_id TEXT, sandbox_state TEXT, updated_at TEXT);
+            repo_initialized BOOLEAN, last_snapshot_id TEXT, last_synced_at TEXT,
+            oversized_skipped_count INTEGER DEFAULT 0, last_sync_revision INTEGER DEFAULT 0,
+            sandbox_state TEXT, updated_at TEXT);
            CREATE TABLE ac_environments(account TEXT PRIMARY KEY, holder TEXT, expires_ms INTEGER);
            INSERT INTO sandboxes VALUES
-             ('sb-proj1','alice','3',TRUE,TRUE,'${'a'.repeat(64)}','terminated',NULL),
-             ('sb-proj2','bob','5',TRUE,TRUE,'${'b'.repeat(64)}','terminated',NULL)`)
+             ('sb-proj1','alice','3',TRUE,TRUE,'${'a'.repeat(64)}',NULL,0,0,'terminated',NULL),
+             ('sb-proj2','bob','5',TRUE,TRUE,'${'b'.repeat(64)}',NULL,0,0,'terminated',NULL)`)
   const database = {
     async query(sql: string, values: string[]) {
       const stmt = db.prepare(sql.replace('lease_epoch::text', 'CAST(lease_epoch AS TEXT)'))

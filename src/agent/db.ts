@@ -231,6 +231,18 @@ export class Environments {
     )
   }
 
+  async renewPins(pinIds: string[], ttlMs: number): Promise<void> {
+    if (!pinIds.length) return
+    const ttl = Math.max(1_000, Math.floor(ttlMs))
+    for (let i = 0; i < pinIds.length; i += 200) {
+      const batch = pinIds.slice(i, i + 200)
+      await this.db.rows(
+        `UPDATE ac_sandbox_pins SET expires_ms=db_now_ms()+? WHERE pin_id IN (${batch.map(() => '?').join(',')})`,
+        ttl, ...batch,
+      )
+    }
+  }
+
   async unpin(pinId: string): Promise<void> {
     await this.db.rows('DELETE FROM ac_sandbox_pins WHERE pin_id=?', pinId)
   }

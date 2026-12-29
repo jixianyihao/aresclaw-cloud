@@ -23,7 +23,6 @@ export interface DirectTransferStorage {
   readonly supportsDirectTransfers: boolean
   presign(ref: BlobRef, method: 'GET' | 'PUT', name?: string): Promise<SignedTransferGrant | undefined>
   uploadedArtifact(key: string): Promise<UploadedArtifactMeta | null>
-  measurePrefix?(prefix: string): Promise<{ count: number; bytes: number }>
 }
 
 export function isDirectTransferStorage(value: unknown): value is DirectTransferStorage {
