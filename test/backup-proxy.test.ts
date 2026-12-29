@@ -307,9 +307,11 @@ test('single-file export binds sandbox, owner, canonical home path and full snap
     db.prepare(sql).all(...args) as T[]
   const dump = (account: string) =>
     dumpSandboxFile(rows, account, '/home/user/workspace/report.md', new PassThrough(), { DUMP_SANDBOX_ID: 'alice' })
-  assert.equal(filePath('/home/user/.dsh/profiles/p.txt'), '/home/user/.dsh-cloud/profiles/p.txt')
+  assert.equal(filePath('/home/aresclaw/.dsh/profiles/p.txt'), '/home/aresclaw/.dsh/profiles/p.txt')
+  assert.equal(filePath('/home/user/.dsh/profiles/p.txt'), '/home/aresclaw/.dsh/profiles/p.txt')
+  assert.equal(filePath('/home/aresclaw/workspace/文件.txt'), '/workspace/project/文件.txt')
   assert.equal(filePath('/home/user/workspace/文件.txt'), '/workspace/project/文件.txt')
-  for (const invalid of ['/home/user/', '/home/user/.ssh/id', '/home/user/.dsh/../file',
+  for (const invalid of ['/home/aresclaw/', '/home/other/.dsh/file', '/home/aresclaw/.ssh/id', '/home/aresclaw/.dsh/../file', '/home/user/.dsh-cloud/file',
     '/home/user/workspace//path', '/home/user/workspace/a/', '/workspace/project/a', '/home/user/workspace/./a']) {
     assert.throws(() => filePath(invalid))
   }
@@ -340,7 +342,9 @@ if (binary) test('real restic client can initialize, back up, check and restore 
   assert.equal(row().repo_initialized, 1)
   mkdirSync(join(cwd, 'workspace/project'), { recursive: true })
   writeFileSync(join(cwd, 'workspace/project/source.txt'), 'persist me')
-  const { stdout } = await run('backup', '--json', 'backup', '--host', 'alice', 'workspace')
+  mkdirSync(join(cwd, 'home/aresclaw/.dsh/sessions'), { recursive: true })
+  writeFileSync(join(cwd, 'home/aresclaw/.dsh/sessions/chat'), 'new session')
+  const { stdout } = await run('backup', '--json', 'backup', '--host', 'alice', 'workspace', 'home/aresclaw/.dsh')
   const summary = JSON.parse(stdout.trim().split('\n').at(-1)!)
   assert.equal((await call('backup', 'POST', 'commit/' + summary.snapshot_id)).status, 200)
   const id = String(row().last_snapshot_id)
@@ -363,12 +367,18 @@ if (binary) test('real restic client can initialize, back up, check and restore 
   assert.equal(JSON.parse(result.stdout)[0].keep[0].id, id)
   const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
     db.prepare(sql).all(...args) as T[]
-  const out = new PassThrough()
-  await dumpSandboxFile(rows, 'alice', '/home/user/workspace/source.txt', out, {
+  const dumpEnv = {
     ...settings, DUMP_SANDBOX_ID: 'alice', PATH: dirname(binary),
     DUMP_S3_ACCESS_KEY: 'test-reader', DUMP_S3_SECRET_KEY: 'test-read-secret',
-  })
-  assert.equal(out.read().toString(), 'persist me')
+  }
+  const read = async (path: string) => {
+    const out = new PassThrough()
+    await dumpSandboxFile(rows, 'alice', path, out, dumpEnv)
+    return out.read().toString()
+  }
+  assert.equal(await read('/home/user/workspace/source.txt'), 'persist me')
+  assert.equal(await read('/home/aresclaw/.dsh/sessions/chat'), 'new session')
+  await assert.rejects(read('/home/aresclaw/.dsh/sessions'), /File unavailable/)
 
   if (process.getuid?.()) {
     // A non-root Restic really uploads a partial snapshot before reporting unreadable input.
@@ -379,4 +389,11 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     assert.equal(snapshots().length, before + 1)
     assert.equal(row().last_snapshot_id, id)
   }
+
+  mkdirSync(join(cwd, 'home/user/.dsh-cloud/sessions'), { recursive: true })
+  writeFileSync(join(cwd, 'home/user/.dsh-cloud/sessions/chat'), 'old session')
+  const old = await run('backup', '--json', 'backup', '--host', 'alice', 'home/user/.dsh-cloud')
+  db.prepare('UPDATE sandboxes SET last_snapshot_id=?').run(JSON.parse(old.stdout.trim().split('\n').at(-1)!).snapshot_id)
+  assert.equal(await read('/home/aresclaw/.dsh/sessions/chat'), 'old session')
+  assert.equal(await read('/home/user/.dsh/sessions/chat'), 'old session')
 })

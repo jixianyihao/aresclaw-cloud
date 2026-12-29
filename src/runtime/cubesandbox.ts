@@ -9,7 +9,7 @@ import type { CubeConfig } from '../config.js'
 import type { ModelProxy } from '../proxy/model-proxy.js'
 import { CubeApiClient } from './cube-api.js'
 import { envdRelay, initEnvdAccess } from './cube-relay.js'
-import { EnvdControl } from './envd-control.js'
+import { DSH_HOME, EnvdControl, GUEST_USER } from './envd-control.js'
 import { StandbySandboxPool } from './standby-pool.js'
 import type { RunningSandboxRoute, SandboxCreateOptions, SandboxHandle, SandboxRuntime } from './types.js'
 
@@ -71,7 +71,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     const h = await this.allocate('')
     try {
       const { box } = this.active.get(h)!
-      this.control.attach(h, box, { ...this.guestEnv(), HOME: '/tmp/ares-prime', DSH_HOME: '/tmp/ares-prime/dsh' })
+      this.control.attach(h, box, { ...this.guestEnv(), HOME: '/tmp/ares-prime', DSH_HOME: '/tmp/ares-prime/.dsh' })
       await this.control.startDshAndWait(h)
       await this.control.stopDsh(h)
       this.control.detach(h)
@@ -120,7 +120,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         serviceUrl: this.cfg.proxyUrl,
         serviceToken: box.trafficAccessToken,
         workDir: '/workspace/project',
-        dshHome: '/home/user/.dsh-cloud',
+        dshHome: DSH_HOME,
         createdAt,
         renewedAt: createdAt,
         meta: { cubeTemplate: template },
@@ -159,7 +159,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         const patch = readFileSync(join(this.guestDir, 'web.patch.yml'), 'utf8')
           .replace('provider: deepseek-official', 'provider: minimax-cn')
           .replace('model: deepseek-v4-flash', 'model: MiniMax-M4')
-        await box.files.write('/tmp/ares-web.patch.yml', patch, { user: 'user' })
+        await box.files.write('/tmp/ares-web.patch.yml', patch, { user: GUEST_USER })
       }
       if (envs.MINIMAX_CN_BASE_URL || envs.DEEPSEEK_BASE_URL) handle.startupMs.configure = Date.now() - allocated
       this.control.attach(handle, box, envs)
@@ -217,7 +217,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       serviceUrl: this.cfg.proxyUrl,
       serviceToken: traffic,
       workDir: '/workspace/project',
-      dshHome: '/home/user/.dsh-cloud',
+      dshHome: DSH_HOME,
       createdAt: row.vmCreatedAt ?? row.createdAt,
       renewedAt: Date.now(),
       meta: { cubeTemplate: row.templateId ?? this.cfg.template },

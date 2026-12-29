@@ -196,7 +196,7 @@ describe('Core sandbox allocation & connection framework', () => {
 
     try {
       // Unattached relay rejects with 400
-      const preAttach = await fetch(`${relay.sandboxUrl}/files?username=user`)
+      const preAttach = await fetch(`${relay.sandboxUrl}/files?username=aresclaw`)
       assert.equal(preAttach.status, 400)
 
       relay.attach({ sandboxId: 'sbx-99', trafficAccessToken: 'tok-traffic' }, 'tok-access')
@@ -208,7 +208,7 @@ describe('Core sandbox allocation & connection framework', () => {
       assert.equal(rootRes.status, 403)
 
       // Valid non-root user call injects per-sandbox credentials and strips x-api-key
-      const okRes = await fetch(`${relay.sandboxUrl}/files?username=user`, {
+      const okRes = await fetch(`${relay.sandboxUrl}/files?username=aresclaw`, {
         headers: { 'x-api-key': 'should-be-stripped' },
       })
       assert.equal(okRes.status, 200)

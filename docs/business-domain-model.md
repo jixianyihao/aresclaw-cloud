@@ -79,6 +79,6 @@
 | Restic 备份仓库 | 备份代理前缀下的 `users/{u}/sandboxes/{s}/`（默认沙盒 `{s}` 等于 `{u}`） |
 | 网页会话文件（预签名直传） | 网关前缀下的 `users/{u}/sandboxes/{s}/artifacts/{sessionId}/{id}` |
 
-[沙盒内的备份程序](../guest/ac-backupd)对 `/workspace/project` 和 `/home/user/.dsh-cloud` 做增量快照。首次自动检查等待 45 秒加 0 至 29 秒错峰，后续每轮结束后等待 45 秒。项目常见构建目录会跳过（项目 Skill 内的依赖例外）。项目目录下超过 100 MiB 的单文件会被跳过，启用文件备份时检测到此类遗漏会阻止暂停或销毁。备份范围与部署要求见[备份代理说明](../deploy/intranet/backup-proxy/README.md)。
+[沙盒内的备份程序](../guest/ac-backupd)对 `/workspace/project` 和 `/home/aresclaw/.dsh` 做增量快照。首次自动检查等待 45 秒加 0 至 29 秒错峰，后续每轮结束后等待 45 秒。项目常见构建目录会跳过（项目 Skill 内的依赖例外）。项目目录下超过 100 MiB 的单文件会被跳过，启用文件备份时检测到此类遗漏会阻止暂停或销毁。备份范围与部署要求见[备份代理说明](../deploy/intranet/backup-proxy/README.md)。
 
 重建时严格按 PG 的 `last_snapshot_id` 经来宾 Restic 恢复项目目录与 DSH 数据目录；本地开发模式（`local`）直接复用开发机 `.data/` 目录，不做打包/解压归档。

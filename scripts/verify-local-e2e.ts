@@ -336,6 +336,7 @@ async function main(): Promise<void> {
     const wake1 = (await wake1Res.json()) as { sandbox_id: string }
     const active1 = pool.getActive('demo1')
     assert.ok(active1)
+    assert.equal(active1.handle.dshHome, path.join(tmpData, 'sandboxes', 'demo1', 'home', '.dsh'))
     const unauthBridge = await fetch(`${active1.handle.serviceUrl}/_bridge/ready`)
     assert.equal(unauthBridge.status, 403)
     assert.equal(wake1.sandbox_id, 'demo1')

@@ -118,7 +118,7 @@ it('supports multi-sandbox CRUD, path isolation, cross-user 403, and LRU quota e
         id: 'cube-' + seq, user, sandboxId: options.sandboxId, profileCode: options.profileCode,
         profilePersist: options.profilePersist, provider: 'cubesandbox', cubeSandboxId: 'cube-' + seq,
         serviceUrl: dshUrl, serviceToken: 'tok-' + seq, workDir: '/workspace/project',
-        dshHome: '/home/user/.dsh-cloud', createdAt: Date.now(), renewedAt: Date.now(), ttlMs: options.ttlMs,
+        dshHome: '/home/aresclaw/.dsh', createdAt: Date.now(), renewedAt: Date.now(), ttlMs: options.ttlMs,
         meta: { cubeTemplate: options.template ?? 'dsh-standard' },
       }
     },

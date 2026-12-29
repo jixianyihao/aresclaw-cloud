@@ -45,7 +45,7 @@ export class LocalRuntime implements SandboxRuntime {
     const serviceToken = randomBytes(32).toString('hex')
     const rootDir = this.sandboxRoot(sandboxId)
     const workDir = options.workDir ?? path.join(rootDir, 'work')
-    const dshHome = options.dshHome ?? path.join(rootDir, 'home', '.dsh-cloud')
+    const dshHome = options.dshHome ?? path.join(rootDir, 'home', '.dsh')
 
     await fs.mkdir(workDir, { recursive: true, mode: 0o700 })
     await fs.mkdir(dshHome, { recursive: true, mode: 0o700 })

@@ -3,6 +3,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Sandbox } from 'e2b'
+import { GUEST_USER } from './envd-control.js'
 
 const httpRelayAgent = new http.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 30_000 })
 const httpsRelayAgent = new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 30_000 })
@@ -26,7 +27,7 @@ export async function initEnvdAccess(
 ): Promise<void> {
   if (!accessToken || /["\\]/.test(accessToken)) throw new Error('Invalid envd access token')
   const url = proxyUrl.replace(/\/+$/, '') + '/init'
-  const body = JSON.stringify({ accessToken, defaultUser: 'user', defaultWorkdir })
+  const body = JSON.stringify({ accessToken, defaultUser: GUEST_USER, defaultWorkdir })
   let lastError: unknown
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
@@ -60,7 +61,7 @@ export async function initEnvdAccess(
 /**
  * Private loopback envd relay for one CubeSandbox control handle.
  * The E2B SDK requires `sandboxUrl` before `Sandbox.create` returns the traffic token;
- * this relay injects the per-sandbox `x-access-token` and enforces non-root `user` only.
+ * this relay injects the per-sandbox `x-access-token` and enforces the non-root guest account.
  */
 export async function envdRelay(proxy: string): Promise<EnvdRelayHandle> {
   let box: Pick<Sandbox, 'sandboxId' | 'trafficAccessToken'> | undefined
@@ -82,13 +83,13 @@ export async function envdRelay(proxy: string): Promise<EnvdRelayHandle> {
       return
     }
     const users = parsed.searchParams.getAll('username')
-    if (users.some((name) => name !== 'user')) {
+    if (users.some((name) => name !== GUEST_USER)) {
       res.writeHead(403).end()
       return
     }
     const headers: http.OutgoingHttpHeaders = {
       ...req.headers,
-      authorization: 'Basic ' + Buffer.from('user:').toString('base64'),
+      authorization: 'Basic ' + Buffer.from(GUEST_USER + ':').toString('base64'),
       'x-access-token': accessToken,
       'e2b-sandbox-id': box.sandboxId,
       'e2b-sandbox-port': '49983',

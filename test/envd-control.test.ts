@@ -11,7 +11,7 @@ import { allowedWebPath } from '../src/proxy/reverse-proxy.js'
 const handle: SandboxHandle = {
   id: 'fixture', cubeSandboxId: 'fixture', user: 'demo', provider: 'cubesandbox',
   serviceToken: 'traffic-token', serviceUrl: 'https://3081-example.invalid',
-  workDir: '/workspace/project', dshHome: '/home/user/.dsh-cloud',
+  workDir: '/workspace/project', dshHome: '/home/aresclaw/.dsh',
   createdAt: 0, renewedAt: 0,
 }
 
@@ -49,9 +49,12 @@ it('starts one DSH per instance and waits for a complete login address across st
     commands: {
       async run(cmd: string, opts: {onStdout: (data: string) => void; user: string; timeoutMs: number}) {
         calls++
+        assert.ok(cmd.includes(' HOME=/home/aresclaw USER=aresclaw '))
+        assert.ok(cmd.includes(' DSH_HOME=' + handle.dshHome + ' '))
+        assert.ok(cmd.includes('saved=' + handle.dshHome + '/agent-skills\n'))
         assert.match(cmd, /--port 3081 --trusted-host 3081-example.invalid/)
         assert.doesNotMatch(cmd, /bridge|traffic-token|3080/)
-        assert.equal(opts.user, 'user')
+        assert.equal(opts.user, 'aresclaw')
         assert.equal(opts.timeoutMs, 0)
         opts.onStdout('dsh web: http://192.0.2.1:3081/?token=first')
         opts.onStdout('_second\n')
@@ -102,7 +105,7 @@ it('locks guest envd via POST /init and forwards X-Access-Token through envdRela
     assert.equal(seen[1]!.headers['e2b-traffic-access-token'], 'traffic-tok')
     assert.deepEqual(JSON.parse(seen[1]!.body), {
       accessToken: 'envd-secret-token',
-      defaultUser: 'user',
+      defaultUser: 'aresclaw',
       defaultWorkdir: '/workspace/project',
     })
 
@@ -112,15 +115,16 @@ it('locks guest envd via POST /init and forwards X-Access-Token through envdRela
     relay.attach({ sandboxId: 'sb-123', trafficAccessToken: 'traffic-tok' }, 'envd-secret-token')
     // Relay blocks /init and non-user queries.
     assert.equal((await fetch(relay.sandboxUrl + '/init', { method: 'POST' })).status, 403)
+    assert.equal((await fetch(relay.sandboxUrl + '/files?username=user')).status, 403)
     assert.equal((await fetch(relay.sandboxUrl + '/files?username=root&path=/etc/shadow')).status, 403)
 
-    const ok = await fetch(relay.sandboxUrl + '/files?username=user&path=/workspace/project/a.txt', {
+    const ok = await fetch(relay.sandboxUrl + '/files?username=aresclaw&path=/workspace/project/a.txt', {
       headers: { 'x-api-key': 'should-strip' },
     })
     assert.equal(ok.status, 200)
     const forwarded = seen.at(-1)!
     assert.equal(forwarded.headers['x-access-token'], 'envd-secret-token')
-    assert.equal(forwarded.headers.authorization, 'Basic ' + Buffer.from('user:').toString('base64'))
+    assert.equal(forwarded.headers.authorization, 'Basic ' + Buffer.from('aresclaw:').toString('base64'))
     assert.equal(forwarded.headers['e2b-sandbox-id'], 'sb-123')
     assert.equal(forwarded.headers['e2b-sandbox-port'], '49983')
     assert.equal(forwarded.headers['e2b-traffic-access-token'], 'traffic-tok')

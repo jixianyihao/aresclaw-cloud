@@ -6,13 +6,13 @@ import http from 'node:http'
 import assert from 'node:assert/strict'
 import { Sandbox } from 'e2b'
 import { AccountSandboxPool } from '../../dist/runtime/pool.js'
-import { EnvdControl } from '../../dist/runtime/envd-control.js'
+import { DSH_HOME, EnvdControl, GUEST_USER } from '../../dist/runtime/envd-control.js'
 import { S3Storage } from '../../dist/storage/s3.js'
 import { dshRpc } from '../../dist/proxy/dsh-client.js'
 const apiKey = read('/run/cube-api-key/key', 'utf8').trim()
 const apiUrl = 'http://ac-cube-api:3000'
 const proxy = 'http://ac-cube-proxy'
-const template = 'ac-dsh-web'
+const template = process.env.CUBE_TEMPLATE || 'ac-dsh-web'
 const ttl = 360000
 const user = 'poc-' + randomBytes(6).toString('hex')
 const marker = 'ARES_' + randomBytes(6).toString('hex')
@@ -31,7 +31,7 @@ const live = new Set()
 const short = (s) => createHash('sha256').update(s).digest('hex').slice(0, 10)
 const api = async (path) =>
   fetch(apiUrl + path, { headers: { 'X-API-Key': apiKey }, signal: AbortSignal.timeout(12000) })
-const guest = { user: 'user', cwd: '/workspace/project', timeoutMs: 15000 }
+const guest = { user: GUEST_USER, cwd: '/workspace/project', timeoutMs: 15000 }
 // The PoC uses ClusterIP and header routing. No wildcard DNS or credentials in the browser.
 // This harness handles only synthetic data on a dedicated test release.
 const runtime = {
@@ -43,7 +43,7 @@ const runtime = {
       user,
       provider: this.provider,
       workDir: guest.cwd,
-      dshHome: '/home/user/.dsh-cloud',
+      dshHome: DSH_HOME,
       listeners: [],
     }
     async function listen(port) {
@@ -106,15 +106,15 @@ const runtime = {
       (await fetch(probe, { headers: { 'e2b-traffic-access-token': h.serviceToken } })).status,
       204,
     )
-    const uid = await box.commands.run('id -u; /opt/node/bin/node -v', guest)
-    assert.match(uid.stdout, /^1000\nv24\.22\.3/)
-    console.log('PROXY_OK UID=1000')
+    const uid = await box.commands.run('id -un; id -u; id -g; echo "$HOME"; /opt/node/bin/node -v', guest)
+    assert.match(uid.stdout, /^aresclaw\n1000\n1000\n\/home\/aresclaw\nv24\./)
+    console.log('PROXY_OK aresclaw UID=1000')
     await box.files.write(
-      '/home/user/test-model.mjs',
+      '/home/aresclaw/test-model.mjs',
       read(new URL('./test-model.mjs', import.meta.url), 'utf8'),
-      { user: 'user' },
+      { user: guest.user },
     )
-    const model = await box.commands.run('exec /opt/node/bin/node /home/user/test-model.mjs', {
+    const model = await box.commands.run('exec /opt/node/bin/node /home/aresclaw/test-model.mjs', {
       ...guest,
       envs: { MARKER: marker },
       background: true,
@@ -229,7 +229,7 @@ try {
   await turn(sessionId, 'Use bash to write ' + marker + ' to report.txt and read it.')
   const checkFile = async () =>
     assert.equal(
-      (await active.handle.box.files.read('/workspace/project/report.txt', { user: 'user' })).trim(),
+      (await active.handle.box.files.read('/workspace/project/report.txt', { user: guest.user })).trim(),
       marker,
     )
   await checkFile()

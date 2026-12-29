@@ -9,11 +9,11 @@ import { nativeRepository, required, validSandboxId } from './config.js'
 
 // Expose only the two logical trees backed up by guest/ac-backupd.
 export function snapshotPath(path: string): string {
-  const match = /^\/home\/user\/(workspace|\.dsh)\/(.+)$/.exec(path)
+  const match = /^\/home\/(?:aresclaw|user)\/(workspace|\.dsh)\/(.+)$/.exec(path)
   if (!match || /[\x00-\x1f\x7f\\]/.test(path) || match[2]!.split('/').some(p => !p || p === '.' || p === '..')) {
     throw Error('Expected one canonical workspace file path')
   }
-  return (match[1] === 'workspace' ? '/workspace/project/' : '/home/user/.dsh-cloud/') + match[2]
+  return (match[1] === 'workspace' ? '/workspace/project/' : '/home/aresclaw/.dsh/') + match[2]
 }
 
 export async function dumpSandboxFile(
@@ -28,7 +28,10 @@ export async function dumpSandboxFile(
   if (!validUsername(account) || !validSandboxId(sandboxId) || sandboxId !== authorized) {
     throw Error('Unauthorized sandbox')
   }
-  const file = snapshotPath(path)
+  const canonical = snapshotPath(path)
+  // The caller always uses ~/.dsh, even for snapshots made before the directory rename.
+  const paths = canonical.startsWith('/home/aresclaw/.dsh/')
+    ? [canonical, canonical.replace('/home/aresclaw/.dsh/', '/home/user/.dsh-cloud/')] : [canonical]
   const getSnapshot = async () => {
     const [row] = await rows(`SELECT last_snapshot_id FROM sandboxes
       WHERE sandbox_id = ? AND owner_sub = ? AND backup_enabled = TRUE AND repo_initialized = TRUE`,
@@ -42,12 +45,13 @@ export async function dumpSandboxFile(
   const args = [...repo.args, '--no-lock']
   const options = { env: repo.env, windowsHide: true, timeout: 300_000 }
   // A directory passed to restic dump would export an entire archive. Require an exact regular file first.
-  const listing = await promisify(execFile)('restic', [...args, 'ls', '--json', id, file], options)
-  const found = listing.stdout.trim().split('\n').some(line => {
-    const entry = JSON.parse(line)
-    return entry.path === file && entry.type === 'file'
-  })
-  if (!found || id !== await getSnapshot()) throw Error('File unavailable or snapshot changed')
+  const listing = await promisify(execFile)('restic', [...args, 'ls', '--json', id, ...paths], options)
+  const matches = listing.stdout.trim().split('\n').map(line => JSON.parse(line))
+    .filter(entry => paths.includes(entry.path))
+  if (matches.length !== 1 || matches[0].type !== 'file' || id !== await getSnapshot()) {
+    throw Error('File unavailable or snapshot changed')
+  }
+  const file = matches[0].path
   const child = spawn('restic', [...args, 'dump', id, file], { ...options, stdio: ['ignore', 'pipe', 'ignore'] })
   try {
     const [[code]] = await Promise.all([once(child, 'close'), pipeline(child.stdout, output)])
@@ -59,7 +63,7 @@ export async function dumpSandboxFile(
 
 if (import.meta.main) {
   const [account, file, ...extra] = process.argv.slice(2)
-  if (!account || !file || extra.length) throw Error('Usage: dump.js <account> /home/user/workspace/<file>')
+  if (!account || !file || extra.length) throw Error('Usage: dump.js <account> /home/aresclaw/workspace/<file>')
   const database = postgresPool(required('DUMP_DATABASE_URL'), 1)
   try {
     await dumpSandboxFile(postgresRows(database), account, file, process.stdout)

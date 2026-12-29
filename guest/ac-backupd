@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 RUN = Path("/run/ac-backupd")
 CACHE = Path("/tmp/restic-cache")
 WORK = Path("/workspace/project")
-DSH = Path("/home/user/.dsh-cloud")
+DSH = Path("/home/aresclaw/.dsh")
+LEGACY_DSH = Path("/home/user/.dsh-cloud")
 EXCLUDES = Path("/etc/aresclaw/restic.exclude")
 MOUNTINFO = Path("/proc/self/mountinfo")
 HELPER = "/usr/local/bin/ac-backupd"
@@ -134,23 +135,28 @@ def restore(config, deadline):
     # Standard images already contain a read-only profile and empty data directories.
     # Stage the entire restore away from those directories before exposing any files.
     with tempfile.TemporaryDirectory(dir="/", prefix=".ac-restore-") as tmp:
+        # Read pre-rename snapshots, but never merge two homes or write the old path.
         try:
             restic(config, ["restore", snapshot, "--target", tmp, "--include", str(WORK),
-                            "--include", str(DSH)], deadline)
+                            "--include", str(DSH), "--include", str(LEGACY_DSH)], deadline)
         except subprocess.CalledProcessError:
             # Distinguish a failed command from preflight and staging errors without exposing credentials.
             print('{"ok":false,"stage":"restic-restore"}')
             sys.exit(1)
-        staged = [Path(tmp) / root.relative_to("/") for root in (WORK, DSH)]
-        for directory in staged:
+        workspace = Path(tmp) / WORK.relative_to("/")
+        homes = [Path(tmp) / root.relative_to("/") for root in (DSH, LEGACY_DSH)]
+        present = [path for path in homes if os.path.lexists(path)]
+        check(len(present) == 1)
+        home = present[0]
+        for directory in (workspace, home):
             user_directory(directory)
             directory.chmod(0o700)
         for i, path in enumerate(excluded(config)):
-            item = staged[1] / path
+            item = home / path
             check(item.parent.resolve() == item.parent)
             if item.is_symlink() or item.exists():
                 item.rename(Path(tmp) / ("discard-" + str(i)))
-        entries = list(staged[1].iterdir())
+        entries = list(home.iterdir())
         for item in entries:
             target = DSH / item.name
             check(not target.is_symlink() and not item.is_symlink())
@@ -158,7 +164,7 @@ def restore(config, deadline):
                 check(item.name in ("sessions", "attachments", "storages"))
                 user_directory(target)
                 check(not any(target.iterdir()))
-        staged[0].replace(WORK)
+        workspace.replace(WORK)
         for item in entries:
             item.replace(DSH / item.name)
 

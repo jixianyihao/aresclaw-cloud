@@ -27,7 +27,9 @@ Cube 注册只生成镜像模板和别名。网关按 [业务模板表](../sql/R
 
 [Dockerfile](Dockerfile) 解包时排除归档内的 `web.patch.yml`，再将 `overlay/` 复制到 `/opt/`。内网镜像使用本目录的补丁，不会自动继承 `guest/web.patch.yml` 的改动。构建不会安装企业插件依赖。UID 1000 需要能读取插件，镜像中不要写入用户数据、私钥、访问令牌或站点密钥。
 
-允许用户安装 Skill 的模板应将 `/home/user/.agents/skills` 留空或不创建该目录。[来宾启动逻辑](../../../src/runtime/envd-control.ts)将它链接到 `/home/user/.dsh-cloud/agent-skills`。如果恢复出的备份已经包含目标目录，镜像中同名的非空目录会阻止建立链接，导致 DSH 无法启动。
+两种模板都使用非特权账号 `aresclaw`（UID/GID 均为 1000）的 `~/.dsh/`（`/home/aresclaw/.dsh/`）。允许用户安装 Skill 的模板应将 `/home/aresclaw/.agents/skills` 留空或不创建该目录。[来宾启动逻辑](../../../src/runtime/envd-control.ts)将它链接到 `/home/aresclaw/.dsh/agent-skills`。如果恢复出的备份已经包含目标目录，镜像中同名的非空目录会阻止建立链接，导致 DSH 无法启动。
+
+升级时同步更新网关、备份代理和两种模板。更换模板只影响新建或重建的实例，休眠实例仍保留旧进程和旧备份程序。有可用快照的实例可通过[备份恢复](../backup-proxy/README.md)迁入新模板。没有快照的实例须保留原机，先核对数据，再停用旧进程、将原账号和组重命名为 `aresclaw`（保留 UID/GID）、迁移家目录、更新备份程序和 Skill 链接，并验证 DSH 重启。若两个目录都有数据，先核对差异，避免直接覆盖。
 
 内网清单使用 `ARES_DSH_PLUGIN_MODE=1`，模型及授权由插件管理。OAuth 登录后，网关建立或重建 DSH 登录态时把 `Cookie: w3-sso=<access_token>` 交给认证插件。后续对话使用 DSH 会话。密码登录没有 OAuth 令牌。接入后验证身份映射和日志脱敏。
 

@@ -2,24 +2,27 @@ import type { Sandbox } from 'e2b'
 import type { GuestControl, SandboxHandle } from './types.js'
 
 export const DSH_PORT = 3081
+export const GUEST_USER = 'aresclaw'
+const HOME = `/home/${GUEST_USER}`
+export const DSH_HOME = `${HOME}/.dsh`
 const NODE = '/opt/node/bin/node'
 const DSH = '/opt/dsh/node_modules/.bin/dsh'
-const guest = { user: 'user', cwd: '/workspace/project' } as const
-const cleanEnv = '/usr/bin/setpriv --no-new-privs /usr/bin/env -i HOME=/home/user PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8'
+const guest = { user: GUEST_USER, cwd: '/workspace/project' } as const
+const cleanEnv = `/usr/bin/setpriv --no-new-privs /usr/bin/env -i HOME=${HOME} USER=${GUEST_USER} LOGNAME=${GUEST_USER} PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8`
 
 function prepareAgentSkills(handle: SandboxHandle) {
   if (!handle.user || handle.provider !== 'cubesandbox' || handle.allowSkillInstall === false) return ''
   return `
-skills=/home/user/.agents/skills
-saved=/home/user/.dsh-cloud/agent-skills
-test ! -L /home/user/.agents
-test ! -L /home/user/.dsh-cloud
+skills=${HOME}/.agents/skills
+saved=${DSH_HOME}/agent-skills
+test ! -L ${HOME}/.agents
+test ! -L ${DSH_HOME}
 test ! -L "$saved"
 if [ -L "$skills" ]; then
   test "$(readlink "$skills")" = "$saved"
   test -d "$saved"
 else
-  mkdir -p /home/user/.agents
+  mkdir -p ${HOME}/.agents
   if [ -e "$skills" ]; then
     test -d "$skills"
     if [ -d "$saved" ]; then
@@ -113,12 +116,12 @@ export class EnvdControl implements GuestControl {
       `if [ -z "$ip" ]; then ip=$(${NODE} -e 'console.log(Object.values(require("os").networkInterfaces()).flat().find(x => x.family==="IPv4" && !x.internal)?.address || "")'); fi`,
       'test -n "$ip"',
       'if [ ! -x /opt/node/bin/pnpm ] && [ -x /opt/node/lib/node_modules/corepack/dist/pnpm.js ]; then',
-      '  mkdir -p /home/user/.local/bin',
-      '  ln -sfn /opt/node/lib/node_modules/corepack/dist/pnpm.js /home/user/.local/bin/pnpm',
+      `  mkdir -p ${HOME}/.local/bin`,
+      `  ln -sfn /opt/node/lib/node_modules/corepack/dist/pnpm.js ${HOME}/.local/bin/pnpm`,
       'fi',
-      `exec ${cleanEnv} PATH=/opt/node/bin:/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin CI=1 NO_COLOR=1 DSH_TELEMETRY_DISABLED=1 DSH_PERMISSION_MODE=danger-full-access` +
+      `exec ${cleanEnv} PATH=/opt/node/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin CI=1 NO_COLOR=1 DSH_TELEMETRY_DISABLED=1 DSH_PERMISSION_MODE=danger-full-access` +
         ' COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0' +
-        ' DSH_HOME=/home/user/.dsh-cloud NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt' +
+        ` DSH_HOME=${DSH_HOME} NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt` +
         ` ${keys} ${NODE} --preserve-symlinks ${DSH} --profile web` +
         ` --patch ${patch} --no-open --host "$ip" --port ${DSH_PORT} --trusted-host ${host}`,
     ].join('\n')

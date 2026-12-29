@@ -179,7 +179,7 @@ function freePort() {
 async function runLocalOnce(opts, label, patchFiles, compileCacheDir) {
   const dir = await mkdtemp(join(tmpdir(), 'ares-dsh-bench-'))
   const workDir = join(dir, 'project')
-  const dshHome = join(dir, '.dsh-cloud')
+  const dshHome = join(dir, '.dsh')
   await mkdir(workDir, { recursive: true })
   await mkdir(dshHome, { recursive: true })
   const port = await freePort()
