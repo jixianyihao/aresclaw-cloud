@@ -280,7 +280,7 @@ def control():
 def login():
     # Never invent an account or replace operator-managed credentials.
     if not existing("secret","ac-gateway-state"):
-        query="SELECT EXISTS(SELECT FROM ac_paused_sandboxes) OR EXISTS(SELECT FROM ac_sandbox_keys WHERE envd_token LIKE 'v1:%') OR EXISTS(SELECT FROM ac_web_sessions)"
+        query="SELECT EXISTS(SELECT FROM ac_paused_sandboxes) OR EXISTS(SELECT FROM ac_sandbox_keys WHERE envd_token LIKE 'v1:%')"
         used=kubectl("exec","ac-pg-0","-c","postgres","--","psql","-XAt","-U","aresclaw","-d","aresclaw","-c",query,capture=True)
         require(used.strip()=="f","请从内网备份还原原有 ac-gateway-state，已有加密状态不能直接更换密钥。")
         kubectl("create","-f","-",data=json.dumps(secret("ac-gateway-state",{"key":secrets.token_hex(32)})))

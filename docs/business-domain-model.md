@@ -1,6 +1,6 @@
 # 沙盒、业务模板与用户数据
 
-适用于开启 `ARES_WORKSPACE_POLICIES=1` 的 CubeSandbox 交互式部署。相关文档有[网关架构](implementation.md)、[生命周期与路由图](sandbox-lifecycle-fsm.drawio)和[接口手册](api/README.md)。
+适用于 CubeSandbox 交互式部署（网关统一启用受管多沙盒生命周期）。相关文档有[网关架构](implementation.md)、[生命周期与路由图](sandbox-lifecycle-fsm.drawio)和[接口手册](api/README.md)。
 
 ## 一个用户可以有多个沙盒
 
@@ -52,7 +52,7 @@
 | 销毁运行中的实例 | 停止 DSH 以写完会话，按策略做最后一次同步，确认销毁后清空 `cube_sandbox_id`，将沙盒置为 `terminated`。同步失败时中止销毁 |
 | 暂停到期 | 只有启用了文件备份、有 `last_snapshot_id` 且达到有效保留期，才自动清理暂停实例。缺少文件备份且暂停实例丢失时，网关保留记录并返回错误 |
 | 新建或重建 | 占用恢复名额，进入 `restoring`。按模板分配实例，恢复已有归档，启动 DSH，确认运行后写回 `running`。首次启动跳过归档恢复 |
-| 删除沙盒 | 只允许删除本人已终止且无在途操作和运行预占的非默认沙盒。已结束的运行记录会归档到 `ac_migration_archive`（来源 `deleted-sandbox-run`），同时移除该沙盒的定时唤醒记录。该接口不会清空 S3 归档 |
+| 删除沙盒 | 只允许删除本人已终止且无在途操作和运行预占的非默认沙盒。删除时清理已结束的运行记录并移除该沙盒的定时唤醒记录，同时将最后归档统计保留至 `ac_retained_archives`。该接口不会清空 S3 归档 |
 
 `sandboxes.sandbox_state` 还允许 `pausing`。常规暂停路径会在 Cube 侧等待确认，再把数据库状态更新为 `paused`。网关内部的临时状态还包括 `waking` 和 `syncing`。
 
@@ -72,7 +72,7 @@
 | Cube 控制面及其 PG 库 `aresclaw_cube` | 管理计算节点、模板及原生实例。核实实例是否存活时使用 `cube_sandbox_id` 查询 Cube API |
 | S3 | 保存 Restic 仓库、网关会话分片与索引、配置归档和产物对象。应区分网关和备份代理各自的桶、前缀与凭据 |
 
-账号和集群按同一口径汇总用量，包括现有沙盒、`ac_retained_archives` 中已删除沙盒最后记录的归档用量，以及 `ac_migration_archive` 中归属到账号的历史产物。已删除的沙盒不占沙盒名额。统计值是网关记录的逻辑字节数，不能用来推算 Restic 仓库的实际占用。
+账号和集群按同一口径汇总用量，包括现有沙盒和 `ac_retained_archives` 中已删除沙盒最后记录的归档用量。已删除的沙盒不占沙盒名额。统计值是网关记录的逻辑字节数，不能用来推算 Restic 仓库的实际占用。
 
 运行中请求可以直接访问原实例。创建、暂停、强制同步和销毁等状态变更由 `ac_environments` 按沙盒短期互斥。备份代理核对账号、沙盒 ID 和 `lease_epoch`，拒绝旧代写入。复用运行中的绑定时可以保留原代次。[路由解析](../src/runtime/route-cache.ts)与[沙盒生命周期](../src/runtime/pool.ts)分别负责这两条路径。
 
@@ -85,7 +85,7 @@
 | Restic 仓库 | 代理前缀下的 `users/{u}/workspaces/{s}/`。默认沙盒也保留 `workspaces/{u}/` 这一段 |
 | 网关归档根目录 | 具名沙盒为 `users/{u}/workspaces/{s}/`，默认沙盒沿用 `users/{u}/` |
 | 归档清单与索引 | 网关根目录下的 `manifest.json` 和 `revs/{version}/index.json`。使用 Restic 时索引中的文件列表可能为空 |
-| 会话与配置 | 网关根目录下的 `sessions/{sessionId}/{version}.tar.zst` 和 `profile/{version}.tar.zst`。附件使用 `sessions/_attachments/`。网关也能读取清单引用的账号级配置 |
+| 会话与配置 | 网关根目录下的 `sessions/{sessionId}/{version}.tar.zst` 和 `profile/{version}.tar.zst`。附件使用 `sessions/_attachments/`，所有分片按沙盒前缀严格校验归属 |
 | 产物 | 网页会话预签名对象位于网关根目录的 `artifacts/{sessionId}/{id}`。SDK 任务产物使用调用方独立路径，按已成功执行的 `ac_runs.output` 关联沙盒和会话 |
 
 [沙盒内的备份程序](../guest/ac-backupd)对项目目录和 `/home/user/.dsh-cloud` 做增量快照。首次自动检查等待 45 秒加 0 至 29 秒错峰，后续每轮结束后等待 45 秒。项目常见构建目录会跳过，项目 Skill 内的依赖例外。项目目录下超过 100 MiB 的单文件会被跳过，启用文件备份时检测到此类遗漏会阻止暂停或销毁。备份范围及部署要求见[备份代理说明](../deploy/intranet/backup-proxy/README.md)。

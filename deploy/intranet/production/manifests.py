@@ -127,7 +127,7 @@ def app(site, name):
             ARES_STATE_KEY=ref("ac-gateway-state", "key"), ARES_ACCOUNTS=accounts_ref,
             ARES_RESTIC_PROXY_URL="https://" + site["resticHost"], ARES_RESTIC_TOKEN_TTL_SECONDS="900",
             RESTIC_PASSWORD=ref("ac-restic-repository", "password"),
-            ARES_WORKSPACE_POLICIES="1", ARES_RESTORE_CONCURRENCY="12", ARES_RENEW_INTERVAL_MS="60000",
+            ARES_RESTORE_CONCURRENCY="12", ARES_RENEW_INTERVAL_MS="60000",
             ARES_SYNC_INTERVAL_MS="45000", ARES_SANDBOX_TTL_MS="360000",
             ARES_RUN_CONCURRENCY=str(site["runConcurrency"]),
             ARES_BUSINESS_TEMPLATE_CODE=site["businessTemplateCode"],

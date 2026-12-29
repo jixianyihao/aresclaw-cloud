@@ -146,7 +146,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "POST",
               "path": "/_ac/logout",
               "auth": "网站登录",
-              "note": "结束当前网站会话，不注销上游认证中心。最后一个网站会话退出时，网关异步尝试保存并回收该账号的默认沙盒。",
+              "note": "结束当前网站会话并清除网关 Cookie，不注销上游认证中心，也不会销毁或暂停运行中的沙盒（沙盒由空闲策略或显式休眠/销毁接口管理）。",
               "example": "",
               "params": "无必填参数",
               "codes": "303"

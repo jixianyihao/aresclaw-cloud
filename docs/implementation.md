@@ -402,13 +402,13 @@ sequenceDiagram
 | `ARES_MODE` | 执行位置 | 适用范围 |
 | --- | --- | --- |
 | `local`（默认） | 开发机进程，使用本地 Bridge | 门户、DSH 和任务 API 在本机运行，默认使用 SQLite 和本地文件，无微虚机隔离 |
-| `cubesandbox` | 网关通过 Cube API 分配 VM，经 CubeProxy 访问 envd 和 DSH | [内网部署](../deploy/intranet/FROM-GIT.md)。多沙盒策略需要 `ARES_WORKSPACE_POLICIES=1` 和 `ARES_STATE_KEY` |
+| `cubesandbox` | 网关通过 Cube API 分配 VM，经 CubeProxy 访问 envd 和 DSH | [内网部署](../deploy/intranet/FROM-GIT.md)，需要 `ARES_STATE_KEY` |
 
 只有本机开发模式可回退到内置开发账号，其他模式需配置账号来源或 `ARES_WEB_OAUTH_USER_CLAIM`。`ARES_DATABASE_URL` 选择 PostgreSQL，`ARES_STORAGE_MODE=s3` 选择对象存储。具体默认值由 [config.ts](../src/config.ts) 和 [启动入口](../src/index.ts) 决定。
 
 ### Restic 备份与内网 S3 兼容
 
-开启沙盒策略并配置 `ARES_RESTIC_PROXY_URL` 时，来宾的 `ac-backupd` 通过独立备份代理将项目与 DSH 目录写入 Restic 仓库，代理核验账号、沙盒 ID 和写入代次并发布快照 ID。网关单独保存会话索引、配置分片和 SDK 产物。目录、权限、导出和恢复要求见[备份手册](../deploy/intranet/backup-proxy/README.md)。
+配置 `ARES_RESTIC_PROXY_URL` 时，来宾的 `ac-backupd` 通过独立备份代理将项目与 DSH 目录写入 Restic 仓库，代理核验账号、沙盒 ID 和写入代次并发布快照 ID。网关单独保存会话索引、配置分片和 SDK 产物。目录、权限、导出和恢复要求见[备份手册](../deploy/intranet/backup-proxy/README.md)。
 
 对接华为 OceanStor Pacific 8.2 等企业对象存储前，先运行 `npx tsx scripts/verify-s3-compat.ts` 探测实际 S3 能力。网关与备份代理支持预设 `ARES_S3_COMPAT=basic`（同时关闭 AWS 2022+ Flexible Checksums 和 2024+ 条件 PutObject），也支持通过 `ARES_S3_CHECKSUMS=0|1`、`ARES_S3_CONDITIONAL_PUT=0|1` 单独覆盖；若浏览器或沙盒无法直连 S3，设置 `ARES_S3_PRESIGN=0` 回退网关代理传输。
 
@@ -417,7 +417,7 @@ sequenceDiagram
 - `GET /_ac/health`：存活探针，返回运行模式和存储模式。
 - `GET /_ac/ready`：就绪探针，检查网关排空状态并执行 `SELECT 1` 数据库探活（2 秒超时与缓存），失败返回 `503 database-unavailable`。
 - `GET /_ac/metrics`：Prometheus 文本指标，包含 HTTP 请求、沙盒生命周期事件、冷启动/唤醒耗时直方图、备份成败、配额拒绝、任务队列深度与最长等待时间、排空状态、Redis 熔断器与进程内存；配置 `ARES_ADMIN_TOKEN` 时要求携带管理员 Bearer 令牌，排空期间仍放行抓取。
-- 日志使用 `pino` 输出 JSON 到 `stderr`，通过 `ARES_LOG_LEVEL`（默认 `info`）控制级别，自动脱敏凭据与令牌。
+- 日志使用 `pino` 输出 JSON 到 `stderr`，通过 `ARES_LOG_LEVEL`（默认 `info`）控制级别。
 
 ### 常见故障
 

@@ -337,7 +337,7 @@
         ],
         "operationId": "logout",
         "summary": "退出网站并清除 Cookie",
-        "description": "结束当前网站会话，不注销上游认证中心。最后一个网站会话退出时，网关异步尝试保存并回收该账号的默认沙盒。",
+        "description": "结束当前网站会话并清除网关 Cookie，不注销上游认证中心，也不会销毁或暂停运行中的沙盒（沙盒由空闲策略或显式休眠/销毁接口管理）。",
         "security": [
           {
             "WebSession": []

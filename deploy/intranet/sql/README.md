@@ -39,7 +39,7 @@
 | 沙盒与模板 | `sandboxes` 每个沙盒一行，保存归属、`profile_code`、`cluster_id`、当前 `cube_sandbox_id`、状态、快照和用量。`business_templates` 保存模板绑定和策略 | [沙盒](migrations/007_sandboxes.sql) · [模板](migrations/001_gateway.sql) · [策略字段](migrations/005_sandbox_profiles.sql) |
 | 实例接管与并发 | `ac_paused_sandboxes` 保存运行和暂停实例的加密绑定。`ac_environments` 管理状态变更租约，`ac_sandbox_pins` 记录跨副本活跃引用，`ac_sandbox_keys` 保存沙盒凭据 | [实例绑定](migrations/008_instance_bindings.sql) · [活跃引用](migrations/011_sandbox_pins.sql) · [租约](migrations/001_gateway.sql) |
 | 运行配额 | `sandbox_runs` 记录资源占用，`tenant_quotas` 限制账号或应用的并发和资源总量 | [配额](migrations/003_workspaces.sql) · [运行记录](migrations/007_sandboxes.sql) |
-| 登录 | `ac_web_sessions` 保存密码登录状态，`ac_oauth_state` 管理 OAuth 刷新和撤销 | [密码登录](migrations/002_gateway_state.sql) · [OAuth](migrations/004_stateless_gateway.sql) |
+| 登录 | `ac_oauth_state` 管理跨副本 OAuth 刷新与撤销 | [OAuth](migrations/004_stateless_gateway.sql) |
 | SDK 任务 | `ac_runs` 保存执行结果，`ac_schedules` 保存计划，`ac_sandbox_jobs` 保存沙盒异步操作状态 | [任务与计划](migrations/001_gateway.sql) · [沙盒操作](migrations/004_stateless_gateway.sql) |
 | 用户治理 | `policy_tiers`、`user_policies` 和 `policy_audit_logs` 保存策略等级、用户覆盖项和审计。按账号聚合 `sandboxes` 的统计，`max_sandboxes` 限制沙盒数 | [治理](migrations/006_user_governance_and_metrics.sql) · [按沙盒统计](migrations/007_sandboxes.sql) |
 
