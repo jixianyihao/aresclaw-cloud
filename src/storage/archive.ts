@@ -1,6 +1,7 @@
 import path from 'node:path'
-import { spawn } from 'node:child_process'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { zstdCompressSync } from 'node:zlib'
+import { decompress as fzstdDecompress } from 'fzstd'
+import { create as tarCreate, Parser as TarParser, type EntryData } from 'tar'
 import type {
   SessionSummary,
   SessionToolSummary,
@@ -17,36 +18,6 @@ export interface TarEntry {
   data?: Buffer
 }
 
-function readString(buf: Buffer, offset: number, length: number): string {
-  const slice = buf.subarray(offset, offset + length)
-  const nul = slice.indexOf(0)
-  return slice.subarray(0, nul >= 0 ? nul : length).toString('utf8')
-}
-
-function readOctal(buf: Buffer, offset: number, length: number): number {
-  const raw = readString(buf, offset, length).trim()
-  if (!raw) return 0
-  const parsed = Number.parseInt(raw, 8)
-  if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`Invalid tar octal field: ${raw}`)
-  return parsed
-}
-
-function parsePaxRecords(buf: Buffer): Record<string, string> {
-  const result: Record<string, string> = {}
-  let pos = 0
-  while (pos < buf.length) {
-    const space = buf.indexOf(0x20, pos)
-    if (space < 0) break
-    const len = Number(buf.subarray(pos, space).toString('ascii'))
-    if (!Number.isInteger(len) || len <= 0 || pos + len > buf.length) break
-    const line = buf.subarray(space + 1, pos + len - 1).toString('utf8')
-    const eq = line.indexOf('=')
-    if (eq > 0) result[line.slice(0, eq)] = line.slice(eq + 1)
-    pos += len
-  }
-  return result
-}
-
 export function normalizeArchivePath(rawPath: string): string {
   if (!rawPath || rawPath.includes('\0')) {
     throw new Error(`Invalid archive path: ${JSON.stringify(rawPath)}`)
@@ -61,79 +32,58 @@ export function normalizeArchivePath(rawPath: string): string {
   return normalized === '.' ? '' : normalized
 }
 
+function mapTarEntryType(rawType: EntryData['type'], rel: string): TarEntry['type'] {
+  if (rawType === 'CharacterDevice' || rawType === 'BlockDevice' || rawType === 'FIFO') {
+    throw new Error(`Unsafe tar entry type (${rawType}) rejected: ${rel}`)
+  }
+  if (rawType === 'File' || rawType === 'OldFile' || rawType === 'ContiguousFile') return 'file'
+  if (rawType === 'Directory') return 'dir'
+  if (rawType === 'SymbolicLink') return 'symlink'
+  if (rawType === 'Link') return 'hardlink'
+  return 'other'
+}
+
 export function parseTarEntries(
   tarBuf: Buffer,
   includeData = true,
   visit?: (entry: TarEntry, rawRecord: Buffer) => void,
 ): TarEntry[] {
   const entries: TarEntry[] = []
-  let offset = 0
+  if (tarBuf.length === 0 || tarBuf.every((b) => b === 0)) return entries
+  const parser = new TarParser({ strict: true })
+  parser.push(tarBuf)
+  parser.end()
+
   let recordStart = 0
-  let longName: string | undefined
-  let longLink: string | undefined
-  let pax: Record<string, string> = {}
+  let current: EntryData | null = null
+  let bodyChunks: Uint8Array[] = []
 
-  while (offset + 512 <= tarBuf.length) {
-    const header = tarBuf.subarray(offset, offset + 512)
-    offset += 512
-    if (header.every((b) => b === 0)) break
-
-    const rawName = readString(header, 0, 100)
-    const rawPrefix = readString(header, 345, 155)
-    const rawLink = readString(header, 157, 100)
-    const size = readOctal(header, 124, 12)
-    const mtimeSec = readOctal(header, 136, 12)
-    const typeFlag = String.fromCharCode(header[156] || 48)
-    const padded = Math.ceil(size / 512) * 512
-
-    if (offset + padded > tarBuf.length) {
-      throw new Error('Truncated tar archive entry')
-    }
-
-    const body = tarBuf.subarray(offset, offset + size)
-    offset += padded
-
-    if (typeFlag === 'L') {
-      longName = readString(body, 0, body.length)
+  for (;;) {
+    const ev = parser.next()
+    if (!ev || ev.type === 'end') break
+    if (ev.type === 'entry') {
+      current = ev.entry
+      bodyChunks = []
       continue
     }
-    if (typeFlag === 'K') {
-      longLink = readString(body, 0, body.length)
+    if (ev.type === 'body') {
+      if (includeData && current && (current.type === 'File' || current.type === 'OldFile' || current.type === 'ContiguousFile')) {
+        bodyChunks.push(ev.data)
+      }
       continue
     }
-    if (typeFlag === 'x') {
-      pax = { ...pax, ...parsePaxRecords(body) }
-      continue
-    }
-    if (typeFlag === 'g') {
-      recordStart = offset
-      continue
-    }
+    if (ev.type !== 'entryEnd' || !current) continue
 
-    const fullName = pax.path ?? longName ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName)
-    const linkTarget = pax.linkpath ?? longLink ?? (rawLink || undefined)
-    const mtimeMs = pax.mtime ? Math.trunc(Number(pax.mtime) * 1000) : mtimeSec * 1000
-    longName = undefined
-    longLink = undefined
-    pax = {}
+    const rawRecord = tarBuf.subarray(recordStart, parser.offset)
+    recordStart = parser.offset
+    const cur = current
+    current = null
 
-    // Keep long-name and local PAX headers with the body they describe. Raw
-    // records preserve file modes, symlinks and plugin executables on migration.
-    const start = recordStart
-    recordStart = offset
-    const rel = normalizeArchivePath(fullName)
+    const rel = normalizeArchivePath(cur.path)
     if (!rel) continue
 
-    if (typeFlag === '3' || typeFlag === '4' || typeFlag === '6') {
-      throw new Error(`Unsafe tar entry type (${typeFlag}) rejected: ${rel}`)
-    }
-
-    let type: TarEntry['type'] = 'other'
-    if (typeFlag === '0' || typeFlag === '\0') type = 'file'
-    else if (typeFlag === '5') type = 'dir'
-    else if (typeFlag === '2') type = 'symlink'
-    else if (typeFlag === '1') type = 'hardlink'
-
+    const type = mapTarEntryType(cur.type, rel)
+    const linkTarget = cur.linkpath || undefined
     if ((type === 'symlink' || type === 'hardlink') && linkTarget) {
       if (path.win32.parse(linkTarget).root || linkTarget.includes('\\')) {
         throw new Error(`Absolute link target rejected: ${rel} -> ${linkTarget}`)
@@ -145,40 +95,50 @@ export function parseTarEntries(
       }
     }
 
+    const size = cur.size ?? 0
+    const mtimeMs = cur.mtime ? cur.mtime.getTime() : 0
     const entry: TarEntry = {
       path: rel,
       type,
       size,
       mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
       linkTarget,
-      ...(includeData && type === 'file' ? { data: body } : {}),
+      ...(includeData && type === 'file' ? { data: Buffer.concat(bodyChunks) } : {}),
     }
-    visit?.(entry, tarBuf.subarray(start, offset))
+    visit?.(entry, rawRecord)
     entries.push(entry)
   }
   return entries
 }
 
+function matchesExclude(entryPath: string, excludes: string[]): boolean {
+  if (!excludes.length) return false
+  const rel = entryPath.replace(/^\.\//, '').replace(/\/+$/, '')
+  if (!rel || rel === '.') return false
+  const parts = rel.split('/')
+  for (const ex of excludes) {
+    const clean = ex.replace(/^\.\//, '').replace(/\/+$/, '')
+    if (!clean) continue
+    if (clean.includes('/')) {
+      if (rel === clean || rel.startsWith(clean + '/')) return true
+    } else if (parts.includes(clean)) {
+      return true
+    }
+  }
+  return false
+}
+
 export async function packDirToTarZst(dir: string, excludes: string[] = []): Promise<Buffer> {
-  const args = ['-C', dir]
-  for (const ex of excludes) args.push(`--exclude=${ex}`)
-  args.push('-cf', '-', '.')
-  const proc = spawn('tar', args, {
-    env: { ...process.env, COPYFILE_DISABLE: '1' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  const chunks: Buffer[] = []
-  let errText = ''
-  proc.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
-  proc.stderr.setEncoding('utf8')
-  proc.stderr.on('data', (chunk: string) => { errText = (errText + chunk).slice(-1000) })
-  await new Promise<void>((resolve, reject) => {
-    proc.once('error', reject)
-    proc.once('close', (code) => {
-      if (code === 0) resolve()
-      else reject(new Error(`tar failed (${code}): ${errText.trim()}`))
-    })
-  })
+  const stream = tarCreate(
+    {
+      cwd: dir,
+      portable: true,
+      filter: (p) => !matchesExclude(p, excludes),
+    },
+    ['.'],
+  )
+  const chunks: Uint8Array[] = []
+  for await (const chunk of stream) chunks.push(chunk)
   return zstdCompressSync(Buffer.concat(chunks))
 }
 
@@ -380,71 +340,10 @@ export function parseDshJsonlSession(raw: Buffer, fallbackSessionId: string): Se
   }
 }
 
-/**
- * Node 24's zlib Zstd decoder stops after the first frame.
- * Parse exact RFC 8878 frame boundaries (never naive magic-byte search) and decompress every frame.
- */
+/** Decompress single- or multi-frame Zstd payloads via `fzstd`. */
 export function decompressZstdAllFrames(source: Buffer): Buffer {
-  const chunks: Buffer[] = []
-  let pos = 0
-  const dictSizes = [0, 1, 2, 4] as const
-  const fcsSizes = [0, 2, 4, 8] as const
-
-  while (pos < source.length) {
-    if (pos + 4 > source.length) {
-      throw new Error(`Truncated Zstd frame header at offset ${pos}`)
-    }
-    const start = pos
-    const magic = source.readUInt32LE(pos)
-    pos += 4
-
-    // Skippable frames: 0x184D2A50 .. 0x184D2A5F
-    if (magic >= 0x184d2a50 && magic <= 0x184d2a5f) {
-      if (pos + 4 > source.length) throw new Error('Truncated Zstd skippable frame')
-      const skipSize = source.readUInt32LE(pos)
-      pos += 4 + skipSize
-      if (pos > source.length) throw new Error('Truncated Zstd skippable payload')
-      continue
-    }
-
-    if (magic !== 0xfd2fb528) {
-      throw new Error(`Invalid Zstd frame magic 0x${magic.toString(16)} at offset ${start}`)
-    }
-    if (pos + 1 > source.length) throw new Error('Truncated Zstd frame descriptor')
-    const fhd = source[pos++]!
-    const contentSizeFlag = (fhd >> 6) & 0x03
-    const singleSegment = (fhd >> 5) & 0x01
-    const checksumFlag = (fhd >> 2) & 0x01
-    const dictIdFlag = fhd & 0x03
-
-    const windowDescBytes = singleSegment ? 0 : 1
-    const dictBytes = dictSizes[dictIdFlag] ?? 0
-    const fcsBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : (fcsSizes[contentSizeFlag] ?? 0)
-    pos += windowDescBytes + dictBytes + fcsBytes
-    if (pos > source.length) throw new Error('Truncated Zstd frame header fields')
-
-    let lastBlock = 0
-    while (lastBlock === 0) {
-      if (pos + 3 > source.length) throw new Error('Truncated Zstd block header')
-      const bh = source[pos]! | (source[pos + 1]! << 8) | (source[pos + 2]! << 16)
-      pos += 3
-      lastBlock = bh & 0x01
-      const blockType = (bh >> 1) & 0x03
-      const blockSize = bh >> 3
-      if (blockType === 3) throw new Error('Reserved Zstd block type encountered')
-      pos += blockType === 1 ? 1 : blockSize
-      if (pos > source.length) throw new Error('Truncated Zstd block payload')
-    }
-
-    if (checksumFlag) {
-      pos += 4
-      if (pos > source.length) throw new Error('Truncated Zstd frame checksum')
-    }
-
-    chunks.push(zstdDecompressSync(source.subarray(start, pos)))
-  }
-
-  return Buffer.concat(chunks)
+  if (source.length === 0) return Buffer.alloc(0)
+  return Buffer.from(fzstdDecompress(source))
 }
 
 export function parseDshStateTarZst(archive: Buffer): SessionSummary[] {

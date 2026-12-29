@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { parseCookie, stringifySetCookie } from 'cookie'
 import type { Database } from '../agent/db.js'
 import type { GatewayCache } from '../storage/redis.js'
 import type { AccountStore } from './accounts.js'
@@ -7,8 +8,12 @@ import { digestToken, PasswordSessionDb } from './session-db.js'
 import type { WebGrant, WebOAuth } from './web-oauth.js'
 
 export function readUniqueCookie(req: IncomingMessage, name: string): string | undefined {
-  const matches = req.headers.cookie?.split(';').map(c => c.trim()).filter(c => c.startsWith(name + '='))
-  return matches?.length === 1 ? matches[0]!.slice(name.length + 1) : undefined
+  const raw = req.headers.cookie
+  if (!raw) return undefined
+  // Reject duplicate cookie names to defend against cookie tossing before parsing.
+  const count = raw.split(';').filter((c) => c.trim().startsWith(name + '=')).length
+  if (count !== 1) return undefined
+  return parseCookie(raw, { decode: (v) => v })[name]
 }
 
 export interface UserSession {
@@ -396,9 +401,16 @@ export class SessionStore {
       maxAge = Math.ceil((session.expiresAt - this.clock()) / 1000)
       value = this.oauth.sealSession(session)
     }
-    const domainAttr = this.cookieDomain ? `; Domain=${this.cookieDomain}` : ''
-    const attrs = `${this.cookieName}=${value}; Max-Age=${Math.max(0, maxAge)}; Path=/${domainAttr}; HttpOnly; SameSite=Lax`
-    const cookie = this.cookieSecure ? `${attrs}; Secure` : attrs
+    const cookie = stringifySetCookie({
+      name: this.cookieName,
+      value,
+      maxAge: Math.max(0, maxAge),
+      path: '/',
+      ...(this.cookieDomain ? { domain: this.cookieDomain } : {}),
+      httpOnly: true,
+      sameSite: 'lax',
+      ...(this.cookieSecure ? { secure: true } : {}),
+    })
     if (this.oauth && cookie.length > 4096) {
       this.sessions.delete(digestToken(token))
       throw Error('Web OAuth session exceeds browser cookie limit')
@@ -407,9 +419,16 @@ export class SessionStore {
   }
 
   buildClearCookie(): string {
-    const domainAttr = this.cookieDomain ? `; Domain=${this.cookieDomain}` : ''
-    const attrs = `${this.cookieName}=; Max-Age=0; Path=/${domainAttr}; HttpOnly; SameSite=Lax`
-    return this.cookieSecure ? `${attrs}; Secure` : attrs
+    return stringifySetCookie({
+      name: this.cookieName,
+      value: '',
+      maxAge: 0,
+      path: '/',
+      ...(this.cookieDomain ? { domain: this.cookieDomain } : {}),
+      httpOnly: true,
+      sameSite: 'lax',
+      ...(this.cookieSecure ? { secure: true } : {}),
+    })
   }
 
   async revoke(token: string | undefined): Promise<UserSession | undefined> {

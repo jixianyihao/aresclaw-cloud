@@ -71,7 +71,10 @@ async function setup(t: TestContext, shared = false) {
     const start = await a.send('/_ac/login')
     assert.equal(start.status, 302)
     const flow = start.headers.getSetCookie()[0]!
-    assert.match(flow, /^__Host-ac-oauth=.*HttpOnly.*SameSite=Lax.*Max-Age=300.*Secure/)
+    assert.ok(flow.startsWith('__Host-ac-oauth='))
+    for (const attr of ['Max-Age=300', 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Secure']) {
+      assert.ok(flow.includes(attr), `missing ${attr} in ${flow}`)
+    }
     const auth = new URL(start.headers.get('location')!)
     assert.equal(auth.searchParams.get('code_challenge_method'), 'S256')
     for (const field of ['state', 'nonce']) assert.ok(!flow.includes(auth.searchParams.get(field)!))
@@ -86,7 +89,9 @@ async function setup(t: TestContext, shared = false) {
     const headers = response.headers.getSetCookie()
     assert.ok(headers.some(cookie => cookie.startsWith('__Host-ac-oauth=;') && cookie.includes('Max-Age=0')))
     const cookie = headers.find(cookie => cookie.startsWith('__Host-acaccess='))!
-    assert.match(cookie, /Max-Age=28800; Path=\/; HttpOnly; SameSite=Lax; Secure/)
+    for (const attr of ['Max-Age=28800', 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Secure']) {
+      assert.ok(cookie.includes(attr), `missing ${attr} in ${cookie}`)
+    }
     assert.ok(!cookie.includes(idp.accessToken))
     assert.equal((await a.send(path, flow)).status, 401)
     return pair(cookie)

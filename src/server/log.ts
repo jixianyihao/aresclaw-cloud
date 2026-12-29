@@ -1,3 +1,5 @@
+import pino from 'pino'
+
 const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]'],
   [/\b(w3-sso|acaccess|__Host-ac-oauth|ac-oauth)=[^;\s,]+/gi, '$1=[redacted]'],
@@ -13,30 +15,32 @@ export function redactSecretText(input: string): string {
   return out.length > 320 ? out.slice(0, 320) + '…' : out
 }
 
-function formatError(err: unknown): string | undefined {
-  if (err === undefined) return undefined
-  const raw = err instanceof Error ? err.message : String(err)
-  return redactSecretText(raw)
-}
+const logger = pino(
+  {
+    level: process.env.ARES_LOG_LEVEL || 'info',
+    base: undefined,
+    messageKey: 'event',
+    timestamp: pino.stdTimeFunctions.isoTime,
+    formatters: {
+      level: (label) => ({ level: label }),
+    },
+  },
+  process.stderr,
+)
 
-function writeLog(level: 'warn' | 'error', event: string, fields?: Record<string, unknown>, err?: unknown): void {
-  const entry: Record<string, unknown> = {
-    ts: new Date().toISOString(),
-    level,
-    event,
-    ...(fields ?? {}),
+function buildBindings(fields?: Record<string, unknown>, err?: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = fields ? { ...fields } : {}
+  if (err !== undefined) {
+    const raw = err instanceof Error ? err.message : String(err)
+    out.err = redactSecretText(raw)
   }
-  const message = formatError(err)
-  if (message) entry.err = message
-  const line = JSON.stringify(entry)
-  if (level === 'error') console.error(line)
-  else console.warn(line)
+  return out
 }
 
 export function logWarn(event: string, fields?: Record<string, unknown>, err?: unknown): void {
-  writeLog('warn', event, fields, err)
+  logger.warn(buildBindings(fields, err), event)
 }
 
 export function logError(event: string, fields?: Record<string, unknown>, err?: unknown): void {
-  writeLog('error', event, fields, err)
+  logger.error(buildBindings(fields, err), event)
 }

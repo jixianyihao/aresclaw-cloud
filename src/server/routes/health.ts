@@ -34,14 +34,14 @@ export async function healthRoutes(app: FastifyInstance, ctx: ServerContext, met
     }
     const active = typeof pool.listActiveSnapshots === 'function' ? pool.listActiveSnapshots() : []
     const wsConnectionsLocal = active.reduce((sum, item) => sum + item.wsConnections, 0)
-    const body = metrics.render({
+    const body = await metrics.render({
       activeSandboxesLocal: active.length,
       wsConnectionsLocal,
       draining: lifecycle ? !lifecycle.ready : false,
       redisCircuitOpen: cache?.isCircuitOpen?.() ?? false,
       redisErrorsTotal: cache?.errorTotal?.() ?? 0,
     })
-    return reply.code(200).header('content-type', 'text/plain; version=0.0.4; charset=utf-8').send(body)
+    return reply.code(200).header('content-type', metrics.contentType).send(body)
   })
 
   for (const asset of STATIC_ASSETS) {

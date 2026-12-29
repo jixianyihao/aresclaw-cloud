@@ -1,6 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createRemoteJWKSet, jwtVerify } from 'jose'
+import { stringifySetCookie } from 'cookie'
+import * as oidc from 'openid-client'
 import { validUsername, type AccountStore } from './accounts.js'
 import { SecretBox } from './seal.js'
 import { readUniqueCookie, type UserSession } from './sessions.js'
@@ -34,18 +35,8 @@ type Claims = Pick<UserSession, 'token' | 'user' | 'epoch' | 'createdAt' | 'expi
   credentials: Credentials
 }
 
-interface Provider {
-  authorize: string
-  token: string
-  keys: ReturnType<typeof createRemoteJWKSet>
-}
-
-type Tokens = { access_token: string; token_type: string; expires_in?: number; refresh_token?: string; id_token?: string }
-
-const random = () => randomBytes(32).toString('base64url')
 const callbackPath = '/_ac/oauth/callback'
 const lifetime = 300
-const encode = (s: string) => new URLSearchParams({ v: s }).toString().slice(2)
 
 function endpoint(value: string): URL {
   const url = new URL(value)
@@ -57,10 +48,14 @@ function endpoint(value: string): URL {
   return url
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(8000) })
-  if (!res.ok) throw new Error('OAuth provider request failed')
-  return await res.json() as T
+function validateTokenPayload(tokens: oidc.TokenEndpointResponse): void {
+  if (tokens.token_type?.toLowerCase() !== 'bearer' || typeof tokens.access_token !== 'string' ||
+      !tokens.access_token || (tokens.refresh_token !== undefined &&
+        (typeof tokens.refresh_token !== 'string' || !tokens.refresh_token)) ||
+      (tokens.expires_in !== undefined && (typeof tokens.expires_in !== 'number' ||
+        tokens.expires_in <= 0 || !Number.isFinite(tokens.expires_in * 1000)))) {
+    throw new Error('Invalid OAuth token response')
+  }
 }
 
 export class WebOAuth {
@@ -69,13 +64,14 @@ export class WebOAuth {
   private readonly credentials = new WeakMap<WebGrant, Credentials>()
   private readonly revisions = new WeakMap<IncomingMessage, number>()
   readonly secure: boolean
-  private provider?: Promise<Provider>
+  private configPromise?: Promise<oidc.Configuration>
   private readonly cookie: string
   private readonly redirect: string
   private readonly users = new Map<string, string>()
   private readonly issuer: string
+  private readonly issuerUrl: URL
   private readonly clientId: string
-  private readonly basic: string
+  private readonly clientSecret: string
   private readonly scope: string
   private readonly userClaim?: string
 
@@ -95,15 +91,17 @@ export class WebOAuth {
       throw new Error('Missing ARES_PUBLIC_ORIGIN or ARES_WEB_OAUTH_{ISSUER,CLIENT_ID,CLIENT_SECRET,USERS|USER_CLAIM}')
     }
     const publicUrl = endpoint(origin)
-    if (publicUrl.href !== publicUrl.origin + '/' || endpoint(issuer).search) throw new Error('Invalid OAuth origin or issuer')
+    const issuerUrl = endpoint(issuer)
+    if (publicUrl.href !== publicUrl.origin + '/' || issuerUrl.search) throw new Error('Invalid OAuth origin or issuer')
     if (rawClaim && !/^[a-zA-Z0-9_.:-]{1,64}$/.test(rawClaim)) throw new Error('Invalid ARES_WEB_OAUTH_USER_CLAIM')
 
     this.redirect = publicUrl.origin + callbackPath
     this.secure = publicUrl.protocol === 'https:'
     this.cookie = this.secure ? '__Host-ac-oauth' : 'ac-oauth'
     this.issuer = issuer
+    this.issuerUrl = issuerUrl
     this.clientId = id
-    this.basic = Buffer.from(encode(id) + ':' + encode(secret)).toString('base64')
+    this.clientSecret = secret
     this.scope = env.ARES_WEB_OAUTH_SCOPE || 'openid'
     this.userClaim = rawClaim || undefined
     if (!this.scope.split(' ').includes('openid')) throw new Error('Web login requires the openid scope')
@@ -141,69 +139,65 @@ export class WebOAuth {
     return validUsername(candidate) ? candidate : undefined
   }
 
-  private async discover(): Promise<Provider> {
-    const metadata = await requestJson<{
-      issuer: string; authorization_endpoint: string; token_endpoint: string; jwks_uri: string
-    }>(this.issuer.replace(/\/$/, '') + '/.well-known/openid-configuration')
-    if (metadata.issuer !== this.issuer) throw new Error('Unexpected OAuth issuer')
-    return {
-      authorize: endpoint(metadata.authorization_endpoint).href,
-      token: endpoint(metadata.token_endpoint).href,
-      keys: createRemoteJWKSet(endpoint(metadata.jwks_uri)),
-    }
+  private async discoverConfig(): Promise<oidc.Configuration> {
+    const allowHttp = this.issuerUrl.protocol === 'http:'
+    const config = await oidc.discovery(
+      this.issuerUrl,
+      this.clientId,
+      { redirect_uris: [this.redirect] },
+      oidc.ClientSecretBasic(this.clientSecret),
+      {
+        timeout: 8,
+        ...(allowHttp ? { execute: [oidc.allowInsecureRequests] } : {}),
+      },
+    )
+    const meta = config.serverMetadata()
+    if (meta.issuer !== this.issuer) throw new Error('Unexpected OAuth issuer')
+    if (meta.authorization_endpoint) endpoint(meta.authorization_endpoint)
+    if (meta.token_endpoint) endpoint(meta.token_endpoint)
+    if (meta.jwks_uri) endpoint(meta.jwks_uri)
+    return config
   }
 
-  private endpoints() {
-    return this.provider ??= this.discover().catch(error => {
-      this.provider = undefined
+  private configuration(): Promise<oidc.Configuration> {
+    return this.configPromise ??= this.discoverConfig().catch(error => {
+      this.configPromise = undefined
       throw error
     })
   }
 
   private flowCookie(value: string, age: number) {
-    return this.cookie + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + age +
-      (this.cookie.startsWith('__Host-') ? '; Secure' : '')
+    return stringifySetCookie({
+      name: this.cookie,
+      value,
+      maxAge: age,
+      path: '/',
+      httpOnly: true,
+      sameSite: 'lax',
+      ...(this.cookie.startsWith('__Host-') ? { secure: true } : {}),
+    })
   }
 
   async begin(res: ServerResponse, sandboxId?: string) {
-    const url = new URL((await this.endpoints()).authorize)
-    const flow = { state: random(), nonce: random(), verifier: random(), expires: Date.now() + lifetime * 1000, sandboxId }
+    const config = await this.configuration()
+    const verifier = oidc.randomPKCECodeVerifier()
+    const flow: Authorization = {
+      state: oidc.randomState(),
+      nonce: oidc.randomNonce(),
+      verifier,
+      expires: Date.now() + lifetime * 1000,
+      sandboxId,
+    }
     const key = this.box.seal(JSON.stringify(flow), 'flow:' + this.context)
-    const params = {
-      response_type: 'code', client_id: this.clientId, redirect_uri: this.redirect, scope: this.scope,
-      state: flow.state, nonce: flow.nonce, code_challenge_method: 'S256',
-      code_challenge: createHash('sha256').update(flow.verifier).digest('base64url'),
-    }
-    for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value)
+    const url = oidc.buildAuthorizationUrl(config, {
+      redirect_uri: this.redirect,
+      scope: this.scope,
+      state: flow.state,
+      nonce: flow.nonce,
+      code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
+      code_challenge_method: 'S256',
+    })
     res.writeHead(302, { location: url.href, 'set-cookie': this.flowCookie(key, lifetime) }).end()
-  }
-
-  private async exchange(params: Record<string, string>) {
-    const tokens = await requestJson<Tokens>((await this.endpoints()).token, {
-      method: 'POST', headers: { authorization: 'Basic ' + this.basic, accept: 'application/json' },
-      body: new URLSearchParams(params),
-    })
-    if (tokens.token_type?.toLowerCase() !== 'bearer' || typeof tokens.access_token !== 'string' ||
-        !tokens.access_token || (tokens.refresh_token !== undefined &&
-          (typeof tokens.refresh_token !== 'string' || !tokens.refresh_token)) ||
-        (tokens.expires_in !== undefined && (typeof tokens.expires_in !== 'number' ||
-          tokens.expires_in <= 0 || !Number.isFinite(tokens.expires_in * 1000)))) {
-      throw new Error('Invalid OAuth token response')
-    }
-    return tokens
-  }
-
-  private async verifyIdToken(idToken: string, nonce: string, refresh = false) {
-    const { payload } = await jwtVerify(idToken, (await this.endpoints()).keys, {
-      issuer: this.issuer, audience: this.clientId, algorithms: ['RS256', 'PS256', 'ES256'],
-      requiredClaims: ['sub', 'iat', 'exp'],
-    })
-    if (!payload.sub || typeof payload.sub !== 'string' ||
-        ((!refresh || payload.nonce !== undefined) && payload.nonce !== nonce) ||
-        ((payload.azp !== undefined || (Array.isArray(payload.aud) && payload.aud.length > 1)) && payload.azp !== this.clientId)) {
-      throw new Error('Invalid OAuth identity')
-    }
-    return { sub: payload.sub, payload: payload as Record<string, unknown> }
   }
 
   async finish(req: IncomingMessage, url: URL) {
@@ -217,19 +211,32 @@ export class WebOAuth {
         query.getAll('iss').length > 1 || (query.has('iss') && query.get('iss') !== this.issuer)) {
       throw new Error('Invalid OAuth callback')
     }
-    const tokens = await this.exchange({
-      grant_type: 'authorization_code', code: query.get('code')!, redirect_uri: this.redirect, code_verifier: flow.verifier,
+
+    const config = await this.configuration()
+    const callbackUrl = new URL(this.redirect)
+    callbackUrl.search = url.search
+    const tokens = await oidc.authorizationCodeGrant(config, callbackUrl, {
+      pkceCodeVerifier: flow.verifier,
+      expectedState: flow.state,
+      expectedNonce: flow.nonce,
+      idTokenExpected: true,
     })
-    if (!tokens.id_token) throw new Error('Missing ID token')
-    const { sub, payload } = await this.verifyIdToken(tokens.id_token, flow.nonce)
-    const staticUser = this.users.get(sub)
+    validateTokenPayload(tokens)
+    const claims = tokens.claims()
+    if (!claims?.sub || typeof claims.sub !== 'string') throw new Error('Invalid OAuth identity')
+
+    const staticUser = this.users.get(claims.sub)
     const user = staticUser && this.accounts.has(staticUser)
       ? staticUser
-      : (!staticUser ? this.resolveDynamicUser(payload) : undefined)
+      : (!staticUser ? this.resolveDynamicUser(claims as Record<string, unknown>) : undefined)
     if (!user) throw new Error('Unmapped OAuth user')
     const grant = this.grant(user, {
-      sub, nonce: flow.nonce, access: tokens.access_token, refresh: tokens.refresh_token,
-      expires: Date.now() + (tokens.expires_in ?? 3600) * 1000, revision: 0,
+      sub: claims.sub,
+      nonce: flow.nonce,
+      access: tokens.access_token,
+      refresh: tokens.refresh_token,
+      expires: Date.now() + (tokens.expires_in ?? 3600) * 1000,
+      revision: 0,
     })
     return { grant, clearCookie: this.flowCookie('', 0), sandboxId: flow.sandboxId }
   }
@@ -294,9 +301,15 @@ export class WebOAuth {
     const expired = () => Date.now() >= credentials.expires
     const refresh = async () => {
       if (!credentials.refresh) throw new Error('OAuth login expired')
-      const next = await this.exchange({ grant_type: 'refresh_token', refresh_token: credentials.refresh })
-      if (next.id_token && (await this.verifyIdToken(next.id_token, credentials.nonce, true)).sub !== credentials.sub) {
-        throw new Error('OAuth subject changed')
+      const config = await this.configuration()
+      const next = await oidc.refreshTokenGrant(config, credentials.refresh)
+      validateTokenPayload(next)
+      const nextClaims = next.claims()
+      if (nextClaims) {
+        if (nextClaims.sub !== credentials.sub) throw new Error('OAuth subject changed')
+        if (nextClaims.nonce !== undefined && nextClaims.nonce !== credentials.nonce) {
+          throw new Error('Invalid OAuth identity')
+        }
       }
       credentials.access = next.access_token
       credentials.refresh = next.refresh_token ?? credentials.refresh

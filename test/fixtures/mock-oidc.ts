@@ -27,7 +27,20 @@ export async function startMockOidc() {
       await closed
     },
   }
-  const basic = 'Basic ' + Buffer.from(idp.clientId + ':' + idp.clientSecret).toString('base64')
+  const verifyBasic = (header?: string) => {
+    const encoded = header?.match(/^Basic ([A-Za-z0-9+/]+=*)$/)?.[1]
+    if (!encoded) return false
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8')
+    const colon = decoded.indexOf(':')
+    if (colon < 0) return false
+    const decodeForm = (s: string) => decodeURIComponent(s.replace(/\+/g, ' '))
+    try {
+      return decodeForm(decoded.slice(0, colon)) === idp.clientId &&
+        decodeForm(decoded.slice(colon + 1)) === idp.clientSecret
+    } catch {
+      return false
+    }
+  }
   const server = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => {
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
@@ -60,7 +73,7 @@ export async function startMockOidc() {
       return
     }
     if (req.method !== 'POST' || pathname !== '/token') return json({ error: 'not_found' }, 404)
-    if (req.headers.authorization !== basic) return json({ error: 'invalid_client' }, 401)
+    if (!verifyBasic(req.headers.authorization)) return json({ error: 'invalid_client' }, 401)
     let body = ''
     for await (const chunk of req) body += chunk
     const form = new URLSearchParams(body)

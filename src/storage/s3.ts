@@ -13,6 +13,7 @@ import { RevisionConflictError, StorageBackend, checkManifestRevision, type Blob
 
 export class S3Storage extends StorageBackend {
   private readonly client: S3Client
+  private readonly presignClient: S3Client
   private readonly bucket: string
   private readonly prefix: string
   private readonly presignEndpoint?: string
@@ -22,18 +23,21 @@ export class S3Storage extends StorageBackend {
     this.bucket = config.bucket
     this.prefix = config.prefix
     this.presignEndpoint = process.env.ARES_S3_PRESIGN_ENDPOINT || config.endpoint
-    this.client = new S3Client({
-      endpoint: config.endpoint,
+    const baseOptions = {
       region: config.region,
       forcePathStyle: config.forcePathStyle,
-      requestChecksumCalculation: 'WHEN_REQUIRED',
-      responseChecksumValidation: 'WHEN_REQUIRED',
+      requestChecksumCalculation: 'WHEN_REQUIRED' as const,
+      responseChecksumValidation: 'WHEN_REQUIRED' as const,
       credentials: {
         accessKeyId: config.accessKeyId,
         secretAccessKey: config.secretAccessKey,
       },
       maxAttempts: 3,
-    })
+    }
+    this.client = new S3Client({ ...baseOptions, endpoint: config.endpoint })
+    this.presignClient = this.presignEndpoint && this.presignEndpoint !== config.endpoint
+      ? new S3Client({ ...baseOptions, endpoint: this.presignEndpoint })
+      : this.client
   }
 
   private fullKey(key: string): string {
@@ -46,7 +50,7 @@ export class S3Storage extends StorageBackend {
 
   /** Callers must derive the scoped key from the authenticated owner, never a request path. */
   presign(ref: BlobRef, method: 'GET' | 'PUT', name?: string) {
-    return signObject(this.client, this.bucket, this.presignEndpoint, this.fullKey(ref.key), ref, method, name)
+    return signObject(this.presignClient, this.bucket, this.presignEndpoint, this.fullKey(ref.key), ref, method, name)
   }
 
   get supportsDirectTransfers(): boolean {
