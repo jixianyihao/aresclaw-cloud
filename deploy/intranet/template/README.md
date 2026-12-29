@@ -15,7 +15,7 @@
 
 Cube 注册只生成镜像模板和别名。网关按 [业务模板表](../sql/README.md) 的 `code` 查找 `cube_template_id`，并分别读取 `profile_persist`、`allow_skill_install`、`workspace_backup`、`session_persist` 等策略。使用标准模板时将 `standard` 指向 `dsh-standard`，关闭个人配置和自装 Skill。需要保留自装 Skill 和个人配置时将 `developer` 指向 `dsh-interactive`，开启相应字段。两者可同时开启文件与会话备份。只改表中开关不能给只读镜像增加写权限。
 
-[生产站点示例](../production/site.example.yaml) 的 `interactiveTemplate` 初始为 `dsh-interactive`，`batchTemplate` 为 `dsh-sdk`。使用受管版作为默认镜像时，核对 `interactiveTemplate`、`businessTemplateCode`、账号映射及实际模板表，确保未指定模板的请求也得到正确镜像。已有沙盒保留自己的 `sandboxes.backup_enabled` 和 `session_persist`。
+[生产站点示例](../production/site.example.yaml) 的 `businessTemplateCode` 为 `standard`。发布前需登记并启用对应业务模板。预热和未单独指定模板的默认沙盒均使用该绑定。`interactiveTemplate` 提供 `CUBE_TEMPLATE` 的值，不能替代缺失的显式绑定。已有沙盒保留自己的 `sandboxes.backup_enabled` 和 `session_persist`。
 
 ## 放置企业插件
 

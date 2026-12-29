@@ -23,4 +23,5 @@ until docker exec "$pg" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && c
   sleep 1
 done
 echo TEMPORARY_POSTGRES_AND_MINIO_READY
+python3 deploy/intranet/k8s/migrate.py | docker exec -i "$pg" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1
 node --import tsx scripts/verify-local-e2e.ts

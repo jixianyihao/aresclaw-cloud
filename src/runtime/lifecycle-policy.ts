@@ -4,6 +4,10 @@ export interface SandboxPolicy {
   sessionPersist: boolean
 }
 
+export function sessionsExcluded(policy: SandboxPolicy) {
+  return policy.backupEnabled && !policy.sessionPersist
+}
+
 // A governance override must not discard the only copy of a persistent workspace.
 export function governedIdlePolicy(policy: SandboxPolicy, requested: SandboxPolicy['idlePolicy']) {
   return requested === 'kill' && !policy.backupEnabled ? policy.idlePolicy : requested

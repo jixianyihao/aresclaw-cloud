@@ -41,6 +41,6 @@ python3 k8s/deploy.py status
 | 登录异常 | 生产环境统一采用共享 OAuth，依赖 HTTPS、`ARES_STATE_KEY` 和匹配的 OIDC 配置；本机开发密码登录仅保存在进程内存，不写入 PG |
 | 归档失败 | 检查 S3 权限、磁盘、证书和容量。生产还需检查代理、来宾助手和备份锁删除权限。同步未完成时保留原实例排查 |
 
-本机 `local` 开发模式默认通过网关归档保存工作目录和 DSH 状态；生产 CubeSandbox 清单下的持久化按 [业务模板](../sql/README.md) 和单个沙盒的设置执行。`ARES_MAX_ARCHIVE_BYTES` 默认 100 MiB，约束网关传输的压缩归档。工作目录的单文件 100 MiB 过滤另行生效。调大前者不会取消后者。详见 [备份与恢复](../backup-proxy/README.md)。
+生产 CubeSandbox 通过来宾 `ac-backupd` 和 Restic 代理备份，持久化范围由[业务模板](../sql/README.md)和单个沙盒的设置决定。项目内超过 100 MiB 的单文件会被跳过，最终备份不完整时网关会阻止暂停或销毁运行实例。详见[备份与恢复](../backup-proxy/README.md)。
 
 备份两库、S3 数据、计算节点快照、Helm 配置和相应 Secret。开发环境另保留 `ac-bootstrap` 和网关数据卷。生产还需保留 `ac-restic-repository` 的仓库密码。恢复时隔离旧实例，检查存档和加密密钥是否匹配。

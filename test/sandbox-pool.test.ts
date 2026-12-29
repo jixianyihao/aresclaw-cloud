@@ -5,12 +5,13 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
-import { Environments, openDatabase } from '../src/agent/db.js'
+import { Environments, openDatabase, purgeExpiredPins } from '../src/agent/db.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
-import { BusinessTemplates } from '../src/agent/templates.js'
+import { BusinessTemplates, InvalidBusinessTemplate } from '../src/agent/templates.js'
 import { Sandboxes } from '../src/agent/sandboxes.js'
 import { SecretBox } from '../src/auth/seal.js'
 import { SessionStore } from '../src/auth/sessions.js'
+import { GuestRestoreFailed } from '../src/runtime/guest-backup.js'
 import { AccountSandboxPool, type AccountPoolOptions } from '../src/runtime/pool.js'
 import type { SandboxRuntime } from '../src/runtime/types.js'
 import { handlePortalApi } from '../src/server/portal-api.js'
@@ -42,6 +43,9 @@ async function fixture(t: TestContext, withGuest = true) {
       return
     }
     req.resume()
+    if (req.url === '/?token=restarted') {
+      return res.writeHead(302, { 'set-cookie': 'dsh=restarted; Path=/' }).end()
+    }
     if (req.url === '/?token=test') {
       const value = req.headers.cookie === 'w3-sso=device-b' ? 'second' : 'ok'
       return res.writeHead(302, { 'set-cookie': 'dsh=' + value + '; Path=/' }).end()
@@ -109,7 +113,9 @@ async function fixture(t: TestContext, withGuest = true) {
       events.push('snapshot')
       if (state.failBackup) throw Error('snapshot-failed')
       const snapshotId = (++state.snapshots).toString(16).padStart(64, '0')
-      await sandboxes.update(handle.sandboxId ?? handle.user, Number(epoch), { lastSnapshotId: snapshotId })
+      await sandboxes.update(handle.sandboxId ?? handle.user, Number(epoch), {
+        lastSnapshotId: snapshotId, lastSyncedAt: state.now, oversizedSkippedCount: state.skippedLargeFiles,
+      })
       return { snapshotId, skippedLargeFiles: state.skippedLargeFiles }
     },
     async restore(_handle, _epoch, snapshotId) { events.push('restore-' + snapshotId) },
@@ -171,6 +177,46 @@ for (const takeover of [false, true]) {
   })
 }
 
+for (const recovery of ['local', 'peer']) {
+  it(`preserves an unconfirmed destroy across reconciliation and retries on ${recovery}`, async t => {
+    const { db, pool, makePool, runtime, sandboxes, state, activeRuns } = await fixture(t)
+    const { handle } = await pool.wake(user)
+    await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
+    runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+    runtime.probeState = async () => 'running'
+    const destroy = t.mock.method(runtime, 'destroy')
+    destroy.mock.mockImplementationOnce(async () => { throw Error('delete failed') })
+    await assert.rejects(pool.sleep(user), /delete failed/)
+    const peer = makePool()
+    state.now += 4000
+    if (recovery === 'local') {
+      await pool.tick()
+      assert.equal((await sandboxes.get(user))?.state, 'pausing')
+      assert.equal((await activeRuns()).length, 1)
+      state.now += 2000
+      await pool.tick()
+      assert.equal(destroy.mock.callCount(), 2)
+    } else {
+      await assert.rejects(peer.wake(user), /background-task-active/)
+      const ids: string[] = []
+      runtime.destroyById = async id => {
+        ids.push(id)
+        if (ids.length === 1) throw Error('still unconfirmed')
+      }
+      await peer.tick()
+      assert.equal((await sandboxes.get(user))?.state, 'pausing')
+      assert.equal((await activeRuns()).length, 1)
+      state.now += 31_000
+      await peer.tick()
+      assert.deepEqual(ids, [handle.id, handle.id])
+      await pool.tick()
+      assert.equal(destroy.mock.callCount(), 1)
+    }
+    assert.equal((await sandboxes.get(user))?.state, 'terminated')
+    assert.equal((await activeRuns()).length, 0)
+  })
+}
+
 it('binds a second grant on a shared running route without recycling a rejected cookie', async t => {
   const { pool } = await fixture(t)
   const grant = (token: string) => ({ user, accessToken: async () => token, expired: () => false })
@@ -181,6 +227,21 @@ it('binds a second grant on a shared running route without recycling a rejected 
   assert.equal(await pool.resolveActive(user, b), null)
   assert.equal((await pool.resolveActive(user, a))?.dshCookie, 'dsh=ok')
   assert.equal(await pool.resolveActive(user, { ...b, user: 'other' }), null)
+})
+
+it('drops cached DSH sessions after the same VM publishes a new launch path', async t => {
+  const { pool, makePool, runtime, db } = await fixture(t)
+  const { handle } = await pool.wake(user)
+  runtime.resolveRunning = row => ({ handle, launchPath: row.launchPath!, dshPid: row.dshPid! })
+  const peer = makePool()
+  const grant = { user, accessToken: async () => 'device-b', expired: () => false }
+  await db.rows('UPDATE sandboxes SET dsh_cookie_enc=NULL WHERE sandbox_id=?', user)
+  assert.equal((await peer.resolveActive(user))?.dshCookie, 'dsh=ok')
+  assert.equal((await peer.resolveActive(user, grant))?.dshCookie, 'dsh=second')
+  await db.rows("UPDATE sandboxes SET launch_path='/?token=restarted',dsh_pid=43 WHERE sandbox_id=?", user)
+  assert.equal((await pool.resolveActive(user))?.dshCookie, 'dsh=restarted')
+  assert.equal((await peer.resolveActive(user))?.dshCookie, 'dsh=restarted')
+  assert.equal((await peer.resolveActive(user, grant))?.dshCookie, 'dsh=restarted')
 })
 
 it('counts the default sandbox exactly once, including before its first wake', async t => {
@@ -258,6 +319,63 @@ for (const local of [true, false]) for (const canPause of [true, false]) {
   })
 }
 
+for (const initialState of ['pausing', 'paused']) {
+  it(`advances past unconfirmed ${initialState} rows and wraps back to retry them`, async t => {
+    const { pool, runtime, db, state, sandboxes } = await fixture(t)
+    const seen: string[] = []
+    runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+    runtime.probeState = async id => {
+      seen.push(id)
+      return id === 'vm-33' ? 'paused' : 'unknown'
+    }
+    for (let n = 1; n <= 33; n++) {
+      const id = String(n).padStart(2, '0')
+      await db.rows(`INSERT INTO sandboxes (sandbox_id,owner_sub,name,cube_sandbox_id,sandbox_state)
+        VALUES (?,?,?,?,?)`, id, id, id, 'vm-' + id, initialState)
+    }
+    await db.rows(`INSERT INTO sandbox_runs (run_id,cube_sandbox_id,owner_sub,sandbox_id,lease_epoch,cpu_mcpu,mem_mb)
+      SELECT sandbox_id,cube_sandbox_id,owner_sub,sandbox_id,lease_epoch,1000,2048 FROM sandboxes`)
+    await pool.tick()
+    assert.equal(seen.length, 32)
+    state.now += 30_001
+    await pool.tick()
+    assert.equal((await sandboxes.get('33'))?.state, 'paused')
+    assert.equal((await db.rows('SELECT 1 FROM sandbox_runs WHERE ended_at IS NULL')).length, 32)
+    state.now += 30_001
+    await pool.tick()
+    assert.equal(seen.filter(id => id === 'vm-01').length, 2)
+  })
+}
+
+for (const recheck of ['overview', 'renewal']) {
+  it(`adopts a peer-confirmed pause on ${recheck} without losing the paused handle`, async t => {
+    const { pool, makePool, runtime, state, activeRuns } = await fixture(t)
+    const { handle } = await pool.wake(user)
+    const pause = runtime.pause!.bind(runtime)
+    runtime.pause = async h => {
+      await pause(h)
+      throw Error('lost confirmation')
+    }
+    runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+    runtime.probeState = async () => 'paused'
+    await assert.rejects(pool.sleep(user), /lost confirmation/)
+    assert.equal((await pool.getSharedStatus(user)).lastError, 'pause-unconfirmed')
+    const peer = makePool()
+    await peer.tick()
+    assert.equal((await peer.getSharedStatus(user)).state, 'paused')
+    assert.equal((await activeRuns()).length, 0)
+    if (recheck === 'renewal') {
+      state.now += 60_001
+      await pool.tick()
+    } else {
+      assert.equal((await pool.getSharedStatus(user)).state, 'paused')
+    }
+    assert.equal(pool.getStatus(user).state, 'paused')
+    assert.equal(pool.getStatus(user).lastError, null)
+    assert.equal((await pool.wake(user)).handle.id, handle.id)
+  })
+}
+
 it('keeps local attachment while a pause is being published', async t => {
   const { pool, runtime, sandboxes } = await fixture(t)
   await pool.wake(user)
@@ -271,6 +389,93 @@ it('keeps local attachment while a pause is being published', async t => {
   await pool.sleep(user)
   assert.equal(pool.getStatus(user).state, 'paused')
   assert.equal(detach.mock.callCount(), 0)
+})
+
+for (const concurrent of ['overview', 'renewal']) {
+  it(`keeps the instance attached during kill preflight with concurrent ${concurrent}`, async t => {
+    const { pool, runtime, sandboxes, state, db } = await fixture(t)
+    await pool.wake(user)
+    await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
+    const detach = t.mock.fn()
+    runtime.detach = detach
+    const update = sandboxes.update.bind(sandboxes)
+    t.mock.method(sandboxes, 'update', async (...args: Parameters<typeof update>) => {
+      const row = await update(...args)
+      if (args[2].state === 'pausing') {
+        if (concurrent === 'overview') await pool.getSharedStatus(user)
+        else {
+          state.now += 60_001
+          await pool.tick()
+        }
+        assert.equal(detach.mock.callCount(), 0)
+      }
+      return row
+    })
+    await pool.sleep(user)
+    assert.equal(state.snapshots, 1)
+    assert.equal(state.destroys, 1)
+    assert.equal((await sandboxes.get(user))?.state, 'terminated')
+  })
+}
+
+it('repairs purged work pins and drains a pending renewal before releasing', async t => {
+  const { makePool, db } = await fixture(t)
+  const environments = new Environments(db, 30_000)
+  const pool = makePool(undefined, undefined, {
+    native: { environments, enabled: () => true, earlyMs: 1000, batchSize: 2 },
+  })
+  await pool.wake(user)
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const work = await pool.beginWebWork(user, user)
+  assert.ok(work)
+  await pool.use(user, async () => {
+    const records = () => db.rows('SELECT pin_id FROM ac_sandbox_pins WHERE sandbox_id=? ORDER BY pin_id', user)
+    const before = await records()
+    assert.equal(before.length, 2)
+    await db.rows('UPDATE ac_sandbox_pins SET expires_ms=0 WHERE sandbox_id=?', user)
+    await purgeExpiredPins(db)
+    assert.equal((await records()).length, 0)
+    t.mock.timers.tick(30_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(await records(), before)
+  })
+  const gate = Promise.withResolvers<void>()
+  const pin = environments.pin.bind(environments)
+  const renew = t.mock.method(environments, 'pin', async (...args: Parameters<typeof pin>) => {
+    await gate.promise
+    return pin(...args)
+  })
+  t.mock.timers.tick(20_000)
+  assert.equal(renew.mock.callCount(), 1)
+  const closing = work.release()
+  gate.resolve()
+  await closing
+  await work.release()
+  assert.equal(await environments.hasActivePin(user), false)
+})
+
+it('repairs missing WebSocket pins without reviving a connection closed during renewal', async t => {
+  const { makePool, db } = await fixture(t)
+  const environments = new Environments(db, 30_000)
+  const pool = makePool(undefined, undefined, {
+    native: { environments, enabled: () => true, earlyMs: 1000, batchSize: 2 },
+  })
+  await pool.wake(user)
+  await assert.rejects(pool.beginWs('other', user))
+  assert.equal(pool.getStatus(user).wsConnections, 0)
+  assert.equal(await environments.hasActivePin(user, true), false)
+  const { release } = await pool.beginWs(user)
+  await db.rows('DELETE FROM ac_sandbox_pins WHERE sandbox_id=?', user)
+  await pool.tick()
+  assert.equal(await environments.hasActivePin(user, true), true)
+  const renew = environments.pinBatch.bind(environments)
+  t.mock.method(environments, 'pinBatch', async (...args: Parameters<typeof renew>) => {
+    await release()
+    return renew(...args)
+  })
+  await pool.tick()
+  assert.equal(await environments.hasActivePin(user, true), false)
+  assert.equal(pool.getStatus(user).wsConnections, 0)
 })
 
 it('uses the same template idle time locally and remotely without governance overrides', async t => {
@@ -392,6 +597,8 @@ it('keeps other sandboxes visible and a cached pause safe when the default templ
   await db.rows("INSERT INTO business_templates VALUES ('developer','dev',0,1),('standard','std',1,1)")
   const pool = makePool(new BusinessTemplates(db, 'dev', 'developer'), new UserGovernanceStore(db))
   const second = await pool.createSandbox(user, 'Second')
+  assert.equal((await pool.listSandboxes(user))[0]?.profileUnavailable, true)
+  assert.equal((await pool.getUserGovernanceSummary(user))?.profileUnavailable, true)
   assert.deepEqual((await pool.listSandboxes(user)).map(s => s.sandboxId), [user, second.sandboxId])
   assert.deepEqual((await pool.listProfiles()).map(p => p.code), ['standard'])
   await assert.rejects(pool.wake(user), /disabled/)
@@ -403,6 +610,29 @@ it('keeps other sandboxes visible and a cached pause safe when the default templ
   state.now += 90_000_000
   await pool.tick()
   assert.equal((await sandboxes.get(user))?.state, 'paused')
+})
+
+it('checks the bound template before resuming a pause on either gateway', async t => {
+  const { db, makePool, state, sandboxes, activeRuns } = await fixture(t)
+  await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN)')
+  await db.rows("INSERT INTO business_templates VALUES ('developer','dev',1)")
+  const templates = new BusinessTemplates(db, 'dev', 'developer')
+  const pool = makePool(templates)
+  const peer = makePool(templates)
+  const { handle } = await pool.wake(user)
+  await pool.sleep(user)
+  for (const change of ['enabled=0', "enabled=1,cube_template_id=''"]) {
+    await db.rows('UPDATE business_templates SET ' + change)
+    for (const target of [peer, pool]) {
+      await assert.rejects(target.wake(user), InvalidBusinessTemplate)
+      assert.equal((await sandboxes.get(user))?.state, 'paused')
+      assert.equal((await activeRuns()).length, 0)
+    }
+  }
+  assert.equal(state.connects, 0)
+  await db.rows("UPDATE business_templates SET cube_template_id='dev'")
+  assert.equal((await pool.wake(user)).handle.id, handle.id)
+  assert.equal(state.creates, 1)
 })
 
 it('keeps a remote VM alive without reclaiming it when its template is disabled', async t => {
@@ -730,6 +960,32 @@ for (const scenario of ['resumed', 'paused again', 'resumed after a failed delet
   })
 }
 
+for (const observer of ['overview', 'periodic']) {
+  it(`only clears a backup failure on later success via ${observer}`, async t => {
+    const { pool, db, state } = await fixture(t)
+    await pool.wake(user)
+    const publish = (id: string, at: number) => db.rows(
+      'UPDATE sandboxes SET last_snapshot_id=?,last_synced_at=? WHERE sandbox_id=?',
+      id, new Date(at).toISOString(), user,
+    )
+    const observe = async () => {
+      if (observer === 'overview') return (await pool.getSharedStatus(user)).syncError
+      await pool.sync(user, 'periodic')
+      return pool.getStatus(user).syncError
+    }
+    // The gateway has not polled since the background backup.
+    await publish('before', state.now - 1000)
+    state.failBackup = true
+    await assert.rejects(pool.sync(user), /snapshot-failed/)
+    assert.equal(await observe(), 'snapshot-failed')
+    await publish('same-time', state.now)
+    assert.equal(await observe(), 'snapshot-failed')
+    await publish('after', state.now + 1000)
+    state.now += 2000
+    assert.equal(await observe(), null)
+  })
+}
+
 it('forces a fresh guest snapshot before kill, aborts on failure and restores the committed snapshot', async t => {
   const { db, makePool, state, events, activeRuns, sandboxes, guestBackup } = await fixture(t)
   const governance = new UserGovernanceStore(db)
@@ -768,6 +1024,307 @@ it('forces a fresh guest snapshot before kill, aborts on failure and restores th
   assert.notEqual((await pool.wake(user)).handle.id, original.handle.id)
   assert.ok(events.includes('restore-' + final.lastSnapshotId))
   assert.equal(events.filter(event => event === 'init').length, 1)
+})
+
+it('replaces a peer handle for the same VM when DSH has restarted before the next shutdown', async t => {
+  const { pool, makePool, runtime, db, sandboxes, state } = await fixture(t)
+  const { handle } = await pool.wake(user)
+  await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
+  const pids = new WeakMap([[handle, 42]])
+  const stopped: number[] = []
+  runtime.attachRunning = async row => {
+    const attached = { ...handle }
+    pids.set(attached, row.dshPid!)
+    return attached
+  }
+  runtime.detach = h => { pids.delete(h) }
+  runtime.control.stopDsh = async h => {
+    stopped.push(pids.get(h)!)
+    pids.delete(h)
+  }
+  runtime.control.startDshAndWait = async h => {
+    if (!pids.has(h)) pids.set(h, 43)
+    return { dshPid: pids.get(h)!, launchPath: '/?token=test' }
+  }
+  const peer = makePool()
+  await peer.wake(user)
+  state.failBackup = true
+  await assert.rejects(pool.sleep(user), /snapshot-failed/)
+  assert.equal((await sandboxes.get(user))?.dshPid, 43)
+  state.failBackup = false
+  await peer.sleep(user)
+  assert.deepEqual(stopped, [42, 43])
+  assert.equal(state.destroys, 1)
+})
+
+for (const retry of ['wake', 'reconcile']) {
+  it(`keeps a running VM closed after failed backup and DSH restart until ${retry} verifies DSH`, async t => {
+    const { pool, makePool, runtime, db, sandboxes, state, activeRuns } = await fixture(t)
+    const { handle } = await pool.wake(user)
+    await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
+    runtime.attachRunning = async () => ({ ...handle })
+    runtime.detach = () => {}
+    runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+    runtime.probeState = async () => 'running'
+    runtime.destroyById = async () => { state.destroys++ }
+    state.failBackup = true
+    let ready = false
+    t.mock.method(runtime.control!, 'startDshAndWait', async () => {
+      if (!ready) throw Error('restart-failed')
+      return { dshPid: 43, launchPath: '/?token=test' }
+    })
+    await assert.rejects(pool.sleep(user), /snapshot-failed/)
+    const peer = makePool()
+    await peer.tick()
+    assert.equal((await sandboxes.get(user))?.state, 'pausing')
+    assert.equal(await peer.beginWebWork(user, user), null)
+    await assert.rejects(peer.wake(user), /restart-failed/)
+    assert.equal((await activeRuns()).length, 1)
+    ready = true
+    if (retry === 'wake') {
+      assert.equal((await pool.wake(user)).handle.id, handle.id)
+    } else {
+      state.now += 31_000
+      await peer.tick()
+    }
+    assert.equal((await sandboxes.get(user))?.dshPid, 43)
+    assert.equal((await pool.getSharedStatus(user)).state, 'running')
+    const work = await peer.beginWebWork(user, user)
+    assert.ok(work)
+    work.release()
+    assert.equal(state.creates, 1)
+    assert.equal(state.destroys, 0)
+    assert.equal((await activeRuns()).length, 1)
+  })
+}
+
+for (const failure of ['timeout', 'pid-write']) {
+  it(`cleans up an unrecorded DSH process on ${failure} before a peer retries`, async t => {
+    const { pool, makePool, runtime, db, sandboxes, state } = await fixture(t)
+    const { handle } = await pool.wake(user)
+    await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
+    runtime.attachRunning = async () => ({ ...handle })
+    runtime.detach = () => {}
+    state.failBackup = true
+    const pids = new WeakMap([[handle, 42]])
+    let listening: number | undefined = 42
+    let next = 43
+    t.mock.method(runtime.control, 'stopDsh', async (h: typeof handle) => {
+      if ((pids.get(h) ?? 42) === listening) listening = undefined
+    })
+    t.mock.method(runtime.control, 'startDshAndWait', async (h: typeof handle) => {
+      if (listening) throw Error('EADDRINUSE')
+      listening = next++
+      pids.set(h, listening)
+      if (listening === 43 && failure === 'timeout') throw Error('startup timeout')
+      return { dshPid: listening, launchPath: '/?token=test' }
+    })
+    const update = sandboxes.update.bind(sandboxes)
+    t.mock.method(sandboxes, 'update', async (...args: Parameters<typeof update>) => {
+      if (args[2].dshPid === 43 && failure === 'pid-write') throw Error('write failed')
+      return update(...args)
+    })
+    await assert.rejects(pool.sleep(user), /snapshot-failed/)
+    assert.equal(listening, undefined)
+    assert.equal((await makePool().wake(user)).handle.id, handle.id)
+    assert.equal(listening, 44)
+    assert.equal((await sandboxes.get(user))?.pendingAction, null)
+    assert.equal(state.destroys, 0)
+  })
+}
+
+for (const failure of ['lost-lease', 'lost-ack']) {
+  it('never destroys an instance published before ' + failure, async t => {
+    const { pool, makePool, db, runtime, sandboxes, state, activeRuns } = await fixture(t)
+    const peer = makePool()
+    let handle: Awaited<ReturnType<typeof runtime.create>>
+    const create = runtime.create.bind(runtime)
+    runtime.create = async (...args) => (handle = await create(...args))
+    runtime.detach = () => {}
+    runtime.attachRunning = async () => ({ ...handle })
+    runtime.resolveRunning = row => ({ handle, launchPath: row.launchPath!, dshPid: row.dshPid! })
+    const update = sandboxes.update.bind(sandboxes)
+    let work: Awaited<ReturnType<typeof pool.beginWebWork>>
+    sandboxes.update = async (...args) => {
+      const row = await update(...args)
+      if (args[2].state === 'running') {
+        if (failure === 'lost-lease') {
+          await db.rows('UPDATE ac_environments SET expires_ms=0 WHERE account=?', user)
+          assert.equal((await peer.wake(user)).handle.id, handle.id)
+        }
+        work = await peer.beginWebWork(user, user)
+        assert.equal((await work?.resolveActive())?.handle.id, handle.id)
+        if (failure === 'lost-ack') throw Error('publication-ack-lost')
+      }
+      return row
+    }
+    try {
+      await assert.rejects(pool.wake(user), failure === 'lost-ack' ? /publication-ack-lost/ : /environment-lease-lost/)
+      assert.equal(state.destroys, 0)
+      assert.equal((await peer.getSharedStatus(user)).state, 'running')
+      assert.equal((await activeRuns()).length, 1)
+    } finally {
+      work?.release()
+    }
+  })
+}
+
+for (const deleted of [false, true]) {
+  it('tracks a VM even when provider setup fails before create returns, deleted=' + deleted, async t => {
+    const { pool, runtime, activeRuns, sandboxes, makePool } = await fixture(t)
+    const create = t.mock.method(runtime, 'create', async (...args: Parameters<typeof runtime.create>) => {
+      await args[1].onAllocated!('early-vm')
+      throw Error('envd init failed')
+    })
+    runtime.probeState = async () => deleted ? 'missing' : 'running'
+    await assert.rejects(pool.wake(user), /envd init failed/)
+    const row = await sandboxes.get(user)
+    assert.equal(row?.cubeSandboxId, deleted ? null : 'early-vm')
+    assert.equal(row?.state, deleted ? 'terminated' : 'restoring')
+    assert.equal((await activeRuns()).length, deleted ? 0 : 1)
+    if (!deleted) {
+      await assert.rejects(makePool().wake(user))
+      assert.equal(create.mock.callCount(), 1)
+    }
+  })
+}
+
+for (const committed of [false, true]) {
+  it('tracks a single allocation through a lost bind response, committed=' + committed, async t => {
+    const { pool, makePool, db, runtime, sandboxes, activeRuns } = await fixture(t)
+    const write = db.write.bind(db)
+    const create = t.mock.method(runtime, 'create', async (_user, options) => {
+      t.mock.method(db, 'write', async (key, fn) => {
+        if (committed) await write(key, fn)
+        else await write(key, async rows => {
+          await fn(rows)
+          throw Error('rollback')
+        })
+        throw Error('ack lost')
+      }, { times: 1 })
+      await options.onAllocated('allocated-vm')
+      throw Error('setup and delete failed')
+    })
+    runtime.probeState = async () => 'running'
+    runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+    await assert.rejects(pool.wake(user), /setup and delete failed/)
+    assert.equal(create.mock.callCount(), 1)
+    assert.equal((await sandboxes.get(user))?.cubeSandboxId, 'allocated-vm')
+    assert.deepEqual((await activeRuns()).map(row => row.cube_sandbox_id), ['allocated-vm'])
+    const deleted: string[] = []
+    runtime.destroyById = async id => { deleted.push(id) }
+    await makePool().tick()
+    assert.deepEqual(deleted, ['allocated-vm'])
+    assert.equal((await activeRuns()).length, 0)
+  })
+}
+
+for (const persistentlyDown of [false, true]) {
+  it('blocks duplicate creation when both binding and cleanup fail, still offline=' + persistentlyDown, async t => {
+    const { pool, makePool, db, runtime, sandboxes, activeRuns } = await fixture(t)
+    await db.rows('INSERT INTO tenant_quotas(owner_sub,max_running_sandboxes) VALUES(?,1)', user)
+    const write = db.write.bind(db)
+    const create = t.mock.method(runtime, 'create', async (_user, options) => {
+      t.mock.method(db, 'write', async (key, fn) => write(key, async rows => {
+        await fn(rows)
+        throw Error('binding rollback')
+      }), { times: persistentlyDown ? 3 : 2 })
+      await options.onAllocated('pending-vm')
+      throw Error('unexpected successful allocation')
+    })
+    runtime.probeState = async () => 'unknown'
+    runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+    await assert.rejects(pool.wake(user), /binding rollback/)
+    const peer = makePool()
+    await assert.rejects(peer.wake(user), persistentlyDown ? /environment-lease-lost/ : /background-task-active/)
+    assert.equal(create.mock.callCount(), 1)
+    assert.equal((await activeRuns()).length, 1)
+    if (persistentlyDown) {
+      assert.equal((await sandboxes.get(user))?.state, 'restoring')
+      await db.rows("UPDATE sandboxes SET restore_deadline='2001-01-01 00:00:00' WHERE sandbox_id=?", user)
+      create.mock.restore()
+      await peer.wake(user)
+    } else {
+      assert.equal((await sandboxes.get(user))?.cubeSandboxId, 'pending-vm')
+      runtime.probeState = async () => 'missing'
+      await peer.tick()
+      assert.equal((await activeRuns()).length, 0)
+    }
+  })
+}
+
+it('rolls back termination if closing the run fails and lets a peer recover the quota', async t => {
+  const { pool, makePool, db, runtime, sandboxes, activeRuns } = await fixture(t)
+  await db.rows('INSERT INTO tenant_quotas(owner_sub,max_running_sandboxes) VALUES(?,1)', user)
+  const other = await pool.createSandbox(user, 'Other')
+  await db.rows(`CREATE TEMP TRIGGER fail_release BEFORE UPDATE OF ended_at ON sandbox_runs
+    WHEN NEW.end_reason='startup-failed' BEGIN SELECT RAISE(ABORT, 'release failed'); END`)
+  t.mock.method(runtime, 'create', async (_user, options) => {
+    await options.onAllocated('failed-vm')
+    throw Error('init failed')
+  }, { times: 1 })
+  runtime.probeState = async () => 'missing'
+  runtime.reconcile = async () => ({ lost: new Set(), running: new Map() })
+  await assert.rejects(pool.wake(user))
+  assert.equal((await sandboxes.get(user))?.cubeSandboxId, 'failed-vm')
+  assert.equal((await activeRuns()).length, 1)
+  await db.rows('DROP TRIGGER fail_release')
+  const peer = makePool()
+  await peer.tick()
+  assert.equal((await activeRuns()).length, 0)
+  assert.equal((await sandboxes.get(user))?.state, 'terminated')
+  await peer.wake(user, undefined, other.sandboxId)
+})
+
+it('keeps failed restores charged until a peer confirms VM deletion', async t => {
+  const { pool, makePool, db, runtime, guestBackup, state, activeRuns, sandboxes } = await fixture(t)
+  await pool.wake(user)
+  await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
+  await pool.sleep(user)
+  const failed = () => db.rows("SELECT * FROM sandbox_runs WHERE sandbox_id=? AND end_reason='restore-failed'", user)
+  t.mock.method(runtime, 'create', async () => { throw Error('create failed') }, { times: 1 })
+  await assert.rejects(pool.wake(user), /create failed/)
+  assert.equal((await failed()).length, 0)
+  t.mock.method(guestBackup, 'restore', async () => { throw Error('RESTIC_PASSWORD is required') }, { times: 1 })
+  await assert.rejects(pool.wake(user), /RESTIC_PASSWORD/)
+  assert.equal((await failed()).length, 0)
+  const restore = t.mock.method(guestBackup, 'restore', async () => { throw new GuestRestoreFailed() })
+  await assert.rejects(pool.wake(user), /restore failed/)
+  assert.equal(state.destroys, 3)
+  assert.equal((await activeRuns()).length, 0)
+  const runs = await failed()
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0]!.cube_sandbox_id, 'cube-3')
+  assert.ok(runs[0]!.ended_at)
+  t.mock.method(runtime, 'destroy', async () => { throw Error('delete failed') })
+  await assert.rejects(pool.wake(user), /restore failed/)
+  assert.equal((await failed()).length, 1)
+  const peer = makePool()
+  const id = 'cube-4'
+  assert.equal((await activeRuns())[0]?.cube_sandbox_id, id)
+  assert.equal((await activeRuns())[0]?.expires_ms, null)
+  assert.equal((await sandboxes.get(user))?.state, 'restoring')
+  await assert.rejects(peer.wake(user))
+  assert.equal(state.creates, 4)
+  // Per-instance recovery must still make progress when listing the fleet is unavailable.
+  runtime.reconcile = async () => { throw Error('list unavailable') }
+  runtime.probeState = async () => 'running'
+  const deletes: string[] = []
+  runtime.destroyById = async cube => {
+    deletes.push(cube)
+    if (deletes.length === 1) throw Error('still live')
+  }
+  await peer.tick()
+  assert.equal((await activeRuns()).length, 1)
+  await assert.rejects(pool.wake(user))
+  assert.equal(state.creates, 4)
+  state.now += 31_000
+  await peer.tick()
+  assert.deepEqual(deletes, [id, id])
+  assert.equal((await activeRuns()).length, 0)
+  assert.equal((await sandboxes.get(user))?.state, 'terminated')
+  restore.mock.restore()
+  assert.equal((await peer.wake(user)).handle.id, 'cube-5')
 })
 
 it('never boots a backed-up CubeSandbox when guest backup is unavailable', async t => {
@@ -921,7 +1478,85 @@ it('reconcile probes live VM state before releasing dangling quota and allows su
   assert.equal((await activeRuns()).length, 1)
 })
 
-it('boots a default sandbox when business_templates exists without a standard row and default template is unset', async t => {
+it('uses the registered standard for standby, first wake and recreation on another gateway', async t => {
+  const { db, makePool, runtime } = await fixture(t)
+  await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
+  await db.rows("INSERT INTO business_templates VALUES ('standard','dsh-std',1,1),('developer','dsh-dev',1,1)")
+  const templates = new BusinessTemplates(db, 'dsh-dev')
+  const governance = new UserGovernanceStore(db)
+  const pool = makePool(templates, governance)
+  const create = t.mock.method(runtime, 'create')
+  const { handle } = await pool.wake(user)
+  await pool.controlSandbox(user, 'destroy', handle.id)
+  await makePool(templates, governance).wake(user)
+  assert.deepEqual(create.mock.calls.map(c => c.arguments[1].template), ['dsh-std', 'dsh-std'])
+  assert.equal(await templates.forAccount(''), 'dsh-std')
+})
+
+it('isolates a malformed visible template without hiding healthy sandboxes or allowing fallback creation', async t => {
+  const { db, makePool } = await fixture(t)
+  await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
+  await db.rows("INSERT INTO business_templates VALUES ('standard','dsh-std',1,1),('developer','',1,1)")
+  const templates = new BusinessTemplates(db, 'fallback', 'standard')
+  const pool = makePool(templates, new UserGovernanceStore(db))
+  const named = await pool.createSandbox(user, 'Valid', 'standard')
+  await pool.wake(user)
+  assert.deepEqual((await pool.listProfiles()).map(p => p.code), ['standard'])
+  assert.deepEqual((await pool.listSandboxes(user)).map(s => s.sandboxId).sort(), [user, named.sandboxId].sort())
+  await assert.rejects(pool.createSandbox(user, 'Invalid', 'developer'), /missing, invalid or disabled/)
+  await db.rows("UPDATE business_templates SET cube_template_id='dsh-dev' WHERE code='developer'")
+  assert.deepEqual((await pool.listProfiles()).map(p => p.code), ['developer', 'standard'])
+  await db.rows('DROP TABLE business_templates')
+  await db.rows('CREATE TABLE business_templates(code TEXT)')
+  await assert.rejects(pool.listProfiles(), /no such column/)
+})
+
+for (const binding of ['account', 'policy']) {
+  it('keeps named sandboxes usable when a virtual default has a broken ' + binding + ' binding', async t => {
+    const { db, makePool, state } = await fixture(t)
+    await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
+    await db.rows("INSERT INTO business_templates VALUES ('standard','dsh-std',1,1),('developer','',1,1)")
+    const templates = new BusinessTemplates(db, 'fallback', 'standard',
+      binding === 'account' ? JSON.stringify({ [user]: 'developer' }) : undefined)
+    const governance = new UserGovernanceStore(db)
+    if (binding === 'policy') await governance.upsertUserPolicy(user, { profileCode: 'developer' })
+    const pool = makePool(templates, governance)
+    const named = await pool.createSandbox(user, 'Valid', 'standard')
+    await pool.wake(user, undefined, named.sandboxId)
+    const peer = makePool(templates, governance)
+    const [placeholder, actual] = await peer.listSandboxes(user)
+    assert.equal(placeholder?.profileCode, 'developer')
+    assert.equal(placeholder?.profileUnavailable, true)
+    assert.equal(placeholder?.allowSkillInstall, false)
+    assert.equal(actual?.state, 'running')
+    const summary = await peer.getUserGovernanceSummary(user)
+    assert.equal(summary?.policy.profileCode, 'developer')
+    assert.equal(summary?.profileUnavailable, true)
+    assert.equal(summary?.sandboxes.length, 1)
+    await assert.rejects(peer.wake(user), /missing, invalid or disabled/)
+    assert.equal(state.creates, 1)
+    await db.rows("UPDATE business_templates SET cube_template_id='dsh-dev' WHERE code='developer'")
+    assert.equal((await peer.listSandboxes(user))[0]?.profileUnavailable, undefined)
+    assert.equal((await peer.getUserGovernanceSummary(user))?.profileUnavailable, undefined)
+  })
+}
+
+it('rejects a missing standard before allocation without blocking named developer sandboxes', async t => {
+  const { db, makePool, state, sandboxes } = await fixture(t)
+  await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
+  await db.rows("INSERT INTO business_templates VALUES ('developer','dsh-dev',1,1)")
+  const pool = makePool(new BusinessTemplates(db, 'dsh-fallback'), new UserGovernanceStore(db))
+  await assert.rejects(pool.wake(user), /missing, invalid or disabled/)
+  assert.equal(state.creates, 0)
+  assert.equal(await sandboxes.get(user), null)
+  const named = await pool.createSandbox(user, 'Named', 'developer')
+  await pool.wake(user, undefined, named.sandboxId)
+  assert.equal((await pool.listSandboxes(user))[0]?.profileUnavailable, true)
+  assert.ok((await pool.listSandboxes(user)).some(s => s.sandboxId === named.sandboxId && s.state === 'running'))
+  assert.equal((await pool.getUserGovernanceSummary(user))?.sandboxes.length, 1)
+})
+
+it('boots a default sandbox when business_templates is empty and default template is unset', async t => {
   const { db, makePool, sandboxes, state } = await fixture(t)
   await db.rows('CREATE TABLE business_templates(code TEXT, cube_template_id TEXT, enabled BOOLEAN, visible BOOLEAN)')
   const templates = new BusinessTemplates(db, 'dsh-fallback')
@@ -966,6 +1601,20 @@ it('evicts a standalone sandbox when admin governance overrides it to pause and 
   await assert.rejects(peerFail.sync(user, 'manual', second.sandboxId), /dsh-attach-failed/)
   startDsh.mock.restore()
   assert.equal(detachCount, 1)
+})
+
+it('reports session exclusions from the saved sandbox on both gateways and on sync', async t => {
+  const { pool, makePool, db, serviceUrl } = await fixture(t)
+  await db.rows('INSERT INTO sandboxes(sandbox_id,owner_sub,name,backup_enabled,session_persist) VALUES (?,?,?,1,0)', user, user, user)
+  const peer = makePool()
+  assert.equal((await peer.getSharedStatus(user)).sessionsExcluded, true)
+  await pool.wake(user)
+  assert.equal((await peer.getSharedStatus(user)).sessionsExcluded, true)
+  const overview = await (await fetch(serviceUrl + '/_ac/api/overview')).json()
+  assert.equal(overview.sandbox.sessionsExcluded, true)
+  const saved = await (await fetch(serviceUrl + '/_ac/api/sync', { method: 'POST' })).json()
+  assert.ok(saved.snapshotId)
+  assert.equal(saved.sessionsExcluded, true)
 })
 
 it('reports skippedLargeFiles from /_ac/api/sync for partial saves', async t => {

@@ -45,22 +45,21 @@ export async function restore(web, db, cube, outage, ask = operator) {
   const before = await read()
   requireCheck(before.backup_enabled, 'start-with-backups-enabled')
   const node = await host(cube, before, id)
-  // Keep file name and file payload completely independent so echoing the file name
-  // (e.g. "File not found: ac-check-....txt") can never satisfy content verification.
   const file = 'ac-check-' + randomBytes(6).toString('hex') + '.txt'
   const payload = 'VERIFIED-' + randomBytes(12).toString('hex')
   let sessionId = ''
   let fixtureInstance = ''
+  const verifyFile = async code => {
+    const result = await web.rpcArgs('workspaceFiles/read', { workspaceFileScopeId: sessionId, path: file, range: {} })
+    requireCheck(result?.text === payload && result.bytes === Buffer.byteLength(payload) && result.eof === true, code)
+  }
 
   try {
     const written = Date.now()
     sessionId = await web.create()
-    const writeTurn = await web.chat(
-      sessionId,
-      `请使用 shell 工具执行 printf %s '${payload}' > ./${file} && cat ./${file}，然后仅回复 ${payload}。`,
-    )
-    requireCheck(writeTurn.response.includes(payload), 'fixture-write-failed')
     fixtureInstance = before.cube_sandbox_id
+    await web.chat(sessionId, `请使用 shell 工具执行 printf %s '${payload}' > ./${file}，然后仅回复 OK。`)
+    await verifyFile('fixture-write-failed')
 
     const synced = await web.api('/_ac/api/sync', {})
     const fresh = await read()
@@ -86,11 +85,7 @@ export async function restore(web, db, cube, outage, ask = operator) {
 
     const listed = await web.rpc('session/list', {})
     requireCheck(Array.isArray(listed?.items) && listed.items.some(item => item.sessionId === sessionId), 'session-not-restored')
-    const verifyTurn = await web.chat(
-      sessionId,
-      `请使用 shell 工具读取 ./${file} 的内容并仅原样输出，不要修改文件。`,
-    )
-    requireCheck(verifyTurn.response.includes(payload), 'fixture-verify-failed')
+    await verifyFile('fixture-verify-failed')
     fixtureInstance = after.cube_sandbox_id
 
     report({
@@ -119,10 +114,11 @@ export async function restore(web, db, cube, outage, ask = operator) {
 export async function failedRestore(web, db, config) {
   await web.ready()
   const before = await defaultSandbox(db, web.account)
-  requireCheck(before.last_snapshot_id && !before.cube_sandbox_id, 'expected-offline-snapshot')
+  requireCheck(before.backup_enabled && /^[a-f0-9]{64}$/.test(before.last_snapshot_id) &&
+    !before.cube_sandbox_id, 'expected-offline-snapshot')
   await listCubeSandboxes(config)
   const listRuns = async () => (await db.query(
-    'SELECT run_id, cube_sandbox_id, ended_at, end_reason FROM sandbox_runs WHERE sandbox_id=$1',
+    'SELECT run_id, cube_sandbox_id, lease_epoch, ended_at, end_reason FROM sandbox_runs WHERE sandbox_id=$1',
     [web.account],
   )).rows
   const existingRunIds = new Set((await listRuns()).map(r => r.run_id))
@@ -143,11 +139,10 @@ export async function failedRestore(web, db, config) {
 
   const active = await listCubeSandboxes(config)
   const newRuns = (await listRuns()).filter(r => !existingRunIds.has(r.run_id))
-  // Require at least one replacement VM to have been allocated & bound (entered restore), then cleaned up.
   requireCheck(
-    newRuns.length > 0 &&
-      newRuns.some(r => Boolean(r.cube_sandbox_id)) &&
-      newRuns.every(r => r.ended_at && (!r.cube_sandbox_id || !active.has(r.cube_sandbox_id))),
+    newRuns.length === 1 && newRuns.every(r =>
+      r.end_reason === 'restore-failed' && String(r.lease_epoch) === String(after.lease_epoch) &&
+      r.ended_at && r.cube_sandbox_id && !active.has(r.cube_sandbox_id)),
     'failed-restore-cleanup-unconfirmed',
   )
 

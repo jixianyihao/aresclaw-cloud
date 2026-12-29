@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { Pool } from 'pg'
-import { Environments, OwnerBusy, postgresRows, type Database, type Ownership } from '../agent/db.js'
+import { Environments, OwnerBusy, postgresPool, postgresRows, type Database, type Ownership } from '../agent/db.js'
 import { validUsername } from '../auth/accounts.js'
 import { nativeRepository, required, validSandboxId } from './config.js'
 
@@ -75,9 +74,7 @@ export async function collectRepositories(rows: Database['rows'], run: Run, appl
 if (import.meta.main) {
   const args = process.argv.slice(2)
   if (args.length && (args.length !== 1 || args[0] !== '--apply')) throw Error('Usage: gc.js [--apply]')
-  const database = new Pool({
-    connectionString: required('GC_DATABASE_URL'), max: 1, connectionTimeoutMillis: 5000, statement_timeout: 10_000,
-  })
+  const database = postgresPool(required('GC_DATABASE_URL'), 1)
   const execute = promisify(execFile)
   try {
     const result = await collectRepositories(postgresRows(database), async (sandboxId, command, signal, ownerSub) => {

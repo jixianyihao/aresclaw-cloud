@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SessionStore, UserSession } from '../auth/sessions.js'
+import { InvalidBusinessTemplate } from '../agent/templates.js'
 import type { AccountSandboxPool, SandboxSummaryView } from '../runtime/pool.js'
 import { readJsonBody, sendJson } from './http-util.js'
 import { isValidSandboxId, sandboxEntryUrl } from './sandbox-route.js'
@@ -85,7 +86,7 @@ export async function handlePortalApi(
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode
       if (code && err instanceof Error) return sendJson(res, code, { error: err.message }), true
-      if (err instanceof Error && /Business template/.test(err.message)) {
+      if (err instanceof InvalidBusinessTemplate) {
         return sendJson(res, 400, { error: 'invalid-profile' }), true
       }
       throw err
@@ -136,7 +137,13 @@ export async function handlePortalApi(
     deps.sessions.touch(user)
     deps.pool.recordActivity?.(sandboxId)
     const grant = deps.session ? deps.sessions.dshGrant(deps.session) : undefined
-    await deps.pool.wake(user, grant, sandboxId)
+    try {
+      await deps.pool.wake(user, grant, sandboxId)
+    } catch (err) {
+      if (!(err instanceof InvalidBusinessTemplate)) throw err
+      sendJson(res, 409, { error: 'profile-unavailable' })
+      return true
+    }
     sendJson(res, 200, {
       state: 'running',
       sandbox_id: sandboxId,
@@ -152,6 +159,7 @@ export async function handlePortalApi(
     const skippedLargeFiles = summary?.skippedLargeFiles ?? deps.pool.getStatus?.(sandboxId)?.skippedLargeFiles ?? 0
     sendJson(res, 200, {
       backupEnabled: summary?.backupEnabled ?? false,
+      sessionsExcluded: summary?.sessionsExcluded,
       reused: summary?.reused ?? false,
       snapshotId: summary?.snapshotId ?? null,
       updatedAt: summary?.syncedAt ?? null,

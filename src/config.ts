@@ -169,6 +169,9 @@ export function loadConfig(): AppConfig {
 
   let cube: CubeConfig | undefined
   if (mode === 'cubesandbox') {
+    if (process.env.NODE_ENV === 'production' && !process.env.ARES_DATABASE_URL?.trim()) {
+      throw Error('ARES_DATABASE_URL is required for production CubeSandbox')
+    }
     const apiKey = process.env.CUBE_API_KEY?.trim()
     if (!apiKey) throw new Error('CUBE_API_KEY is required for CubeSandbox')
     const origin = (value: string) => {

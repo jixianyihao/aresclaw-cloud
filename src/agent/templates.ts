@@ -1,5 +1,6 @@
 import type { Database } from './db.js'
 import type { SandboxPolicy } from '../runtime/lifecycle-policy.js'
+import { logWarn } from '../server/log.js'
 
 type IdlePolicy = SandboxPolicy['idlePolicy']
 
@@ -19,6 +20,7 @@ export interface SandboxProfile {
   defaultCpuMcpu: number
   defaultMemMb: number
   visible: boolean
+  enabled?: boolean
 }
 
 export const BUILTIN_PROFILES: Record<string, Omit<SandboxProfile, 'cubeTemplateId'>> = {
@@ -84,10 +86,13 @@ export class InvalidBusinessTemplate extends Error {
   constructor() { super('Business template is missing, invalid or disabled') }
 }
 
-function mapProfileRow(row: Record<string, unknown>, fallbackTemplate: string): SandboxProfile {
+const templateCode = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/
+
+function mapProfileRow(row: Record<string, unknown>): SandboxProfile {
   const code = String(row.code)
+  if (!templateCode.test(code)) throw new InvalidBusinessTemplate()
   const base = BUILTIN_PROFILES[code] ?? BUILTIN_PROFILES.standard!
-  const cubeTemplateId = String(row.cube_template_id || fallbackTemplate)
+  const cubeTemplateId = String(row.cube_template_id ?? '')
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(cubeTemplateId)) {
     throw new InvalidBusinessTemplate()
   }
@@ -116,12 +121,14 @@ function mapProfileRow(row: Record<string, unknown>, fallbackTemplate: string): 
     defaultCpuMcpu: asIntOrNull(row.default_cpu_mcpu, base.defaultCpuMcpu) ?? base.defaultCpuMcpu,
     defaultMemMb: asIntOrNull(row.default_mem_mb, base.defaultMemMb) ?? base.defaultMemMb,
     visible: asBool(row.visible, base.visible),
+    enabled: asBool(row.enabled, true),
   }
 }
 
 /** Only operator-owned bindings can supply a template code. Never accept a raw template from a browser. */
 export class BusinessTemplates {
   private readonly codes = new Map<string, string>()
+  private invalidVisible = new Set<string>()
 
   constructor(private db: Database, private fallback: string, private defaultCode?: string, bindings?: string) {
     if (!bindings) return
@@ -141,7 +148,7 @@ export class BusinessTemplates {
   }
 
   async byCode(code: string, mode?: 'inspect'): Promise<SandboxProfile> {
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(code)) {
+    if (!templateCode.test(code)) {
       throw new InvalidBusinessTemplate()
     }
     const rows = await this.db.rows<Record<string, unknown>>(
@@ -152,29 +159,48 @@ export class BusinessTemplates {
     if (rows.length !== 1) {
       throw new InvalidBusinessTemplate()
     }
-    return mapProfileRow(rows[0]!, this.fallback)
+    return mapProfileRow(rows[0]!)
+  }
+
+  private async isEmpty() {
+    return (await this.db.rows('SELECT 1 FROM business_templates LIMIT 1')).length === 0
+  }
+
+  private missingLocalTable(err: unknown) {
+    return this.db.dialect === 'sqlite' && err instanceof Error && /no such table: business_templates/i.test(err.message)
+  }
+
+  private assignedCode(account: string) {
+    return this.codes.get(account) || this.defaultCode
   }
 
   async profileForAccount(account: string, explicitCode?: string, mode?: 'inspect'): Promise<SandboxProfile> {
-    const assigned = this.codes.get(account) || this.defaultCode
-    const code = explicitCode || assigned
-    if (!code) return this.defaultProfile('standard')
+    const assigned = this.assignedCode(account)
+    const code = explicitCode || assigned || 'standard'
     try {
       return await this.byCode(code, mode)
     } catch (err) {
-      // Allow implicit default 'standard' when business_templates exists with 0 rows and no operator template is assigned.
       if (err instanceof InvalidBusinessTemplate && !assigned && code === 'standard') {
-        const existing = await this.db.rows('SELECT 1 FROM business_templates LIMIT 1').catch(() => null)
-        if (existing && existing.length === 0) return this.defaultProfile('standard')
-        throw err
+        if (await this.isEmpty()) return this.defaultProfile()
+        if (mode === 'inspect' && !explicitCode) return { ...this.defaultProfile(), enabled: false }
       }
-      // Allow known builtin profiles when business_templates has not been created (e.g. standalone SQLite dev DB).
-      const msg = err instanceof Error ? err.message : String(err)
-      if (/no such table|does not exist/i.test(msg)) {
+      if (this.missingLocalTable(err)) {
         if (Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, code)) return this.defaultProfile(code)
         throw new InvalidBusinessTemplate()
       }
       throw err
+    }
+  }
+
+  // Read-only views may describe a broken binding. Never supply an alternative VM image.
+  async describeAccount(account: string, explicitCode?: string) {
+    try {
+      const profile = await this.profileForAccount(account, explicitCode, 'inspect')
+      return { ...profile, profileUnavailable: profile.enabled === false || undefined }
+    } catch (err) {
+      if (!(err instanceof InvalidBusinessTemplate)) throw err
+      const code = explicitCode || this.assignedCode(account) || 'standard'
+      return { code, allowSkillInstall: false, profileUnavailable: true }
     }
   }
 
@@ -183,17 +209,28 @@ export class BusinessTemplates {
       const rows = await this.db.rows<Record<string, unknown>>(
         'SELECT * FROM business_templates WHERE enabled AND visible ORDER BY code ASC',
       )
-      return rows.map((row) => mapProfileRow(row, this.fallback))
+      const visible: SandboxProfile[] = []
+      const invalid = new Set<string>()
+      for (const row of rows) {
+        try {
+          visible.push(mapProfileRow(row))
+        } catch (err) {
+          if (!(err instanceof InvalidBusinessTemplate)) throw err
+          const code = String(row.code)
+          invalid.add(code)
+          if (!this.invalidVisible.has(code)) logWarn('INVALID_BUSINESS_TEMPLATE', { code })
+        }
+      }
+      this.invalidVisible = invalid
+      if (!rows.length && !this.defaultCode && await this.isEmpty()) return [this.defaultProfile()]
+      return visible
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (!/no such table|does not exist/i.test(msg)) throw err
+      if (!this.missingLocalTable(err)) throw err
     }
     return [this.defaultProfile('standard'), this.defaultProfile('developer')]
   }
 
   async forAccount(account: string): Promise<string> {
-    const code = this.codes.get(account) || this.defaultCode
-    if (!code) return this.fallback
-    return (await this.byCode(code)).cubeTemplateId
+    return (await this.profileForAccount(account)).cubeTemplateId
   }
 }

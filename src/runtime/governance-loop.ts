@@ -11,7 +11,7 @@ import { TaskBusy, type NativePolicy } from '../agent/native.js'
 import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
 import type { GatewayCache } from '../storage/redis.js'
 import type { SyncReason } from '../storage/types.js'
-import type { ActiveEntry, LifecycleEvent, SleepCommand, SyncSummary } from './pool-types.js'
+import { matchesRunningDsh, type ActiveEntry, type LifecycleEvent, type SleepCommand, type SyncSummary } from './pool-types.js'
 import type { SandboxRuntime } from './types.js'
 import type { BackupControl } from './sandbox-run.js'
 import { logWarn } from '../server/log.js'
@@ -46,6 +46,7 @@ export interface GovernanceLoopHost {
   invalidateRoute: (sandboxId: string) => Promise<void>
   detachLocalEntry: (sandboxId: string, entry: ActiveEntry) => void
   recheckPause: (sandboxId: string, entry: ActiveEntry) => Promise<SandboxRecord | null | undefined>
+  restartDsh: (row: SandboxRecord, owner: Ownership) => Promise<unknown>
   forget: (sandboxId: string, entry: ActiveEntry, reason?: string) => Promise<void>
   finishDestroy: (entry: ActiveEntry, owner: Ownership) => Promise<void>
   discardDetachedLocked: (user: string, sandboxId: string, target: { pause: SandboxRecord }, owner: Ownership) => Promise<boolean>
@@ -67,6 +68,8 @@ export class PoolGovernanceLoop {
   private election?: Promise<boolean>
   private nextActivity = 0
   private nextReconcile = 0
+  private pausedAfter = ''
+  private transitionAfter = ''
   private maintenance?: Promise<void>
   private cleanup?: Promise<void>
   private reconciling?: Promise<void>
@@ -203,16 +206,11 @@ export class PoolGovernanceLoop {
     try {
       if (entry.paused) {
         entry.paused.checkedAt = this.host.clock()
-        if (entry.state === 'error') {
-          const row = await this.host.sandboxes.get(sandboxId)
-          if (!row || row.state !== 'paused' || row.cubeSandboxId !== entry.handle.id) {
-            this.host.detachLocalEntry(sandboxId, entry)
-          }
-        }
+        if (entry.state === 'error') await this.host.recheckPause(sandboxId, entry)
         return
       }
       const row = await this.host.sandboxes.get(sandboxId)
-      if (!row || row.state !== 'running' || row.cubeSandboxId !== entry.handle.id) {
+      if (!matchesRunningDsh(entry, row)) {
         this.host.detachLocalEntry(sandboxId, entry)
         return
       }
@@ -294,26 +292,72 @@ export class PoolGovernanceLoop {
     this.host.emit(sandboxId, 'error', 'sandbox-lost')
   }
 
+  private async retryPendingAction(target: Pick<SandboxRecord, 'sandboxId' | 'cubeSandboxId' | 'leaseEpoch' | 'state' | 'pendingAction'>) {
+    const { sandboxId: id, cubeSandboxId: cubeId, leaseEpoch: epoch, state, pendingAction } = target
+    const { runtime, entries, sandboxes } = this.host
+    if (!cubeId || entries.get(id)?.pendingDestroy) return false
+    try {
+      return await this.host.withUserLock(id, () => this.host.withTransitionLock(id, async owner => {
+        const row = await sandboxes.get(id)
+        if (!row || row.cubeSandboxId !== cubeId || row.leaseEpoch !== epoch || entries.get(id)?.pendingDestroy) return false
+        if (row.state !== state || row.pendingAction !== pendingAction) return false
+        await owner.check()
+        if (pendingAction === 'restart') {
+          const local = entries.get(id)
+          if (local) this.host.detachLocalEntry(id, local)
+          if (runtime.extendById) {
+            const { timeoutSeconds } = await this.host.effectiveTiming(row.ownerSub, row)
+            await runtime.extendById(cubeId, timeoutSeconds * 1000)
+          }
+          await this.host.restartDsh(row, owner)
+        } else if ((state === 'restoring' || pendingAction === 'destroy') && runtime.destroyById) {
+          await runtime.destroyById(cubeId)
+          return true
+        }
+        return false
+      }))
+    } catch (err) {
+      if (!(err instanceof OwnerBusy)) logWarn('SANDBOX_TRANSITION_RETRY_FAILED', { sandboxId: id, state, pendingAction }, err)
+      return false
+    }
+  }
+
   private async reconcile(): Promise<void> {
-    const { lost } = await this.host.runtime.reconcile!()
+    const { lost } = await this.host.runtime.reconcile!().catch(err => {
+      logWarn('SANDBOX_FLEET_RECONCILE_FAILED', undefined, err)
+      // A failed listing confirms no losses. Known transition IDs can still be probed.
+      return { lost: new Set<string>() }
+    })
     const allLost = new Set(lost)
     await this.host.sandboxes.lost(lost)
     if (this.host.runtime.probeState) {
-      const dangling = await this.host.sandboxes.danglingPausedRuns()
+      // Advance even when provider probes are inconclusive. Retry from the start after the last page.
+      const limit = 32
+      const dangling = await this.host.sandboxes.danglingPausedRuns(limit, this.pausedAfter)
+      this.pausedAfter = dangling.length === limit ? dangling[limit - 1]!.sandboxId : ''
       for (const run of dangling) {
         if (await this.host.runtime.probeState(run.cubeSandboxId) === 'paused') {
           await this.host.sandboxes.releaseRunIfPaused(run.runId, run.sandboxId, run.cubeSandboxId)
         }
       }
-      const stuck = await this.host.sandboxes.stuckPausing()
+      const stuck = await this.host.sandboxes.stuckTransitions(limit, this.transitionAfter)
+      this.transitionAfter = stuck.length === limit ? stuck[limit - 1]!.sandboxId : ''
       for (const row of stuck) {
-        const live = await this.host.runtime.probeState(row.cubeSandboxId)
+        let live = await this.host.runtime.probeState(row.cubeSandboxId)
+        if ((row.state === 'restoring' || row.pendingAction) && live !== 'missing') {
+          if (row.pendingAction === 'restart' && live !== 'running') continue
+          const deleted = await this.retryPendingAction(row)
+          if (!deleted) continue
+          live = 'missing'
+        }
         if (live === 'paused' || live === 'running') {
           const healed = await this.host.sandboxes.reconcilePausing(row.sandboxId, row.leaseEpoch, row.cubeSandboxId, live)
           if (healed) {
             if (live === 'paused') await this.host.invalidateRoute(row.sandboxId)
             const local = this.host.entries.get(row.sandboxId)
-            if (local && local.handle.id === row.cubeSandboxId && local.state === 'error') {
+            if (local?.paused && local.lastError === 'pause-unconfirmed') {
+              await this.host.recheckPause(row.sandboxId, local)
+            } else if (local && local.handle.id === row.cubeSandboxId && local.state === 'error' && !local.pendingDestroy) {
               await this.host.withUserLock(row.sandboxId, async () => {
                 if (this.host.entries.get(row.sandboxId) === local && local.state === 'error') {
                   this.host.detachLocalEntry(row.sandboxId, local)

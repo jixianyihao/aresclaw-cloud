@@ -10,6 +10,7 @@ import {
 } from './governance-schema.js'
 import { PolicyStore } from './policy-store.js'
 import { SandboxCatalog } from './sandbox-catalog.js'
+import { ArtifactUsage, type ObjectListing } from './artifact-usage.js'
 
 export * from './governance-schema.js'
 export { PolicyStore } from './policy-store.js'
@@ -24,10 +25,10 @@ export class UserGovernanceStore {
   readonly policies: PolicyStore
   readonly catalog: SandboxCatalog
 
-  constructor(private readonly db: Database) {
+  constructor(private readonly db: Database, objects?: ObjectListing) {
     const ensure = () => this.ensure()
     this.policies = new PolicyStore(db, ensure)
-    this.catalog = new SandboxCatalog(db, ensure)
+    this.catalog = new SandboxCatalog(db, ensure, objects && new ArtifactUsage(objects))
   }
 
   ensure(): Promise<void> {
@@ -75,10 +76,17 @@ export class UserGovernanceStore {
   }
   clusterOverview(): Promise<ClusterOverview> { return this.catalog.clusterOverview() }
 
+  private async summaryPolicy(ownerSub: string, templates?: BusinessTemplates) {
+    const override = await this.getUserPolicy(ownerSub)
+    const profile = await templates?.describeAccount(ownerSub, override?.profileCode ?? undefined)
+    const policy = await this.policies.resolveEffectivePolicy(ownerSub, profile, override)
+    return { policy, profileUnavailable: profile?.profileUnavailable }
+  }
+
   async getUserSandboxSummary(ownerSub: string, templates?: BusinessTemplates) {
-    const [records, { effective: policy }, usage] = await Promise.all([
+    const [records, { policy, profileUnavailable }, usage] = await Promise.all([
       this.catalog.listForOwner(ownerSub),
-      this.profilePolicy(ownerSub, templates, { mode: 'inspect' }),
+      this.summaryPolicy(ownerSub, templates),
       this.catalog.storageUsage(ownerSub),
     ])
     const sandboxes = records.map(({ cube_sandbox_id: _private, ...sandbox }) => sandbox)
@@ -89,12 +97,13 @@ export class UserGovernanceStore {
       ownerSub,
       sandboxes,
       policy,
+      profileUnavailable,
       storage: {
         filesBytes, sessionsBytes, artifactsBytes, totalBytes,
         workspaceUsageAvailable: false,
         quotaBytes: policy.s3QuotaBytes,
         quotaPct,
-        warning: quotaPct >= 80,
+        warning: policy.s3QuotaBytes > 0 && totalBytes * 100 >= policy.s3QuotaBytes * 80,
       },
     }
   }

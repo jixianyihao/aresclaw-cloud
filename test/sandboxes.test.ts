@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
@@ -9,6 +9,51 @@ import { Environments, openDatabase, type Database } from '../src/agent/db.js'
 import { Sandboxes } from '../src/agent/sandboxes.js'
 import { UserGovernanceStore } from '../src/agent/governance.js'
 import { BUILTIN_PROFILES } from '../src/agent/templates.js'
+
+it('checks the PostgreSQL release before startup and never creates missing tables', async t => {
+  const dir = new URL('../deploy/intranet/sql/migrations/', import.meta.url)
+  const versions = await Promise.all((await readdir(dir)).filter(name => name.endsWith('.sql')).sort().map(async name => ({
+    version: name.slice(0, -4),
+    sha256: createHash('sha256').update((await readFile(new URL(name, dir), 'utf8')).replaceAll('\r\n', '\n')).digest('hex'),
+  })))
+  let history = versions.slice(0, -1)
+  let fieldMissing = false
+  const queries: string[] = []
+  t.mock.method(Pool.prototype, 'query', async (sql: string) => {
+    queries.push(sql)
+    if (sql.includes('ac_schema_migrations')) return { rows: history }
+    if (fieldMissing && sql.includes('pending_action')) throw Object.assign(Error('missing column'), { code: '42703' })
+    return { rows: [] }
+  })
+  t.mock.method(Pool.prototype, 'connect', async () => { throw Error('unexpected database write') })
+  const start = () => openDatabase('', 'postgres://localhost/unused')
+  await assert.rejects(start(), /migrat/i)
+  history = versions.map(row => ({ ...row, sha256: '0'.repeat(64) }))
+  await assert.rejects(start(), /migrat/i)
+  // An older gateway can keep running during an additive upgrade.
+  history = [...versions, { version: '999_future', sha256: 'a'.repeat(64) }]
+  fieldMissing = true
+  await assert.rejects(start(), /migrat/i)
+  fieldMissing = false
+  const db = await start()
+  try {
+    await new Sandboxes(db).ensure()
+    await new UserGovernanceStore(db).ensure()
+    assert.ok(queries.some(q => q.includes('business_templates')))
+    assert.ok(queries.every(q => !/\b(CREATE|ALTER|INSERT|UPDATE|DELETE)\b/i.test(q)))
+  } finally { await db.close() }
+})
+
+it('verifies public indexes regardless of PostgreSQL search path and identifier quoting', { skip: !process.env.ARES_TEST_PG }, async () => {
+  const url = new URL(process.env.ARES_TEST_PG!)
+  url.searchParams.set('options', '-c search_path=pg_catalog -c quote_all_identifiers=on')
+  const db = await openDatabase('', url.toString())
+  try {
+    assert.equal((await db.rows('SHOW quote_all_identifiers'))[0]?.quote_all_identifiers, 'on')
+    const lease = await new Environments(db, 60_000).acquire(randomUUID())
+    await lease.release()
+  } finally { await db.close() }
+})
 
 async function fixture(work: (db: Database, a: Sandboxes, b: Sandboxes) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'ac-sandboxes-'))
@@ -111,10 +156,14 @@ it('deletes completed runs on delete and refuses to remove live reservations', (
     const id = randomUUID()
     await run.bind(id)
     await a.update(sandboxId, leaseEpoch, { state: 'running', cubeSandboxId: id })
-    await a.update(sandboxId, leaseEpoch, { state: 'terminated' })
-    await assert.rejects(b.deleteSandbox(account, sandboxId), { statusCode: 409 })
-    await run.release('destroyed')
+    await a.terminate((await a.get(sandboxId))!, 'destroyed')
     await lease.release()
+    const pending = await new Environments(db, 60_000).acquire(sandboxId)
+    const current = await a.claim(sandboxId, pending.holder, { ownerSub: account })
+    const reservation = await a.reserve({ ownerSub: account, sandboxId, leaseEpoch: current.leaseEpoch })
+    await assert.rejects(b.deleteSandbox(account, sandboxId), { statusCode: 409 })
+    await reservation.release('cancelled')
+    await pending.release()
     await assert.rejects(b.deleteSandbox('other', sandboxId), { statusCode: 409 })
     await b.deleteSandbox(account, sandboxId)
     assert.equal(await a.get(sandboxId), null)
@@ -146,7 +195,7 @@ it('fences stale lease epochs, seals runtime credentials on sandboxes, and batch
 
     await assert.rejects(a.update(account, 1, { envdTokenEnc: 'clear' }), /unsealed/)
     const cubeSandboxId = randomUUID()
-    await a.update(account, 1, {
+    const running = await a.update(account, 1, {
       state: 'running', cubeSandboxId, dshPid: 42, launchPath: '/?token=abc',
       vmCreatedAt: now, envdTokenEnc: 'v1:sealed-envd', trafficTokenEnc: 'v1:sealed-traffic',
       repoInitialized: true, lastSnapshotId: 'snapshot', templateId: 'dsh-interactive',
@@ -155,7 +204,7 @@ it('fences stale lease epochs, seals runtime credentials on sandboxes, and batch
     assert.equal((await a.listActiveBindings()).some(r => r.cubeSandboxId === cubeSandboxId), true)
 
     await lease.release()
-    await assert.rejects(a.update(account, 1, { state: 'terminated' }), { statusCode: 409 })
+    await assert.rejects(a.terminate(running, 'destroyed'), { statusCode: 409 })
     const fresh = await new Environments(db, 60_000).acquire(account)
     const next = await b.claim(account, fresh.holder)
     assert.equal(next.leaseEpoch, 2)
@@ -165,8 +214,9 @@ it('fences stale lease epochs, seals runtime credentials on sandboxes, and batch
     assert.equal(next.lastSnapshotId, 'snapshot')
     assert.equal(next.repoInitialized, true)
     await assert.rejects(a.claim(account, lease.holder), { statusCode: 409 })
-    await assert.rejects(a.update(account, 1, { state: 'terminated' }), { statusCode: 409 })
-    const ended = await b.update(account, 2, { state: 'terminated' })
+    await assert.rejects(a.terminate(running, 'destroyed'), { statusCode: 409 })
+    await assert.rejects(b.terminate({ ...next, cubeSandboxId: 'stale' }, 'destroyed'), { statusCode: 409 })
+    const ended = await b.terminate(next, 'destroyed')
     assert.equal(ended.envdTokenEnc, null)
     assert.equal(ended.trafficTokenEnc, null)
     assert.equal(ended.dshPid, null)
@@ -204,14 +254,22 @@ it('reserves once, transfers the same VM to a fresh owner and retains history ac
     await assert.rejects(resumed.renew(), /reservation-lost/)
   }))
 
-it('allows a new owner to replace a VM bound before its predecessor crashed during restore', () =>
+it('fences a VM bound before a crash during restore until its deletion is confirmed', () =>
   fixture(async (db, a, b) => {
     const { account, lease, request } = await owned(db, a)
     const uncommitted = await a.reserve(request)
     const stale = await a.acquireRestore(account, 1)
     const oldId = randomUUID()
-    await uncommitted.bind(oldId)
+    await uncommitted.bind(oldId, true)
+    await uncommitted.bind(oldId, true)
+    await assert.rejects(uncommitted.bind(randomUUID(), true), { statusCode: 409 })
+    assert.ok(!(await b.stuckTransitions()).some(r => r.cubeSandboxId === oldId))
     await lease.release()
+    assert.ok((await b.stuckTransitions()).some(r => r.cubeSandboxId === oldId))
+    const blocked = await new Environments(db, 60_000).acquire(account)
+    await assert.rejects(b.claim(account, blocked.holder), { statusCode: 409 })
+    await blocked.release()
+    await b.lost(new Set([oldId]))
     const next = await owned(db, b, account)
     const run = await b.reserve(next.request)
     const restore = await b.acquireRestore(account, 2)

@@ -5,7 +5,7 @@ import { Environments, type Ownership } from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import { InvalidBusinessTemplate, type SandboxProfile } from '../agent/templates.js'
 import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
-import { lifecycleTiming } from './lifecycle-policy.js'
+import { lifecycleTiming, sessionsExcluded } from './lifecycle-policy.js'
 import { SandboxRun, type BackupControl } from './sandbox-run.js'
 import type { SyncReason } from '../storage/types.js'
 import { DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
@@ -14,9 +14,10 @@ import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 import { GovernanceObserver } from './governance-observer.js'
 import { logError, logWarn } from '../server/log.js'
 import { PoolGovernanceLoop } from './governance-loop.js'
-import { SandboxRouteCoordinator } from './route-cache.js'
+import { SandboxRouteCoordinator, type RouteCheck } from './route-cache.js'
 import { SandboxManager } from './sandbox-manager.js'
-import { SandboxSleepCoordinator } from './sleep-coordinator.js'
+import { observeSnapshot, SandboxSleepCoordinator } from './sleep-coordinator.js'
+import { matchesRunningDsh } from './pool-types.js'
 import type {
   AccountPoolOptions,
   ActiveEntry,
@@ -80,7 +81,7 @@ export class AccountSandboxPool {
   private readonly podId = randomUUID()
   private readonly wsCounts = new Map<string, number>()
   private readonly wsPins = new Map<string, string>()
-  private readonly activeWorkCleanups = new Set<() => void>()
+  private readonly activeWorkCleanups = new Set<() => Promise<void>>()
   private readonly pendingActivity = new Map<string, number>()
   private readonly lastRedisActivity = new Map<string, number>()
   private timer: NodeJS.Timeout | null = null
@@ -184,6 +185,7 @@ export class AccountSandboxPool {
       invalidateRoute: (sandboxId) => this.invalidateRoute(sandboxId),
       detachLocalEntry: (sandboxId, entry) => this.detachLocalEntry(sandboxId, entry),
       recheckPause: async (id, entry) => (await this.validateLocalPause(id, entry, false)).current,
+      restartDsh: (row, owner) => this.tryFastAttachRunning(row, undefined, owner),
       forget: (sandboxId, entry, reason) => this.forget(sandboxId, entry, reason),
       finishDestroy: (entry, owner) => this.finishDestroy(entry, owner),
       discardDetachedLocked: (user, sandboxId, target, owner) => this.discardDetachedLocked(user, sandboxId, target, owner),
@@ -388,97 +390,111 @@ export class AccountSandboxPool {
     if (entry) entry.wsConnections = next
   }
 
-  async beginWs(sandboxId: string): Promise<() => Promise<void>> {
-    const next = (this.wsCounts.get(sandboxId) ?? 0) + 1
-    this.wsCounts.set(sandboxId, next)
-    const entry = this.entries.get(sandboxId)
-    if (entry) entry.wsConnections = next
-    // Each connection gets its own unique pinId so an async unpin from a closed socket
-    // can never delete a freshly opened reconnect's pin.
+  async beginWs(user: string, sandboxId = user) {
+    this.adjustWsCount(sandboxId, 1)
     const pinId = `ws:${this.podId}:${randomUUID()}`
-    if (this.native) {
-      this.wsPins.set(pinId, sandboxId)
-      await this.native.environments.pin(sandboxId, 60_000, pinId).catch(() => {})
-    }
-    let released = false
-    return async () => {
-      if (released) return
-      released = true
-      const cur = Math.max(0, (this.wsCounts.get(sandboxId) ?? 1) - 1)
-      if (cur > 0) this.wsCounts.set(sandboxId, cur)
-      else this.wsCounts.delete(sandboxId)
-      const currentEntry = this.entries.get(sandboxId)
-      if (currentEntry) currentEntry.wsConnections = cur
-      if (this.wsPins.delete(pinId)) {
-        await this.native?.environments.unpin(pinId).catch(() => {})
+    const env = this.native?.environments
+    let check: RouteCheck | undefined
+    if (env) {
+      try {
+        await env.pin(sandboxId, 60_000, pinId)
+        const row = await this.sandboxes.get(sandboxId)
+        if (row?.state !== 'running' || row.ownerSub !== user) throw new TaskBusy()
+        // A socket protects against eviction but does not exclude explicit sleep.
+        check = { row, publish: false }
+        this.wsPins.set(pinId, sandboxId)
+      } catch (err) {
+        this.adjustWsCount(sandboxId, -1)
+        await env.unpin(pinId).catch(() => {})
+        throw err
       }
     }
+    let released = false
+    const release = async () => {
+      if (released) return
+      released = true
+      this.adjustWsCount(sandboxId, -1)
+      if (this.wsPins.delete(pinId)) await env?.unpin(pinId).catch(() => {})
+    }
+    return { release, resolveActive: (grant?: WebGrant) => this.router.resolveActive(user, grant, sandboxId, check) }
   }
 
   private async renewWsPins(): Promise<void> {
     if (!this.native || !this.wsPins.size) return
-    await this.native.environments.renewPins([...this.wsPins.keys()], 60_000).catch(() => {})
+    const env = this.native.environments
+    const pins = [...this.wsPins]
+    try {
+      await env.pinBatch(pins, 60_000)
+    } catch (err) {
+      logWarn('WS_PIN_RENEW_FAILED', undefined, err)
+    } finally {
+      // A socket may have closed while the upsert was in flight.
+      const closed = pins.filter(([id]) => !this.wsPins.has(id))
+      await Promise.allSettled(closed.map(([id]) => env.unpin(id)))
+    }
   }
 
-  /**
-   * Dekker fence for mutating Web RPCs (e.g. POST /api/session/prompt):
-   * inserts a shared work pin BEFORE checking that PG sandboxes.sandbox_state='running'.
-   * Pair with sleepLocked() which writes 'pausing' BEFORE reading schedules or snapshotting.
-   */
-  async beginWebWork(
-    user: string,
-    sandboxId: string,
-    isAborted?: () => boolean,
-  ): Promise<(() => void) | null> {
-    if (isAborted?.()) return null
+  private async pinWork(sandboxId: string, beatMs: number, ttlMs: number, isAborted?: () => boolean) {
     this.pins.set(sandboxId, (this.pins.get(sandboxId) ?? 0) + 1)
-    let sharedPinId: string | undefined
+    const env = this.native?.environments
     const releaseLocal = () => {
       const count = (this.pins.get(sandboxId) ?? 1) - 1
       if (count > 0) this.pins.set(sandboxId, count)
       else this.pins.delete(sandboxId)
     }
-    const cleanupEarly = async () => {
-      if (sharedPinId) await this.native?.environments.unpin(sharedPinId).catch(() => {})
-      releaseLocal()
-    }
+    let id: string | undefined
     try {
-      if (this.native) sharedPinId = await this.native.environments.pin(sandboxId, 30_000)
+      id = await env?.pin(sandboxId, ttlMs)
+    } catch (err) {
+      releaseLocal()
+      throw err
+    }
+    let renewing: Promise<void> | undefined
+    let closing: Promise<void> | undefined
+    const heartbeat = env && id ? setInterval(() => {
+      if (isAborted?.()) return void release()
+      if (renewing || closing) return
+      // Upsert the original ID in case a peer purged it during a DB outage.
+      renewing = env.pin(sandboxId, ttlMs, id)
+        .then(() => {}, err => { logWarn('WORK_PIN_RENEW_FAILED', { sandboxId }, err) })
+        .finally(() => { renewing = undefined })
+    }, beatMs).unref() : undefined
+    const release = () => {
+      if (closing) return closing
+      if (heartbeat) clearInterval(heartbeat)
+      releaseLocal()
+      closing = (async () => {
+        if (renewing) await renewing
+        if (id) await env?.unpin(id).catch(err => logWarn('WORK_PIN_RELEASE_FAILED', { sandboxId }, err))
+        this.activeWorkCleanups.delete(release)
+      })()
+      return closing
+    }
+    this.activeWorkCleanups.add(release)
+    return release
+  }
+
+  // Pin before reading 'running'. Sleep performs the inverse check after writing 'pausing'.
+  async beginWebWork(user: string, sandboxId: string, isAborted?: () => boolean) {
+    if (isAborted?.()) return null
+    const release = await this.pinWork(sandboxId, 10_000, 30_000, isAborted)
+    try {
+      const row = isAborted?.() ? null : await this.sandboxes.get(sandboxId)
       if (isAborted?.()) {
-        await cleanupEarly()
-        return null
-      }
-      const row = await this.sandboxes.get(sandboxId)
-      if (isAborted?.()) {
-        await cleanupEarly()
+        await release()
         return null
       }
       if (!row || row.ownerSub !== user || row.state !== 'running') {
-        await cleanupEarly()
+        await release()
         await this.invalidateRoute(sandboxId)
         return null
       }
-      const heartbeat = sharedPinId ? setInterval(() => {
-        if (isAborted?.()) {
-          release()
-          return
-        }
-        void this.native?.environments.renewPin(sharedPinId!, 30_000).catch(() => {})
-      }, 10_000) : undefined
-      heartbeat?.unref()
-      let released = false
-      const release = () => {
-        if (released) return
-        released = true
-        this.activeWorkCleanups.delete(release)
-        if (heartbeat) clearInterval(heartbeat)
-        if (sharedPinId) void this.native?.environments.unpin(sharedPinId).catch(() => {})
-        releaseLocal()
+      return {
+        release,
+        resolveActive: (grant?: WebGrant) => this.router.resolveActive(user, grant, sandboxId, { row, publish: true }),
       }
-      this.activeWorkCleanups.add(release)
-      return release
     } catch (err) {
-      await cleanupEarly()
+      await release()
       throw err
     }
   }
@@ -496,6 +512,7 @@ export class AccountSandboxPool {
     const lastActive = this.loop.lastActiveAt(entry)
     return {
       state: entry.state,
+      sessionsExcluded: sessionsExcluded(entry.run.row) || undefined,
       skippedLargeFiles: entry.run.skippedLargeFiles,
       id: entry.handle.id,
       provider: entry.handle.provider,
@@ -506,14 +523,14 @@ export class AccountSandboxPool {
       lastSnapshotId: entry.run.row.lastSnapshotId,
       idleDeadline: !entry.paused && idleMs && lastActive > 0 ? lastActive + idleMs : null,
       wsConnections: entry.wsConnections,
-      syncError: entry.syncError,
+      syncError: entry.syncError?.message ?? null,
       lastError: entry.lastError,
     }
   }
 
   async getSharedStatus(user: string, sandboxId = user, view: 'full' | 'summary' = 'full'): Promise<SandboxStatusView> {
     const cached = this.entries.get(sandboxId)
-    if (cached?.paused && (cached.state === 'paused' || cached.pendingDestroy)) {
+    if (cached?.paused && cached.state !== 'waking') {
       await this.validateLocalPause(sandboxId, cached, false)
     }
     const local = this.getStatus(sandboxId)
@@ -521,7 +538,7 @@ export class AccountSandboxPool {
     if (local.id) {
       if (local.state === 'running') {
         const row = await this.sandboxes.get(sandboxId)
-        if (!row || row.ownerSub !== user || row.state !== 'running' || row.cubeSandboxId !== local.id) {
+        if (!cached || !matchesRunningDsh(cached, row) || row.ownerSub !== user) {
           const entry = this.entries.get(sandboxId)
           if (entry !== cached || entry?.state !== 'running') return this.getStatus(sandboxId)
           this.detachLocalEntry(sandboxId, entry)
@@ -531,16 +548,14 @@ export class AccountSandboxPool {
             const lastActive = Math.max(row.lastActiveAt, this.loop.lastActiveAt(cached))
             local.idleDeadline = idleMs && lastActive > 0 ? lastActive + idleMs : null
           }
-          if (cached && row.lastSnapshotId && row.lastSnapshotId !== cached.lastConfirmedSnapshotId) {
-            cached.lastConfirmedSnapshotId = row.lastSnapshotId
-            cached.lastSyncedAt = row.lastSyncedAt
-            cached.syncError = null
-            cached.syncFailures = 0
-            local.syncError = null
+          if (cached) {
+            observeSnapshot(cached, row.lastSnapshotId, row.lastSyncedAt)
+            local.syncError = cached.syncError?.message ?? null
           }
           local.lastSyncedAt = row.lastSyncedAt ?? local.lastSyncedAt
           local.lastSnapshotId = row.lastSnapshotId ?? local.lastSnapshotId
           local.skippedLargeFiles = row.oversizedSkippedCount
+          local.sessionsExcluded = sessionsExcluded(row) || undefined
           return local
         }
       } else {
@@ -548,30 +563,27 @@ export class AccountSandboxPool {
       }
     }
     const row = await this.sandboxes.get(sandboxId)
-    if (row && row.ownerSub === user && row.cubeSandboxId && (row.state === 'running' || row.state === 'paused')) {
+    if (!row || row.ownerSub !== user) return this.getStatus(sandboxId)
+    const status = {
+      ...this.getStatus(sandboxId),
+      sessionsExcluded: sessionsExcluded(row) || undefined,
+      skippedLargeFiles: row.oversizedSkippedCount,
+      lastSyncedAt: row.lastSyncedAt,
+      lastSnapshotId: row.lastSnapshotId,
+    }
+    if (row.cubeSandboxId && (row.state === 'running' || row.state === 'pausing' || row.state === 'paused')) {
       const idleMs = view === 'full' && row.state === 'running' ? (await this.effectiveTiming(user, row)).idleMs : null
       const redisActive = idleMs ? await this.cache?.getActivity(sandboxId) : null
       const lastActive = this.loop.sharedActivityAt(row, redisActive)
       return {
-        ...this.getStatus(sandboxId),
+        ...status,
         id: row.cubeSandboxId,
         provider: this.runtime.provider,
-        state: row.state,
-        skippedLargeFiles: row.oversizedSkippedCount,
-        lastSyncedAt: row.lastSyncedAt,
-        lastSnapshotId: row.lastSnapshotId,
+        state: row.state === 'pausing' ? 'syncing' : row.state,
         idleDeadline: idleMs && lastActive > 0 ? lastActive + idleMs : null,
       }
     }
-    if (row && row.ownerSub === user) {
-      return {
-        ...this.getStatus(sandboxId),
-        skippedLargeFiles: row.oversizedSkippedCount,
-        lastSyncedAt: row.lastSyncedAt,
-        lastSnapshotId: row.lastSnapshotId,
-      }
-    }
-    return this.getStatus(sandboxId)
+    return status
   }
 
   // ---- Locking & Sandbox Control ----
@@ -636,7 +648,18 @@ export class AccountSandboxPool {
     const pause = entry.paused
     const current = await this.sandboxes.get(sandboxId)
     if (this.entries.get(sandboxId) !== entry || entry.paused !== pause || entry.state === 'waking') return { valid: false }
-    if ((!locked && this.busyUsers.has(sandboxId)) || this.matchesPause(entry, current)) return { valid: true }
+    if (!locked && this.busyUsers.has(sandboxId)) return { valid: true }
+    if (entry.lastError === 'pause-unconfirmed' && current?.cubeSandboxId === entry.handle.id &&
+        current.ownerSub === entry.handle.user && current.leaseEpoch === entry.run.row.leaseEpoch) {
+      if (current.state === 'pausing' && !locked) return { valid: true }
+      if (current.state === 'paused') {
+        entry.run.row = current
+        entry.state = 'paused'
+        entry.lastError = null
+        return { valid: true }
+      }
+    }
+    if (this.matchesPause(entry, current)) return { valid: true }
     this.detachLocalEntry(sandboxId, entry)
     return { valid: false, current }
   }
@@ -651,19 +674,9 @@ export class AccountSandboxPool {
     keepWarm = false,
     sandboxId = user,
   ): Promise<T> {
-    this.pins.set(sandboxId, (this.pins.get(sandboxId) ?? 0) + 1)
     const beatMs = Math.min(30_000, Math.max(1_000, Math.floor(this.idleTimeoutMs / 3)))
-    const pinTtlMs = Math.max(beatMs * 3, 45_000)
-    let sharedPinId: string | undefined
-    let pinHeartbeat: NodeJS.Timeout | undefined
+    const release = await this.pinWork(sandboxId, beatMs, Math.max(beatMs * 3, 45_000))
     try {
-      if (this.native) {
-        sharedPinId = await this.native.environments.pin(sandboxId, pinTtlMs)
-        pinHeartbeat = setInterval(() => {
-          void this.native?.environments.renewPin(sharedPinId!, pinTtlMs).catch(() => {})
-        }, beatMs)
-        pinHeartbeat.unref()
-      }
       const active = await this.wake(user, undefined, sandboxId)
       await this.touchSharedActivity(sandboxId)
       const heartbeat = setInterval(() => {
@@ -681,11 +694,7 @@ export class AccountSandboxPool {
         this.recordActivity(sandboxId)
       }
     } finally {
-      if (pinHeartbeat) clearInterval(pinHeartbeat)
-      if (sharedPinId) await this.native?.environments.unpin(sharedPinId).catch(() => {})
-      const count = (this.pins.get(sandboxId) ?? 1) - 1
-      if (count) this.pins.set(sandboxId, count)
-      else this.pins.delete(sandboxId)
+      await release()
     }
   }
 
@@ -704,7 +713,7 @@ export class AccountSandboxPool {
     if (existing) {
       if (existing.state === 'running') {
         const current = await this.sandboxes.get(sandboxId)
-        if (!current || current.ownerSub !== user || current.state !== 'running' || current.cubeSandboxId !== existing.handle.id) {
+        if (!matchesRunningDsh(existing, current) || current.ownerSub !== user) {
           this.detachLocalEntry(sandboxId, existing)
         } else {
           existing.run.row = await this.sandboxes.claim(sandboxId, owner.holder, {
@@ -732,15 +741,14 @@ export class AccountSandboxPool {
       const run = this.newRun(claimed, profile)
       const launch = await this.control.startDshAndWait(handle)
       const savedCookie = this.router.openCookie(row.dshCookieEnc, sandboxId, handle.id)
-      const cachedCookie = this.router.getCachedStatelessCookie(sandboxId, handle.id)
+      const cachedCookie = this.router.getCachedStatelessCookie(sandboxId, handle.id, row.launchPath, row.dshPid)
       const entry: ActiveEntry = {
         sandboxId, run, profile, liveHandoff: true,
         dshPid: launch.dshPid ?? row.dshPid,
         launchPath: launch.launchPath ?? row.launchPath ?? undefined,
         protectUntil: 0, runningSince: Math.min(row.lastActiveAt, this.clock()),
-        handle, dshCookie: savedCookie ?? cachedCookie ?? '',
+        handle, dshCookie: cachedCookie ?? savedCookie ?? '',
         webCookies: new WeakMap(), state: 'running',
-        lastConfirmedSnapshotId: row.lastSnapshotId,
         lastSyncedAt: row.lastSyncedAt, lastSyncReason: null,
         lastSyncAttemptAt: this.clock(), wsConnections: 0, syncError: null, syncFailures: 0,
         retryAfter: 0, lastError: null,
@@ -814,9 +822,7 @@ export class AccountSandboxPool {
   private async reuseRunning(user: string, entry: ActiveEntry, grant?: WebGrant) {
     if (entry.handle.user !== user) throw Error('Unexpected sandbox owner')
     if (!await this.router.validateLocalRunning(entry)) return null
-    const active = await this.router.bindDsh(entry, grant)
-    await this.router.publishRouteCache(entry.sandboxId, entry)
-    return active
+    return this.router.bindDsh(entry, grant)
   }
 
   private async rollbackResume(entry: Pick<ActiveEntry, 'run' | 'handle' | 'sandboxId'>, owner: Ownership) {
@@ -841,6 +847,8 @@ export class AccountSandboxPool {
     owner: Ownership,
   ): Promise<{ handle: SandboxHandle; dshCookie: string } | null> {
     if (!this.runtime.connect || !existing.paused) return null
+    // Apply the same eligibility check as a peer before reserving quota or touching the VM.
+    await this.resolveProfile(user, existing.run.row.profileCode)
     const began = this.clock()
     this.emit(sandboxId, 'wake')
     existing.state = 'waking'
@@ -893,19 +901,19 @@ export class AccountSandboxPool {
   }
 
   private async tryFastAttachRunning(
-    user: string,
-    sandboxId: string,
     preRow: SandboxRecord,
-    profile: SandboxProfile | undefined,
     grant: WebGrant | undefined,
     owner: Ownership,
   ): Promise<{ handle: SandboxHandle; dshCookie: string } | null> {
     if (!this.runtime.attachRunning || !preRow.cubeSandboxId) return null
+    const { ownerSub: user, sandboxId } = preRow
+    const restarting = preRow.pendingAction === 'restart'
+    const profile = await this.resolveProfile(user, preRow.profileCode, 'inspect')
     const attached = await this.runtime.attachRunning(preRow)
     if (!attached) return null
     try {
       applyProfile(attached, profile)
-      const launch = await this.control.startDshAndWait(attached)
+      const launch = restarting ? preRow : await this.control.startDshAndWait(attached)
       const claimed = await this.sandboxes.claim(sandboxId, owner.holder, { bumpEpoch: false, ownerSub: user, profile })
       const attachedRun = this.newRun(claimed, profile)
       const entry: ActiveEntry = {
@@ -917,6 +925,14 @@ export class AccountSandboxPool {
         webCookies: new WeakMap(), state: 'waking', lastSyncedAt: preRow.lastSyncedAt, lastSyncReason: null,
         lastSyncAttemptAt: this.clock(), wsConnections: 0, syncError: null, syncFailures: 0,
         retryAfter: 0, lastError: null,
+      }
+      if (restarting) {
+        await owner.check()
+        await this.control.stopDsh(attached)
+        entry.state = 'syncing'
+        const active = await this.sleeper.restartDsh(entry, owner, grant)
+        this.entries.set(sandboxId, entry)
+        return active
       }
       const active = await this.router.bindDsh(entry, grant)
       await hasNativeWork(active)
@@ -931,6 +947,7 @@ export class AccountSandboxPool {
       return active
     } catch (err) {
       this.runtime.detach?.(attached)
+      if (restarting) throw err
       if (err instanceof Error && (/HTTP 40[13]|grant|OAuth|Invalid DSH SSO/i.test(err.message))) throw err
       return null
     }
@@ -970,10 +987,11 @@ export class AccountSandboxPool {
         }
 
         const preRow = await this.sandboxes.get(sandboxId)
-        if (preRow?.state === 'running') {
-          const runningProfile = await this.resolveProfile(user, preRow.profileCode, 'inspect')
-          const fastAttached = await this.tryFastAttachRunning(user, sandboxId, preRow, runningProfile, grant, owner)
+        if (preRow?.pendingAction === 'destroy' || (preRow?.state === 'restoring' && preRow.cubeSandboxId)) throw new TaskBusy()
+        if (preRow?.state === 'running' || preRow?.pendingAction === 'restart') {
+          const fastAttached = await this.tryFastAttachRunning(preRow, grant, owner)
           if (fastAttached) return fastAttached
+          if (preRow.pendingAction) throw new TaskBusy()
         }
         const profile = await this.resolveProfile(user, preRow?.profileCode)
         return this.bootFreshOrRecovered(user, sandboxId, profile, grant, owner)
@@ -993,7 +1011,7 @@ export class AccountSandboxPool {
     let run: SandboxRun | undefined
     let resumed = false
     const releaseOnFailure = async (error: unknown): Promise<never> => {
-      if (!resumed && run && run.row.state !== 'running') await run.release('startup-failed', 'unbound')
+      if (!resumed && run && run.row.state !== 'running') await run.abortCreation(this.runtime)
       throw error
     }
     const row = await this.sandboxes.claim(sandboxId, owner.holder, { ownerSub: user, profile }).catch(releaseOnFailure)
@@ -1017,6 +1035,7 @@ export class AccountSandboxPool {
 
     if (!recovered) await run.beginCreation().catch(releaseOnFailure)
     const handle = recovered ?? await this.runtime.create(user, {
+      onAllocated: id => run.trackAllocation(id),
       deferStart: true,
       ttlMs: run.ttlMs,
       ...(profile ? { template: profile.cubeTemplateId, profileCode: profile.code, profilePersist: profile.profilePersist } : {}),
@@ -1033,7 +1052,7 @@ export class AccountSandboxPool {
       sandboxId, run, profile, liveHandoff: wasRunning && Boolean(recovered), oauthOnly: Boolean(grant),
       ...(recovered ? { dshPid: row.dshPid, launchPath: row.launchPath ?? undefined } : {}),
       protectUntil: 0, runningSince: this.clock(), handle, dshCookie: '', webCookies: new WeakMap(),
-      state: 'waking', lastConfirmedSnapshotId: row.lastSnapshotId, lastSyncedAt: row.lastSyncedAt, lastSyncReason: null,
+      state: 'waking', lastSyncedAt: row.lastSyncedAt, lastSyncReason: null,
       lastSyncAttemptAt: this.clock(), wsConnections: 0, syncError: null, syncFailures: 0,
       retryAfter: 0, lastError: null,
     }
@@ -1096,16 +1115,24 @@ export class AccountSandboxPool {
       entry.state = 'error'
       entry.lastError = msg
       this.emit(sandboxId, 'error', msg.slice(0, 200))
-      await this.notify('onError', { user, sandboxId, state: 'stopped', error: msg, at: this.clock() })
       this.entries.delete(sandboxId)
-      if (entry.liveHandoff) {
-        this.runtime.detach!(handle)
+      // Publication may have committed even if the response or the lease was lost.
+      if (entry.liveHandoff || (handle.cubeSandboxId &&
+          !await this.sandboxes.ownsRestore(run.row, owner.holder, handle.cubeSandboxId).catch(error => {
+            logWarn('STARTUP_OWNERSHIP_UNCONFIRMED', { sandboxId }, error)
+            return false
+          }))) {
+        this.runtime.detach?.(handle)
         throw err
       }
       await this.runtime.destroy(handle)
         .then(async () => { await run.end('startup-failed') })
-        .catch(() => { this.emit(sandboxId, 'error', 'startup-cleanup-pending') })
+        .catch(() => {
+          this.runtime.detach?.(handle)
+          this.emit(sandboxId, 'error', 'startup-cleanup-pending')
+        })
       this.onSandboxDestroyed?.(handle)
+      await this.notify('onError', { user, sandboxId, state: 'stopped', error: msg, at: this.clock() })
       throw err
     }
   }
@@ -1160,7 +1187,7 @@ export class AccountSandboxPool {
   async shutdownAll(): Promise<void> {
     this.stopTicker()
     await this.loop.shutdown()
-    for (const release of [...this.activeWorkCleanups]) release()
+    await Promise.allSettled([...this.activeWorkCleanups].map(release => release()))
     const wsPins = [...this.wsPins.keys()]
     this.wsPins.clear()
     this.wsCounts.clear()

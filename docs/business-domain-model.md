@@ -47,8 +47,8 @@
 | 唤醒 | 重新预占配额，使用原生 `connect` 恢复原实例与 DSH 进程。连接超时不能作为实例已丢失的依据 |
 | 销毁运行中的实例 | 停止 DSH 以落盘会话，按策略执行最终 Restic 快照，确认销毁后清空 `cube_sandbox_id` 与实例凭据，将沙盒置为 `terminated`。备份失败时中止销毁 |
 | 暂停到期 | 只有启用了文件备份、有 `last_snapshot_id` 且达到有效保留期，才自动清理暂停实例。缺少文件备份且暂停实例丢失时，网关保留记录并返回错误 |
-| 新建或重建 | 占用恢复名额，进入 `restoring`。按模板分配实例（或领取匹配的热备），存在已确认快照时经来宾 Restic 恢复文件与会话，启动 DSH 并确认运行后写回 `running` |
-| 删除沙盒 | 只允许删除本人已终止且无在途操作和运行预占的非默认沙盒。删除时清理已结束的运行记录并移除该沙盒的定时唤醒记录，同时将最后用量与快照记录保留至 `ac_retained_archives`。该接口不会清空 S3 对象 |
+| 新建或重建 | 占用恢复名额，进入 `restoring`。取得实例后，在同一事务中将实例 ID 写入沙盒和运行记录，保留配额。恢复已有快照并确认 DSH 可用后才进入 `running`。若启动失败且删除未确认，后续唤醒不得分配第二台。治理任务在原租约失效后核对实例与版本并重试删除，确认实例消失后释放配额 |
+| 删除沙盒 | 只允许删除本人已终止且无在途操作和运行预占的非默认沙盒。删除时清理已结束的运行记录并移除该沙盒的定时唤醒记录，最后的快照指针与数据库计数保留至 `ac_retained_archives`。S3 直传对象仍保留并计入账号和集群用量 |
 
 `sandboxes.sandbox_state` 持久状态包括 `running`、`pausing`、`paused`、`restoring`、`terminated`；网关内存态还包括 `sleeping`、`waking`、`syncing`、`error`。
 
@@ -63,7 +63,7 @@
 | 组件 | 负责内容 |
 | --- | --- |
 | 网关 PG 库 `aresclaw` | `sandboxes` 统一保存每个沙盒的归属、策略、当前实例、`dsh_pid`/`launch_path`/`vm_created_at`、AES-256-GCM 加密凭据（`envd_token_enc` / `traffic_token_enc` / `dsh_cookie_enc`）、Restic 快照指针与用量统计。`ac_web_sessions` 保存服务端登录会话与加密 OAuth 凭据。`ac_sandbox_pins` 记录跨副本活跃操作引用，防止其他副本误暂停或 LRU 驱逐 |
-| 治理与统计 | `policy_tiers`、`user_policies`、`policy_audit_logs` 管理策略档位、用户覆盖与变更审计。按 `owner_sub` 聚合 `sandboxes` 与 `ac_retained_archives` 统计账号及集群用量；已删除沙盒不占 `maxSandboxes` 名额 |
+| 治理与统计 | `policy_tiers`、`user_policies`、`policy_audit_logs` 管理策略档位、用户覆盖与变更审计。按 `owner_sub` 汇总 `sandboxes` 与 `ac_retained_archives` 中的文件和会话计数。启用 S3 时，直传产物按实际列举到的对象计量，仅签发上传链接不计入用量。已删除沙盒不占 `maxSandboxes` 名额 |
 | Redis | 缓存加密运行路由（30 秒）、服务端会话快照（60 秒）、活跃时间及治理选主锁。缓存失效或 Redis 不可达时均可安全降级回 PG |
 | Cube 控制面及其 PG 库 `aresclaw_cube` | 管理计算节点、模板及原生微虚机实例。核实实例是否存活时使用 `cube_sandbox_id` 查询 Cube API |
 | S3 | 保存来宾 Restic 备份仓库及门户会话直传文件。网关与备份代理各自配置独立的桶、前缀与最小权限凭据 |
@@ -77,7 +77,7 @@
 | 对象 | 位置 |
 | --- | --- |
 | Restic 备份仓库 | 备份代理前缀下的 `users/{u}/sandboxes/{s}/`（默认沙盒 `{s}` 等于 `{u}`） |
-| 网页会话文件（预签名直传） | 网关前缀下的 `users/{u}/sandboxes/{s}/sessions/{sessionId}/{id}` |
+| 网页会话文件（预签名直传） | 网关前缀下的 `users/{u}/sandboxes/{s}/artifacts/{sessionId}/{id}` |
 
 [沙盒内的备份程序](../guest/ac-backupd)对 `/workspace/project` 和 `/home/user/.dsh-cloud` 做增量快照。首次自动检查等待 45 秒加 0 至 29 秒错峰，后续每轮结束后等待 45 秒。项目常见构建目录会跳过（项目 Skill 内的依赖例外）。项目目录下超过 100 MiB 的单文件会被跳过，启用文件备份时检测到此类遗漏会阻止暂停或销毁。备份范围与部署要求见[备份代理说明](../deploy/intranet/backup-proxy/README.md)。
 

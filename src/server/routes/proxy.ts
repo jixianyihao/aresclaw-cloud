@@ -28,8 +28,38 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
       await pool.assertOwnedSandbox(session.user, sandboxId)
     }
 
-    const active = await ctx.resolveActive(session, sandboxId)
+    const isMutatingWork = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS'
+    let active
+    let releaseWork: (() => void) | undefined
+    if (isMutatingWork && typeof pool.beginWebWork === 'function') {
+      let closedEarly = false
+      // Node can destroy the request stream after reading a complete body while the reply is still pending.
+      const isClosed = () => closedEarly || (req.raw.destroyed && !req.raw.complete) ||
+        reply.raw.destroyed || reply.raw.writableEnded || reply.raw.closed
+      if (isClosed()) return reply
+      const onEarlyClose = () => { closedEarly = true }
+      reply.raw.once('close', onEarlyClose)
+      req.raw.once('aborted', onEarlyClose)
+      try {
+        const work = await pool.beginWebWork(session.user, sandboxId, isClosed)
+        releaseWork = work?.release
+        if (work && !isClosed()) active = await work.resolveActive(sessions.dshGrant(session))
+        if (isClosed()) {
+          releaseWork?.()
+          return reply
+        }
+      } catch (err) {
+        releaseWork?.()
+        throw err
+      } finally {
+        reply.raw.off('close', onEarlyClose)
+        req.raw.off('aborted', onEarlyClose)
+      }
+    } else {
+      active = await ctx.resolveActive(session, sandboxId)
+    }
     if (!active) {
+      releaseWork?.()
       const innerPath = route.upstreamUrl.split('?', 1)[0]
       const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined)
       if (req.method === 'GET' && (innerPath === '/' || innerPath === '/index.html')) {
@@ -37,33 +67,6 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
       }
       return reply.code(503).send({ error: 'sandbox-sleeping', portal: portalUrl })
     }
-
-    const isMutatingWork = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS'
-    let releaseWork: (() => void) | undefined
-    if (isMutatingWork && typeof pool.beginWebWork === 'function') {
-      let closedEarly = false
-      const isClosed = () => closedEarly || req.raw.destroyed || reply.raw.destroyed || reply.raw.writableEnded || reply.raw.closed
-      if (isClosed()) return reply
-      const onEarlyClose = () => { closedEarly = true }
-      reply.raw.once('close', onEarlyClose)
-      req.raw.once('aborted', onEarlyClose)
-      try {
-        const release = await pool.beginWebWork(session.user, sandboxId, isClosed)
-        if (isClosed()) {
-          release?.()
-          return reply
-        }
-        if (!release) {
-          const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined)
-          return reply.code(503).send({ error: 'sandbox-sleeping', portal: portalUrl })
-        }
-        releaseWork = release
-      } finally {
-        reply.raw.off('close', onEarlyClose)
-        req.raw.off('aborted', onEarlyClose)
-      }
-    }
-
     reply.hijack()
     if (releaseWork) {
       if (reply.raw.destroyed || reply.raw.closed || reply.raw.writableEnded) {
@@ -122,26 +125,28 @@ export function createUpgradeHandler(ctx: ServerContext) {
       await pool.assertOwnedSandbox(session.user, sandboxId)
     }
     lifecycle?.trackSocket(socket)
-    const active = await ctx.resolveActive(session, sandboxId)
-    if (!active || socket.destroyed || (lifecycle && !lifecycle.ready)) {
-      socket.destroy()
-      return
-    }
     let wsClosedEarly = false
-    const onWsEarlyClose = () => { wsClosedEarly = true }
-    socket.once('close', onWsEarlyClose)
     let releaseWs: (() => Promise<void>) | undefined
+    socket.once('close', () => {
+      wsClosedEarly = true
+      void releaseWs?.()
+    })
+    let active
     try {
-      releaseWs = typeof pool.beginWs === 'function' ? await pool.beginWs(sandboxId) : undefined
-    } finally {
-      socket.off('close', onWsEarlyClose)
+      const work = typeof pool.beginWs === 'function' ? await pool.beginWs(session.user, sandboxId) : undefined
+      releaseWs = work?.release
+      if (!wsClosedEarly && !socket.destroyed) {
+        active = work ? await work.resolveActive(sessions.dshGrant(session)) : await ctx.resolveActive(session, sandboxId)
+      }
+    } catch (err) {
+      await releaseWs?.()
+      throw err
     }
-    if (wsClosedEarly || socket.destroyed || (lifecycle && !lifecycle.ready)) {
+    if (!active || wsClosedEarly || socket.destroyed || (lifecycle && !lifecycle.ready)) {
       void releaseWs?.()
       socket.destroy()
       return
     }
-    if (releaseWs) socket.once('close', () => { void releaseWs() })
     try {
       proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
         targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,

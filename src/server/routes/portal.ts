@@ -89,7 +89,7 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
       const active = status.state === 'running' ? await ctx.resolveActive(session, sandboxId) : null
       const needReconnect = status.state === 'running' && !active
       return reply.code(200).send({ reconnect: needReconnect, sandbox_id: sandboxId,
-        sandbox: { state: status.state } })
+        sandbox: { state: status.state, sessionsExcluded: status.sessionsExcluded } })
     }
 
     reply.hijack()

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -19,9 +18,12 @@ import { createAresClawServer } from '../src/server/app.js'
 import { LocalFsStorage } from '../src/storage/local-fs.js'
 
 describe('UserGovernanceStore: two-tier cooldown policies, sandbox profile & S3 metrics', () => {
-  it('ships unified 001_init.sql migration file', () => {
+  it('creates the pending action and its constraint directly in the initial sandboxes table', async () => {
     const mig = new URL('../deploy/intranet/sql/migrations/001_init.sql', import.meta.url)
-    assert.equal(existsSync(mig), true)
+    const sql = await readFile(mig, 'utf8')
+    const table = /CREATE TABLE IF NOT EXISTS public\.sandboxes\s*\(([^;]+)\);/i.exec(sql)
+    assert.ok(table, '001_init.sql must create public.sandboxes')
+    assert.match(table[1]!, /pending_action\s+TEXT\s+CHECK\s*\(pending_action IN \('restart',\s*'destroy'\)\)/i)
   })
 
   it('resolves 3-layer policy precedence (per-user > tier > profile) and writes audit logs', async t => {

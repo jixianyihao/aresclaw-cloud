@@ -19,10 +19,20 @@ it('keeps the native DSH Web event stream enabled in the intranet template', {
   assert.doesNotMatch(patch, /id: api-remotes\s+disabled: true/)
 })
 
+it('does not fall back to a per-pod SQLite database in production Cube mode', () => {
+  const before = process.env
+  try {
+    process.env = { ...before, ARES_MODE: 'cubesandbox', NODE_ENV: 'production', CUBE_API_KEY: 'test',
+      ARES_DSH_PLUGIN_MODE: '1', ARES_DATABASE_URL: '' }
+    assert.throws(() => loadConfig(), /ARES_DATABASE_URL/)
+  } finally { process.env = before }
+})
+
 it('intranet DSH mode ignores host model settings and preserves explicit network targets', () => {
   const before = process.env
   try {
     process.env = { ...before, ARES_MODE: 'cubesandbox', ARES_DSH_PLUGIN_MODE: '1', CUBE_API_KEY: 'test',
+      ARES_DATABASE_URL: 'postgres://localhost/unused',
       CUBE_ALLOW_OUT: 'service.internal:443:tcp,10.2.0.50/32', MINIMAX_CN_API_KEY: 'legacy', DEEPSEEK_API_KEY: 'legacy' }
     const cfg = loadConfig()
     assert.deepEqual(cfg.cube?.allowOut, ['service.internal:443:tcp', '10.2.0.50/32'])
@@ -48,7 +58,7 @@ it('seals envd credentials onto sandboxes with cube-scoped AAD and clears them o
     assert.match(row!.envdTokenEnc!, /^v1:/)
     assert.equal(box.open(row!.envdTokenEnc!, 'envd:cube-a'), 'token-a')
     assert.throws(() => box.open(row!.envdTokenEnc!, 'envd:cube-b'))
-    await sandboxes.update('alice', 1, { state: 'terminated' })
+    await sandboxes.terminate(row!, 'destroyed')
     assert.equal((await sandboxes.get('alice'))?.envdTokenEnc, null)
     await lease.release()
   } finally { await db.close(); await rm(dir, { recursive: true, force: true }) }

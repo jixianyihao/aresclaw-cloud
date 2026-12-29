@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { hash, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import fs from 'node:fs/promises'
 import http from 'node:http'
@@ -244,7 +244,7 @@ async function main(): Promise<void> {
   })
   const sandboxes = new Sandboxes(database)
   await sandboxes.ensure()
-  const governance = new UserGovernanceStore(database)
+  const governance = new UserGovernanceStore(database, storage instanceof S3Storage ? storage : undefined)
   await governance.ensure()
   const environments = new Environments(database, 300000)
   const pool = new AccountSandboxPool({
@@ -340,6 +340,30 @@ async function main(): Promise<void> {
     assert.equal(unauthBridge.status, 403)
     assert.equal(wake1.sandbox_id, 'demo1')
     console.log('STEP_2_BRIDGE_AUTH_AND_WAKE_OK', wake1.sandbox_id)
+
+    if (endpoint) {
+      const payload = Buffer.from('artifact-usage-probe')
+      const signed = await req('/_ac/api/artifacts/presign', {
+        method: 'POST', headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: randomUUID(), name: 'probe.bin', bytes: payload.length, sha256: hash('sha256', payload),
+        }),
+      })
+      assert.equal(signed.status, 200)
+      const { method, url, headers } = await signed.json()
+      assert.equal(method, 'PUT')
+      assert.equal(new URL(url).origin, endpoint)
+      const summary = async () => (await req('/_ac/api/account/summary')).json()
+      assert.equal((await summary()).storage.artifactsBytes, 0)
+      const upload = await fetch(url, { method, headers, body: payload, redirect: 'error', signal: AbortSignal.timeout(10_000) })
+      assert.equal(upload.status, 200)
+      const account = await summary()
+      assert.equal(account.storage.artifactsBytes, payload.length)
+      assert.equal(account.sandboxes[0].artifactCount, 1)
+      assert.equal((await governance.clusterOverview()).artifactsS3Bytes, payload.length)
+      assert.equal((await governance.listSandboxes())[0]?.artifactsS3Bytes, payload.length)
+      console.log('ARTIFACT_USAGE_OK', payload.length)
+    }
 
     // 4. HTML proxy + injected activity.mjs + WebSocket 101.
     const htmlRes = await req('/')

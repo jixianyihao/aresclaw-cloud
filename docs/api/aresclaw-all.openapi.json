@@ -77,7 +77,7 @@
         ],
         "operationId": "loginPage",
         "summary": "打开登录页或发起 OAuth 登录",
-        "description": "可在查询中指定 sandbox_id，登录后门户会校验沙盒归属。已登录时返回 303 前往门户。配置主站后，沙盒子域名上的登录入口先以 303 转到主站并保留沙盒 ID。未登录时，密码模式返回 200 登录页，OAuth 模式返回 302 前往认证中心，目标沙盒 ID 保存在有效期 300 秒的加密临时 Cookie 中。",
+        "description": "可在查询中指定 sandbox_id，登录后门户会校验沙盒归属。已登录时返回 303 前往门户。未登录时，密码模式返回 200 登录页，OAuth 模式返回 302 前往认证中心，目标沙盒 ID 保存在有效期 300 秒的加密临时 Cookie 中。",
         "parameters": [
           {
             "$ref": "#/components/parameters/WebSandbox"
@@ -752,7 +752,7 @@
         ],
         "operationId": "state",
         "summary": "查询沙盒状态和最近同步时间",
-        "description": "默认返回当前沙盒和归档状态。带 connection 参数时只返回 sandbox_id、sandbox.state 和 reconnect。",
+        "description": "默认返回当前沙盒和归档状态。带 connection 参数时返回 sandbox_id、sandbox.state、reconnect 和可选的 sandbox.sessionsExcluded。休眠处理中为 syncing，完成后才进入 paused 或 sleeping。",
         "security": [
           {
             "WebSession": []
@@ -786,6 +786,10 @@
                           "properties": {
                             "state": {
                               "type": "string"
+                            },
+                            "sessionsExcluded": {
+                              "type": "boolean",
+                              "description": "为 true 时，备份不包含会话和附件。"
                             }
                           },
                           "required": [
@@ -1031,7 +1035,7 @@
             "description": "同源校验失败"
           },
           "409": {
-            "description": "后台任务活跃",
+            "description": "后台任务活跃，或绑定模板缺失、无效或已停用（profile-unavailable）",
             "content": {
               "application/json": {
                 "schema": {
@@ -1100,8 +1104,8 @@
           "网站功能 / 登录与沙盒"
         ],
         "operationId": "sync",
-        "summary": "立即同步会话和沙盒文件",
-        "description": "触发当前沙盒的来宾 Restic 备份快照（经由 backup-proxy 写入 S3）；本地开发模式直接落盘。",
+        "summary": "立即备份沙盒",
+        "description": "触发当前沙盒的 Restic 备份，经备份代理写入 S3。本地开发模式直接落盘。backupEnabled 为 false 时，本次未创建备份，返回的快照可能是历史记录。",
         "security": [
           {
             "WebSession": []
@@ -1134,6 +1138,10 @@
                     },
                     "backupEnabled": {
                       "type": "boolean"
+                    },
+                    "sessionsExcluded": {
+                      "type": "boolean",
+                      "description": "为 true 时，本次备份不包含会话和附件。"
                     },
                     "reused": {
                       "type": "boolean"
@@ -57438,7 +57446,7 @@
         }
       },
       "InvalidSandboxId": {
-        "description": "沙盒 ID 无效、重复、使用旧参数名或与子域名冲突",
+        "description": "沙盒 ID 无效、重复或使用旧参数名",
         "content": {
           "application/json": {
             "schema": {
@@ -57525,6 +57533,20 @@
             "format": "int64",
             "description": "Unix 时间戳，单位为毫秒",
             "nullable": true
+          },
+          "lastSnapshotId": {
+            "type": "string",
+            "nullable": true,
+            "description": "最近确认的快照 ID。没有快照时为 null。"
+          },
+          "skippedLargeFiles": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "最近确认的快照跳过的超大文件数量。"
+          },
+          "sessionsExcluded": {
+            "type": "boolean",
+            "description": "为 true 时，当前沙盒的备份不包含会话和附件。"
           },
           "lastSyncReason": {
             "type": "string",
@@ -57768,6 +57790,10 @@
           "isDefault": {
             "type": "boolean"
           },
+          "profileUnavailable": {
+            "type": "boolean",
+            "description": "为 true 时，尚未创建的默认沙盒所绑定的模板缺失、无效或已停用，其他沙盒仍可使用。"
+          },
           "state": {
             "type": "string"
           },
@@ -57808,6 +57834,10 @@
           },
           "policy": {
             "$ref": "#/components/schemas/EffectivePolicy"
+          },
+          "profileUnavailable": {
+            "type": "boolean",
+            "description": "为 true 时，账号绑定的模板缺失、无效或已停用。policy 保留原编码。停用时保留可读取的配置，缺失或无效时按内置默认值计算未被用户或档位覆盖的部分。"
           },
           "sandboxes": {
             "type": "array",

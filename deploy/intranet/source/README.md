@@ -30,7 +30,7 @@ bash source/rebuild.sh "$src" all
 
 | 目标 | 执行内容 | 输出 |
 | --- | --- | --- |
-| `gateway` | 网关、SDK 类型检查，编译、测试、生产依赖安装 | `gateway/app.tgz`、`assets/gateway-deps.tgz` |
+| `gateway` | 网关与备份代理类型检查、编译、测试，打包启动校验 SQL 并安装生产依赖 | `gateway/app.tgz`、`assets/gateway-deps.tgz` |
 | `template` | 安装 DSH 生产依赖并读取版本 | `assets/dsh-linux-amd64.tgz` |
 | `all` | 以上两项 | 三份归档 |
 

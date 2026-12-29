@@ -100,12 +100,14 @@ export class SandboxManager {
     if (!hasDefault) {
       const { governance, templates } = this.deps
       const code = (await governance?.getUserPolicy(user))?.profileCode ?? undefined
-      const profile = await templates?.profileForAccount(user, code, 'inspect') ?? profiles.get(code ?? 'standard') ?? defaultProfile
+      const assigned = await templates?.describeAccount(user, code)
+      const profile = assigned ?? profiles.get(code ?? 'standard') ?? defaultProfile
       const status = await this.deps.getSharedStatus(user)
       result.unshift({
         sandboxId: user,
         name: '默认沙盒',
         profileCode: profile.code,
+        profileUnavailable: assigned?.profileUnavailable,
         isDefault: true,
         state: status.state,
         lastActiveAt: this.deps.getUserSessionState(user).lastActiveAt || this.deps.clock(),

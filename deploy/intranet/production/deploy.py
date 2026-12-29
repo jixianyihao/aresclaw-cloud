@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
-from manifests import GW, RESTIC, REPLICATED, app, need, protections, resource, web
+from manifests import GW, RESTIC, REPLICATED, app, need, protections, resource, s3_flag, web
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -46,8 +46,8 @@ def read_site(path, online):
         s.setdefault("logLevel", "info")
     need(isinstance(s, dict) and s.keys() == example.keys(), "请按 site.example.yaml 核对配置项")
     for k, v in s.items():
-        need(type(v) is type(example[k]) and (isinstance(v, bool) or k == "pullSecret"
-                                               or not example[k] or v), "缺失或类型错误 " + k)
+        allow_empty = k in ("pullSecret", "businessTemplateCode") or not example[k]
+        need(type(v) is type(example[k]) and (isinstance(v, bool) or allow_empty or v), "缺失或类型错误 " + k)
     need(s["s3Compat"] in ("standard", "basic"), "s3Compat 仅支持 standard 或 basic")
     need(s["s3Checksums"] in ("", "0", "1"), "s3Checksums 仅支持空值、0 或 1")
     need(s["s3ConditionalPut"] in ("", "0", "1"), "s3ConditionalPut 仅支持空值、0 或 1")
@@ -99,13 +99,10 @@ def read_site(path, online):
 
 
 def archive_cors(s):
-    default_cap = s.get("s3Compat", "standard") == "standard"
-    use_checksums = s.get("s3Checksums", "") == "1" if s.get("s3Checksums") else default_cap
-    use_cond = s.get("s3ConditionalPut", "") == "1" if s.get("s3ConditionalPut") else default_cap
     headers = ["Content-Type", "If-Match"]
-    if use_cond:
+    if s3_flag(s, "s3ConditionalPut") == "1":
         headers.append("If-None-Match")
-    if use_checksums:
+    if s3_flag(s, "s3Checksums") == "1":
         headers.append("x-amz-checksum-sha256")
     headers.extend(["x-amz-meta-filename", "x-amz-meta-sha256"])
     return {"CORSRules": [{

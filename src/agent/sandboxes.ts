@@ -19,6 +19,7 @@ export interface SandboxRecord extends SandboxPolicy {
   repoInitialized: boolean
   templateId: string | null
   state: 'running' | 'pausing' | 'paused' | 'restoring' | 'terminated'
+  pendingAction: 'restart' | 'destroy' | null
   envdTokenEnc: string | null
   trafficTokenEnc: string | null
   dshCookieEnc: string | null
@@ -43,6 +44,7 @@ const columns = {
   vmCreatedAt: 'vm_created_at',
   profileCode: 'profile_code',
   state: 'sandbox_state',
+  pendingAction: 'pending_action',
   envdTokenEnc: 'envd_token_enc',
   trafficTokenEnc: 'traffic_token_enc',
   dshCookieEnc: 'dsh_cookie_enc',
@@ -53,7 +55,10 @@ const columns = {
   oversizedSkippedCount: 'oversized_skipped_count',
   pausedAt: 'paused_at',
 } as const
-type RuntimePatch = Partial<Pick<SandboxRecord, keyof typeof columns>> & { activatedAt?: number }
+type RuntimePatch = Partial<Pick<SandboxRecord, keyof typeof columns>> & {
+  state?: Exclude<SandboxRecord['state'], 'terminated'>
+  activatedAt?: number
+}
 
 export interface SandboxOptions {
   restoreConcurrency?: number
@@ -71,7 +76,7 @@ export interface ReservationRequest {
 }
 
 export interface Reservation {
-  bind(cubeSandboxId: string): Promise<void>
+  bind(cubeSandboxId: string, starting?: boolean): Promise<void>
   renew(): Promise<void>
   release(reason: string, scope?: 'unbound'): Promise<void>
 }
@@ -80,6 +85,9 @@ const owner = `sandbox_id=? AND lease_epoch=? AND EXISTS (
   SELECT 1 FROM ac_environments e WHERE e.account=sandboxes.sandbox_id
   AND e.holder=sandboxes.lease_holder AND e.expires_ms>db_now_ms())`
 const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 })
+const terminateSql = `UPDATE sandboxes SET sandbox_state='terminated',pending_action=NULL,cube_sandbox_id=NULL,paused_at=NULL,
+  dsh_pid=NULL,launch_path=NULL,vm_created_at=NULL,restore_id=NULL,restore_deadline=NULL,
+  envd_token_enc=NULL,traffic_token_enc=NULL,dsh_cookie_enc=NULL,updated_at=CURRENT_TIMESTAMP`
 const full = (message: string) => Object.assign(new Error(message), { statusCode: 429 })
 const asTime = (value: unknown) => {
   if (value instanceof Date) return value.getTime()
@@ -106,6 +114,7 @@ function sandbox(row: Record<string, unknown>): SandboxRecord {
     repoInitialized: Boolean(row.repo_initialized),
     templateId: text(row.template_id),
     state: row.sandbox_state as SandboxRecord['state'],
+    pendingAction: row.pending_action as SandboxRecord['pendingAction'],
     envdTokenEnc: text(row.envd_token_enc),
     trafficTokenEnc: text(row.traffic_token_enc),
     dshCookieEnc: text(row.dsh_cookie_enc),
@@ -278,6 +287,9 @@ export class Sandboxes {
         restore_deadline=CASE WHEN sandboxes.lease_holder=excluded.lease_holder THEN sandboxes.restore_deadline END,
         lease_holder=excluded.lease_holder,updated_at=CURRENT_TIMESTAMP
       WHERE sandboxes.owner_sub=excluded.owner_sub
+        AND NOT (sandboxes.sandbox_state='restoring' AND (sandboxes.cube_sandbox_id IS NOT NULL
+          OR (sandboxes.restore_deadline IS NOT NULL AND sandboxes.restore_deadline>${this.now}
+              AND sandboxes.lease_holder<>excluded.lease_holder)))
       RETURNING *`, ownerSub, sandboxId, ...initialProfileValues(options?.profile), sandboxId, holder, ownerSub, ownerSub)
     if (!row) throw conflict('environment-lease-lost')
     return sandbox(row)
@@ -305,14 +317,10 @@ export class Sandboxes {
       args.push(at, at)
     }
     if (finishing) {
+      if (patch.state !== 'pausing') sets.push('pending_action=NULL')
       sets.push('restore_id=NULL')
       if (patch.restoreDeadline === undefined) sets.push('restore_deadline=NULL')
       if (patch.pausedAt === undefined) sets.push(patch.state === 'paused' ? 'paused_at=CURRENT_TIMESTAMP' : 'paused_at=NULL')
-    }
-    if (patch.state === 'terminated') {
-      for (const key of ['cubeSandboxId', 'dshPid', 'launchPath', 'vmCreatedAt', 'envdTokenEnc', 'trafficTokenEnc', 'dshCookieEnc'] as const) {
-        if (patch[key] === undefined) sets.push(columns[key] + '=NULL')
-      }
     }
     const deadline = patch.state === 'running' ? ` AND (restore_deadline IS NULL OR restore_deadline>${this.now})` : ''
     const [row] = await this.db.rows(`UPDATE sandboxes SET ${sets.join(',')} WHERE ${owner}${deadline} RETURNING *`,
@@ -342,14 +350,14 @@ export class Sandboxes {
     return rows.map(row => row.sandbox_id)
   }
 
-  async danglingPausedRuns(limit = 32): Promise<Array<{ runId: string; sandboxId: string; cubeSandboxId: string }>> {
+  async danglingPausedRuns(limit = 32, afterId = ''): Promise<Array<{ runId: string; sandboxId: string; cubeSandboxId: string }>> {
     const rows = await this.db.rows(`SELECT r.run_id, s.sandbox_id, s.cube_sandbox_id
       FROM sandbox_runs r
       JOIN sandboxes s ON s.sandbox_id=r.sandbox_id AND s.cube_sandbox_id=r.cube_sandbox_id
       LEFT JOIN ac_environments e ON e.account=s.sandbox_id
-      WHERE r.ended_at IS NULL AND s.sandbox_state='paused' AND s.cube_sandbox_id IS NOT NULL
+      WHERE r.ended_at IS NULL AND s.sandbox_state='paused' AND s.cube_sandbox_id IS NOT NULL AND s.sandbox_id>?
         AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
-      LIMIT ?`, limit)
+      ORDER BY s.sandbox_id LIMIT ?`, afterId, limit)
     return rows.map(row => ({
       runId: String(row.run_id), sandboxId: String(row.sandbox_id), cubeSandboxId: String(row.cube_sandbox_id),
     }))
@@ -366,15 +374,17 @@ export class Sandboxes {
       )`, runId, sandboxId, cubeSandboxId)
   }
 
-  async stuckPausing(limit = 32): Promise<Array<{ sandboxId: string; cubeSandboxId: string; leaseEpoch: number }>> {
-    const rows = await this.db.rows(`SELECT s.sandbox_id, s.cube_sandbox_id, s.lease_epoch
+  async stuckTransitions(limit = 32, afterId = '') {
+    const rows = await this.db.rows(`SELECT s.sandbox_id, s.cube_sandbox_id, s.lease_epoch, s.pending_action, s.sandbox_state
       FROM sandboxes s
       LEFT JOIN ac_environments e ON e.account=s.sandbox_id
-      WHERE s.sandbox_state='pausing' AND s.cube_sandbox_id IS NOT NULL
+      WHERE s.sandbox_state IN ('pausing','restoring') AND s.cube_sandbox_id IS NOT NULL AND s.sandbox_id>?
         AND (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms())
-      LIMIT ?`, limit)
+      ORDER BY s.sandbox_id LIMIT ?`, afterId, limit)
     return rows.map(row => ({
       sandboxId: String(row.sandbox_id), cubeSandboxId: String(row.cube_sandbox_id), leaseEpoch: Number(row.lease_epoch),
+      state: row.sandbox_state as 'pausing' | 'restoring',
+      pendingAction: row.pending_action as SandboxRecord['pendingAction'],
     }))
   }
 
@@ -383,6 +393,7 @@ export class Sandboxes {
       const pausedExpr = target === 'paused' ? 'CURRENT_TIMESTAMP' : 'NULL'
       const [updated] = await rows(`UPDATE sandboxes SET sandbox_state=?, paused_at=${pausedExpr}, updated_at=CURRENT_TIMESTAMP
         WHERE sandbox_id=? AND lease_epoch=? AND cube_sandbox_id=? AND sandbox_state='pausing'
+          AND pending_action IS NULL
           AND NOT EXISTS (SELECT 1 FROM ac_environments e WHERE e.account=sandboxes.sandbox_id AND e.expires_ms>db_now_ms())
         RETURNING sandbox_id`, target, sandboxId, leaseEpoch, cubeSandboxId)
       if (!updated) return false
@@ -391,6 +402,19 @@ export class Sandboxes {
           WHERE sandbox_id=? AND cube_sandbox_id=? AND ended_at IS NULL`, sandboxId, cubeSandboxId)
       }
       return true
+    })
+  }
+
+  async terminate(current: SandboxRecord, reason: string): Promise<SandboxRecord> {
+    const { ownerSub, sandboxId, leaseEpoch, cubeSandboxId } = current
+    return this.db.write(`aresclaw.quota:${ownerSub}`, async rows => {
+      const [ended] = await rows(`${terminateSql} WHERE ${owner} AND COALESCE(cube_sandbox_id,'')=? RETURNING *`,
+        sandboxId, leaseEpoch, cubeSandboxId ?? '')
+      if (!ended) throw conflict('environment-lease-lost')
+      // The locked sandbox row fences this transaction even if the lease expires between statements.
+      await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason=?
+        WHERE sandbox_id=? AND lease_epoch<=? AND ended_at IS NULL`, reason, sandboxId, leaseEpoch)
+      return sandbox(ended)
     })
   }
 
@@ -403,20 +427,24 @@ export class Sandboxes {
         const gone = await rows(`SELECT s.sandbox_id,s.lease_epoch,s.cube_sandbox_id,s.sandbox_state,s.backup_enabled
           FROM sandboxes s LEFT JOIN ac_environments e ON e.account=s.sandbox_id
           WHERE (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms()) AND s.cube_sandbox_id IN (${batch.map(() => '?').join(',')})
-          AND s.sandbox_state IN ('running','pausing','paused')${this.lock ? ' FOR UPDATE OF s' : ''}`, ...batch)
+          AND s.sandbox_state IN ('running','pausing','paused','restoring')${this.lock ? ' FOR UPDATE OF s' : ''}`, ...batch)
         for (const row of gone) {
           const args = [String(row.sandbox_id), Number(row.lease_epoch), String(row.cube_sandbox_id)]
           if (row.sandbox_state !== 'paused' || row.backup_enabled) {
-            await rows(`UPDATE sandboxes SET sandbox_state='terminated',cube_sandbox_id=NULL,paused_at=NULL,
-              dsh_pid=NULL,launch_path=NULL,vm_created_at=NULL,
-              envd_token_enc=NULL,traffic_token_enc=NULL,dsh_cookie_enc=NULL,updated_at=CURRENT_TIMESTAMP
-              WHERE sandbox_id=? AND lease_epoch=? AND cube_sandbox_id=?`, ...args)
+            await rows(`${terminateSql} WHERE sandbox_id=? AND lease_epoch=? AND cube_sandbox_id=?`, ...args)
           }
           await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason='provider-not-found'
             WHERE sandbox_id=? AND lease_epoch<=? AND (cube_sandbox_id=? OR cube_sandbox_id IS NULL) AND ended_at IS NULL`, ...args)
         }
       })
     }
+  }
+
+  async ownsRestore(row: SandboxRecord, holder: string, cubeId: string): Promise<boolean> {
+    const [owned] = await this.db.rows(`SELECT 1 FROM sandboxes WHERE ${owner}
+      AND lease_holder=? AND sandbox_state='restoring' AND cube_sandbox_id=?`,
+      row.sandboxId, row.leaseEpoch, holder, cubeId)
+    return Boolean(owned)
   }
 
   async acquireRestore(sandboxId: string, epoch: number) {
@@ -443,7 +471,7 @@ export class Sandboxes {
       release: async () => {
         await this.db.rows(`UPDATE sandboxes SET restore_id=NULL,restore_deadline=NULL,
           sandbox_state='terminated',updated_at=CURRENT_TIMESTAMP
-          WHERE ${owner} AND restore_id=? AND sandbox_state='restoring'`, sandboxId, epoch, id)
+          WHERE ${owner} AND restore_id=? AND sandbox_state='restoring' AND cube_sandbox_id IS NULL`, sandboxId, epoch, id)
       },
     }
   }
@@ -501,12 +529,23 @@ export class Sandboxes {
     const key = 'run_id=? AND lease_epoch=? AND ended_at IS NULL'
     const guard = `${key} AND (expires_ms IS NULL OR expires_ms>db_now_ms()) AND EXISTS (${actor})`
     return {
-      bind: async (cubeSandboxId) => {
+      bind: async (cubeSandboxId, starting = false) => {
         if (!cubeSandboxId) throw lost()
-        const [row] = await this.db.rows(`UPDATE sandbox_runs SET cube_sandbox_id=?,expires_ms=NULL
-          WHERE (cube_sandbox_id IS NULL OR cube_sandbox_id=?) AND ${guard} RETURNING run_id`,
-          cubeSandboxId, cubeSandboxId, run, leaseEpoch, ...actorArgs)
-        if (!row) throw lost()
+        const bind = async (rows: Database['rows']) => {
+          if (starting) {
+            const [vm] = await rows(`UPDATE sandboxes SET cube_sandbox_id=?,updated_at=CURRENT_TIMESTAMP
+              WHERE ${owner} AND sandbox_state='restoring'
+              AND (cube_sandbox_id IS NULL OR cube_sandbox_id=?) RETURNING sandbox_id`,
+              cubeSandboxId, ...actorArgs, cubeSandboxId)
+            if (!vm) throw lost()
+          }
+          const [row] = await rows(`UPDATE sandbox_runs SET cube_sandbox_id=?,expires_ms=NULL
+            WHERE (cube_sandbox_id IS NULL OR cube_sandbox_id=?) AND ${guard} RETURNING run_id`,
+            cubeSandboxId, cubeSandboxId, run, leaseEpoch, ...actorArgs)
+          if (!row) throw lost()
+        }
+        if (starting) await this.db.write(`aresclaw.quota:${ownerSub}`, bind)
+        else await bind(this.db.rows)
       },
       renew: async () => {
         const [row] = await this.db.rows(`UPDATE sandbox_runs SET

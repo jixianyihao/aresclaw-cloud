@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import http from 'node:http'
 import { it } from 'node:test'
-import { GuestBackup } from '../src/runtime/guest-backup.js'
+import { GuestBackup, GuestRestoreFailed } from '../src/runtime/guest-backup.js'
 import type { SandboxHandle } from '../src/runtime/types.js'
 import { resticSigningKey, verifyResticTicket } from '../src/backup-proxy/ticket.js'
 
@@ -37,6 +37,7 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   const renewed = Promise.withResolvers<void>()
   let pid = 100
   let fail = false
+  let reportRestoreFailure = false
   let supportsCommit = false
   // Exercise the actual E2B SDK over loopback Connect RPC, with no Cube or PG service.
   const server = http.createServer(async (req, res) => {
@@ -90,7 +91,9 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
       await renewed.promise
     }
     if (data.action === 'refresh') renewed.resolve()
-    const result = fail ? line : JSON.stringify({ ok: true, snapshotId, skippedLargeFiles: 1, commitVersion: supportsCommit ? 1 : undefined })
+    const error = reportRestoreFailure ? '{"ok":false,"stage":"restic-restore"}\n' : line
+    const result = fail ? error : JSON.stringify({ ok: true, snapshotId, skippedLargeFiles: 1,
+      autoBackupFailed: data.action === 'refresh', commitVersion: supportsCommit ? 1 : undefined })
     stream.write(frame({ data: { stdout: Buffer.from(result).toString('base64') } }))
     stream.write(frame({ end: { exitCode: fail ? 1 : 0 } }))
     stream.end(frame({}, true))
@@ -110,13 +113,24 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
   await service.start(h, 42n)
   const pendingSnapshot = service.snapshot(h, 42)
   await Promise.race([started.promise, pendingSnapshot])
+  const logs = t.mock.method(process.stderr, 'write', () => true)
   await service.refresh(h, 42)
+  assert.ok(logs.mock.calls.some(call => String(call.arguments[0]).includes('CUBE_AUTO_BACKUP_FAILED')))
   assert.deepEqual(await pendingSnapshot, { snapshotId, skippedLargeFiles: 1 })
   fail = true
+  await assert.rejects(service.refresh(h, 42), /Guest backup refresh failed/)
+  assert.ok(logs.mock.calls.some(call => String(call.arguments[0]).includes('CUBE_AUTO_BACKUP_STATUS_UNKNOWN')))
+  logs.mock.restore()
   await assert.rejects(service.snapshot(h, 42), { message: 'Guest backup snapshot failed' })
+  const restore = () => service.restore({ ...h, profilePersist: true, allowSkillInstall: false }, '42', snapshotId, false)
+  await assert.rejects(restore(), err => err instanceof Error && !(err instanceof GuestRestoreFailed) &&
+    err.message === 'Guest backup restore failed')
+  reportRestoreFailure = true
+  await assert.rejects(restore(), GuestRestoreFailed)
   fail = false
+  reportRestoreFailure = false
   await new GuestBackup(resolveKey, { CUBE_PROXY_URL: h.serviceUrl }).stop(h, 42)
-  assert.deepEqual(requests, ['init', 'restore', 'start', 'start', 'snapshot', 'refresh', 'snapshot', 'stop'])
+  assert.deepEqual(requests, ['init', 'restore', 'start', 'start', 'snapshot', 'refresh', 'refresh', 'snapshot', 'restore', 'restore', 'stop'])
 })
 
 it('rejects stale or mismatched VM bindings and ambiguous restore inputs before contacting envd', async () => {
@@ -139,7 +153,7 @@ it('runs the guest controller offline with fake restic and private temporary sta
 import base64, json, os, runpy, tempfile, time
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 g = runpy.run_path("guest/ac-backupd")["control"].__globals__
 control = g["control"]
@@ -181,6 +195,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert g["workspace_exclusions"](time.monotonic() + 1) == ([str(work / "dist")], [])
         (work / "dist" / "big").replace(work / "big")
         assert g["workspace_exclusions"](time.monotonic() + 1)[1] == [str(work / "big")]
+        # Restore requires a pristine workspace, separate from the scan fixture.
+        work.rename(root / "scan-work")
+        work.mkdir()
     g.update(workspace_exclusions=lambda deadline: ([], [str(work / "large-file")]))
     with patch("subprocess.run") as cli, patch("http.client.HTTPSConnection") as https:
         g["HTTPSConnection"] = https
@@ -194,6 +211,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert env["RESTIC_PASSWORD"] == "fake-password" and "AWS_ACCESS_KEY_ID" not in env
         rejects(lambda: control(dict(request("restore"), snapshotId="latest")))
         assert cli.call_count == 1
+        import subprocess
+        cli.side_effect = subprocess.CalledProcessError(1, "restic")
+        with patch("tempfile.TemporaryDirectory", return_value=nullcontext(tmp)), patch("builtins.print") as out:
+            try:
+                control(dict(request("restore"), snapshotId=snapshot))
+                raise AssertionError("failed restore accepted")
+            except SystemExit as err:
+                assert err.code == 1
+                out.assert_called_once_with('{"ok":false,"stage":"restic-restore"}')
+        cli.side_effect = None
         control(request("refresh"))
         assert not g["state"]().get("repository")
         conn.getresponse.return_value.status = 404
@@ -201,8 +228,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not g["state"]().get("repository")
         conn.getresponse.return_value.status = 200
         assert control(dict(request("start"), profilePersist=False, allowSkillInstall=False)) == {"commitVersion": 1}
+        with patch.dict(g, recovery_point=Mock(side_effect=TimeoutError)):
+            rejects(lambda: g["background"](time.monotonic() + 2))
+        assert not (root / "unconfirmed").exists()
+        assert control(request("refresh"))["autoBackupFailed"] is True
         conn.request.reset_mock()
-        control(request("refresh", "5"))
+        assert not control(request("refresh", "5")).get("autoBackupFailed")
         assert g["state"]()["profilePersist"] is False and g["state"]()["allowSkillInstall"] is False
         g["save"](dict(epoch="5", expired=True, profilePersist=True, allowSkillInstall=False))
         control(request("refresh", "5"))
@@ -215,7 +246,6 @@ with tempfile.TemporaryDirectory() as tmp:
         rejects(lambda: control({"action": "stop", "epoch": "4"}))
         assert g["state"]()["epoch"] == "5"
         cli.return_value.stdout = json.dumps(dict(message_type="summary", snapshot_id=snapshot)).encode()
-        import subprocess
         cli.side_effect = subprocess.CalledProcessError(3, "restic")
         try:
             control(request("snapshot", "5"))
@@ -240,6 +270,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert str(home / "attachments") in cmd
         count = cli.call_count
         assert g["background"](time.monotonic() + 1) == {} and cli.call_count == count
+        (root / "last").unlink()
+        with patch.dict(g, check_backup_mounts=Mock(side_effect=ValueError)):
+            rejects(lambda: g["background"](time.monotonic() + 2))
+        assert control(request("refresh", "5"))["autoBackupFailed"] is True
+        cli.return_value.stdout = b'{"message_type":"summary"}'
+        assert g["background"](time.monotonic() + 2)["snapshotId"] is None
+        assert not control(request("refresh", "5")).get("autoBackupFailed")
+        cli.return_value.stdout = json.dumps(dict(message_type="summary", snapshot_id=snapshot)).encode()
         (home / "profiles").mkdir()
         control(request("snapshot", "5"))
         cmd = cli.call_args.args[0]

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { createServer as http } from 'node:http'
 import { createServer as https } from 'node:https'
 import { S3Client } from '@aws-sdk/client-s3'
-import { Pool } from 'pg'
+import { postgresPool } from '../agent/db.js'
 import { repositoryPrefix, required } from './config.js'
 import { createResticProxy } from './proxy.js'
 import { resticSigningKey } from './ticket.js'
@@ -12,10 +12,7 @@ const port = Number(env.ARES_RESTIC_PROXY_PORT ?? '8443')
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid ARES_RESTIC_PROXY_PORT')
 const prefix = repositoryPrefix()
 
-const database = new Pool({
-  connectionString: required('ARES_DATABASE_URL'), max: 20,
-  connectionTimeoutMillis: 5000, statement_timeout: 10_000,
-})
+const database = postgresPool(required('ARES_DATABASE_URL'), 20)
 database.on('error', () => console.error('Restic proxy lost an idle database connection'))
 const s3 = new S3Client({
   endpoint: env.S3_ENDPOINT || undefined,

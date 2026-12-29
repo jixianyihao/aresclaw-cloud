@@ -2,13 +2,13 @@ const el = (id) => document.getElementById(id)
 
 const STATE_LABELS = {
   sleeping: '未运行', paused: '已休眠', waking: '正在启动',
-  running: '运行中', syncing: '正在备份', error: '运行异常',
+  running: '运行中', syncing: '正在处理', error: '运行异常',
 }
 
 const EVENT_LABELS = {
   wake: '开始启动', 'sandbox-created': '运行环境已创建', 'sandbox-paused': '已休眠',
   'sandbox-resumed': '已恢复运行', 'state-restored': '已恢复备份内容', 'dsh-ready': '对话已就绪',
-  'sync-ok': '备份完成', 'sync-skipped': '内容无变化', 'sync-error': '备份失败',
+  'sync-ok': '备份完成', 'sync-skipped': '未创建新备份', 'sync-error': '备份失败',
   sleep: '已结束运行', error: '运行异常',
 }
 
@@ -94,6 +94,7 @@ const actionErrors = {
   'sandbox-limit-reached': '已达到沙盒数量上限，无法新建沙盒。',
   'profile-not-allowed': '当前账号不能使用这个沙盒类型。',
   'invalid-profile': '沙盒类型不可用，请重新选择。',
+  'profile-unavailable': '此沙盒暂不可用，请选择其他沙盒或联系管理员。',
   'sandbox-quota-exceeded': '已达到同时运行的沙盒数量或资源上限，请将其他沙盒休眠后重试。',
   'sandbox-restore-limit': '同时恢复的沙盒过多，请稍后重试。',
 }
@@ -151,11 +152,14 @@ function renderSandboxes() {
     btn.addEventListener('click', () => {
       const nextSandboxId = btn.dataset.sandboxId
       if (!nextSandboxId || nextSandboxId === selectedSandboxId || busyAction) return
+      disableSandboxActions()
       selectedSandboxId = nextSandboxId
       syncUrlSandbox()
       clearAlert()
       renderSandboxes()
-      void refresh().catch(() => showAlert('加载失败，请稍后重试。', 'error-bar'))
+      void refresh().catch(() => {
+        if (selectedSandboxId === nextSandboxId) showAlert('加载失败，请稍后重试。', 'error-bar')
+      })
     })
   }
   const canDelete = Boolean(current && !current.isDefault && current.state === 'sleeping')
@@ -261,19 +265,24 @@ async function refresh() {
   el('metricIdle').textContent = selected?.name || '默认沙盒'
 
   el('metricSnapshot').textContent = sb.lastSnapshotId ? sb.lastSnapshotId.slice(0, 12) : (sb.lastSyncedAt ? '本地持久' : '尚未备份')
-  el('metricSynced').textContent = sb.lastSyncedAt ? `上次备份于 ${fmtTime(sb.lastSyncedAt)}` : '进入沙盒后自动增量备份'
+  el('metricSynced').textContent = sb.lastSyncedAt ? `上次备份于 ${fmtTime(sb.lastSyncedAt)}` : '重要文件请及时下载'
   el('metricProfile').textContent = selected ? profileBadge(selected.profileCode) : '标准'
-  el('metricSkillNote').textContent = selected?.allowSkillInstall ? '支持安装个人技能' : '使用预装技能'
+  el('metricSkillNote').textContent = selected?.profileUnavailable ? '暂不可用'
+    : selected?.allowSkillInstall ? '支持安装个人技能' : '使用预装技能'
 
-  el('wakeBtn').textContent = sb.state === 'running' ? '继续对话' : '进入沙盒'
+  el('wakeBtn').disabled = busyAction || Boolean(selected?.profileUnavailable)
+  el('wakeBtn').textContent = selected?.profileUnavailable ? '暂时无法进入' : sb.state === 'running' ? '继续对话' : '进入沙盒'
   el('syncBtn').disabled = busyAction || sb.state !== 'running'
   el('sleepBtn').disabled = busyAction || sb.state !== 'running'
 
-  if (sb.syncError) showAlert('最近一次备份失败，请重试。', 'error-bar')
-  const large = el('largeFileWarning')
-  large.classList.toggle('hidden', !(sb.skippedLargeFiles > 0))
-  large.textContent = sb.skippedLargeFiles > 0
-    ? `至少有 ${sb.skippedLargeFiles} 个超大文件未能备份，请另行下载。` : ''
+  const warning = el('largeFileWarning')
+  const messages = []
+  if (selected?.profileUnavailable) messages.push('默认沙盒暂不可用，请选择其他沙盒或联系管理员。')
+  if (sb.syncError) messages.push('最近一次备份失败，请重试。')
+  if (sb.sessionsExcluded) messages.push('备份不包含会话和附件，请另行保存重要内容。')
+  if (sb.skippedLargeFiles > 0) messages.push(`至少有 ${sb.skippedLargeFiles} 个超大文件未能备份，请另行下载。`)
+  warning.textContent = messages.join(' ')
+  warning.classList.toggle('hidden', !messages.length)
 
   const events = (state.events || []).filter(ev => Object.hasOwn(EVENT_LABELS, ev.type))
   const eventList = el('eventList')
@@ -292,12 +301,16 @@ async function refresh() {
   }
 }
 
-async function runAction(label, fn) {
-  if (busyAction) return
-  busyAction = true
+function disableSandboxActions() {
   el('wakeBtn').disabled = true
   el('syncBtn').disabled = true
   el('sleepBtn').disabled = true
+}
+
+async function runAction(label, fn) {
+  if (busyAction) return
+  busyAction = true
+  disableSandboxActions()
   for (const control of el('createSandboxForm').elements) control.disabled = true
   el('newSandboxToggle').disabled = true
   if (el('deleteSandboxBtn')) el('deleteSandboxBtn').disabled = true
@@ -308,7 +321,6 @@ async function runAction(label, fn) {
     showAlert(actionErrors[err.message] || '操作失败，请稍后重试。', 'error-bar')
   } finally {
     busyAction = false
-    el('wakeBtn').disabled = false
     for (const control of el('createSandboxForm').elements) control.disabled = false
     el('newSandboxToggle').disabled = !canCreate
     if (!navigating) await refresh().catch(() => {})
@@ -355,28 +367,34 @@ async function enterSandbox() {
 }
 
 el('wakeBtn').addEventListener('click', () => {
+  if (el('wakeBtn').disabled) return
   void runAction('正在进入沙盒…', enterSandbox)
 })
 
 el('syncBtn').addEventListener('click', () => {
+  if (el('syncBtn').disabled) return
   void runAction('正在备份…', async () => {
     const res = await api(sandboxPath('/_ac/api/sync'), { method: 'POST' })
+    if (res.backupEnabled === false) return showAlert('本次未备份，请及时下载重要文件。')
     const skipped = Number(res.skippedLargeFiles) > 0 ? `，${res.skippedLargeFiles} 个超大文件未保存，请及时下载` : ''
+    if (res.sessionsExcluded && res.snapshotId) {
+      return showAlert(`文件已备份（${res.snapshotId.slice(0, 12)}），未包含会话和附件${skipped}。`)
+    }
     showAlert(res.snapshotId
       ? `内容已保存（${res.snapshotId.slice(0, 12)}）${skipped}。`
-      : res.updatedAt
-        ? `内容已保存${skipped}。`
-        : res.backupEnabled === false ? '当前沙盒无需手动保存。' : '当前沙盒已休眠。')
+      : res.updatedAt ? `内容已保存${skipped}。` : '未确认备份结果，请稍后重试。')
   })
 })
 
 el('sleepBtn').addEventListener('click', () => {
+  if (el('sleepBtn').disabled) return
   void runAction('正在休眠…', async () => {
     await api(sandboxPath('/_ac/api/sleep'), { method: 'POST' })
     showAlert('沙盒已休眠。')
   })
 })
 
+disableSandboxActions()
 void refresh()
   .then(() => {
     if (openNewSandbox) showCreateForm(true)

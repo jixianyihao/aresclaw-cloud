@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     ${usageColumns.join(',\n    ')},
     sandbox_state TEXT NOT NULL DEFAULT 'terminated'
         CHECK (sandbox_state IN ('running','pausing','paused','restoring','terminated')),
+    pending_action TEXT CHECK (pending_action IN ('restart','destroy')),
     envd_token_enc TEXT,
     traffic_token_enc TEXT,
     dsh_cookie_enc TEXT,
@@ -96,7 +97,11 @@ CREATE TABLE IF NOT EXISTS tenant_quotas (
 `
 
 export async function ensureSandboxSchema(db: Database): Promise<void> {
+  if (db.dialect === 'pg') return
   await db.write('aresclaw.schema', async (rows) => {
     for (const statement of sandboxSchema.trim().split(';')) if (statement.trim()) await rows(statement)
+    if (!(await rows('PRAGMA table_info(sandboxes)')).some(col => col.name === 'pending_action')) {
+      await rows("ALTER TABLE sandboxes ADD COLUMN pending_action TEXT CHECK (pending_action IN ('restart','destroy'))")
+    }
   })
 }

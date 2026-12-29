@@ -9,7 +9,7 @@
 | 存储 | 生产清单的路径或字段 | 用途 |
 | --- | --- | --- |
 | Restic 仓库 | `restic/v1/users/<owner_sub>/sandboxes/<sandbox_id>/` | 项目文件和允许保存的 DSH 数据，默认沙盒的 `sandbox_id` 等于账号名 |
-| Web 会话文件（直传） | `aresclaw/v1/users/<owner_sub>/sandboxes/<sandbox_id>/sessions/...` | 门户经 `POST /_ac/api/artifacts/presign` 直传/直下的会话附件 |
+| Web 会话文件（直传） | `aresclaw/v1/users/<owner_sub>/sandboxes/<sandbox_id>/artifacts/...` | 门户经 `POST /_ac/api/artifacts/presign` 直传/直下的会话附件 |
 | PG 状态（`sandboxes`） | `backup_enabled`、`repo_initialized`、`last_snapshot_id`、`lease_epoch` | 是否开启备份、仓库是否初始化、当前已确认恢复点和写入代次 |
 
 表中两个前缀分别来自代理和网关的 `S3_PREFIX`，现场若修改，按各服务实际配置查找。判断是否可恢复要检查 PG 的 `last_snapshot_id` 并实际读回文件。
@@ -30,6 +30,8 @@
 | 个人配置与 Skill | `profile_persist` 控制 `profiles/`，`allow_skill_install` 控制 `skills/`、`agent-skills/`。允许安装时，`~/.agents/skills` 指向 DSH 数据目录内的 `agent-skills/`。受管模板恢复时保留镜像自带配置 |
 
 项目单文件超过 **100 MiB** 会被跳过。检查 `CUBE_BACKUP_SKIPPED_LARGE_FILES`，发现不完整文件备份时网关会拒绝暂停或销毁运行实例并报 `sandbox-backup-incomplete-large-files`。运行中同步成功不代表超限文件已保存，请将大文件另行保存并核对后再回收。
+
+网关刷新来宾备份配置时，若当前租约下最近一次自动备份失败，会记录 `CUBE_AUTO_BACKUP_FAILED`。下一次自动备份成功后解除，文件无变化也算成功。刷新请求失败会记录 `CUBE_AUTO_BACKUP_STATUS_UNKNOWN`。按沙盒 ID 排查连续告警，核对代理访问和最近一次确认的快照。该检查只采样最近结果，不能证明恢复点时效。启用失败上报需用新版 `guest/ac-backupd` 重建并发布模板，旧模板仍可刷新。
 
 模板使用 `ac-backupd` 和配套的 [restic.exclude](../template/restic.exclude)。助手发现两个备份根目录内存在嵌套挂载时停止备份。Cube OverlayFS 上普通文件和父目录的设备号可能不同，使用 `--one-file-system` 会漏掉文件。
 

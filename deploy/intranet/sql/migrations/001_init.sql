@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS public.sandboxes (
   mem_mb INTEGER NOT NULL DEFAULT 2048 CHECK (mem_mb > 0),
   sandbox_state TEXT NOT NULL DEFAULT 'terminated'
     CHECK (sandbox_state IN ('running', 'pausing', 'paused', 'restoring', 'terminated')),
+  pending_action TEXT CHECK (pending_action IN ('restart', 'destroy')),
   envd_token_enc TEXT,
   traffic_token_enc TEXT,
   dsh_cookie_enc TEXT,

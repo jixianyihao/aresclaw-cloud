@@ -121,6 +121,8 @@ export function createAresClawServer(deps: AppServerDeps): http.Server | https.S
   const upgrade = createUpgradeHandler(ctx)
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     socket.on('error', () => socket.destroy())
+    // A client FIN during asynchronous registration may otherwise leave a half-open socket.
+    socket.once('end', () => socket.destroy())
     void upgrade(req, socket, head).catch(() => socket.destroy())
   })
 

@@ -159,6 +159,7 @@ function mountCapsule() {
   }
 
   const status = document.createElement('span')
+  status.id = 'ac-save-status'
   status.textContent = '云沙盒'
   status.style.cssText = 'padding:0 4px;font-weight:600;color:#8ee4c9;'
 
@@ -176,11 +177,16 @@ function mountCapsule() {
       if (res.status === 401) return login()
       if (!res.ok) throw Error()
       if (sleep) return window.location.replace(apiPath('/_ac/'))
-      const { snapshotId, updatedAt, skippedLargeFiles } = await res.json()
+      const { backupEnabled, snapshotId, updatedAt, skippedLargeFiles, sessionsExcluded } = await res.json()
+      if (backupEnabled === false) {
+        status.textContent = '本次未备份，请下载重要文件'
+        return
+      }
       const skipped = Number(skippedLargeFiles) > 0 ? `，${skippedLargeFiles} 个超大文件未包含` : ''
+      const scope = sessionsExcluded ? '，未包含会话和附件' : ''
       status.textContent = snapshotId
-        ? `已备份 ${snapshotId.slice(0, 8)}${skipped}`
-        : updatedAt ? `已更新${skipped}` : '暂无变化'
+        ? `已备份 ${snapshotId.slice(0, 8)}${scope}${skipped}`
+        : updatedAt ? `已更新${skipped}` : '未确认备份结果，请稍后重试'
     } catch {
       sleeping = false
       status.textContent = label + '失败'
@@ -231,6 +237,10 @@ async function checkConnection() {
       return
     }
     attempts = 0
+    if (data.sandbox?.sessionsExcluded) {
+      const status = document.getElementById('ac-save-status')
+      if (status?.textContent === '云沙盒') status.textContent = '备份不包含会话和附件'
+    }
     if (['sleeping', 'paused'].includes(data?.sandbox?.state)) {
       location.href = apiPath('/_ac/')
     }

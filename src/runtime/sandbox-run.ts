@@ -1,6 +1,7 @@
 import type { SandboxProfile } from '../agent/templates.js'
 import type { Reservation, SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
-import type { GuestBackup } from './guest-backup.js'
+import { logWarn } from '../server/log.js'
+import { GuestRestoreFailed, type GuestBackup } from './guest-backup.js'
 import { lifecycleTiming } from './lifecycle-policy.js'
 import type { SandboxHandle, SandboxRuntime } from './types.js'
 
@@ -16,7 +17,9 @@ export interface SnapshotOutcome {
 // The DB fences quota and restore commits by (sandboxId, leaseEpoch).
 export class SandboxRun {
   private reservation?: Reservation
+  private unconfirmedAllocation?: string
   private slot?: { release(): Promise<void> }
+  private restoreFailed = false
 
   constructor(
     readonly store: Sandboxes,
@@ -63,11 +66,49 @@ export class SandboxRun {
     this.slot = await this.store.acquireRestore(sandboxId, leaseEpoch)
   }
 
+  async trackAllocation(id: string) {
+    if (this.row.cubeSandboxId === id) return
+    if (!this.slot || !this.reservation) throw Error('sandbox-reservation-lost')
+    try {
+      await this.reservation.bind(id, true)
+    } catch (err) {
+      if (err instanceof Error && 'statusCode' in err && err.statusCode === 409) throw err
+      // The commit acknowledgement may have been lost. Retry only this reservation and VM.
+      logWarn('SANDBOX_ALLOCATION_BIND_RETRY', { sandboxId: this.row.sandboxId, cubeSandboxId: id })
+      this.unconfirmedAllocation = id
+      await this.reservation.bind(id, true)
+      this.unconfirmedAllocation = undefined
+    }
+    this.row = { ...this.row, cubeSandboxId: id, state: 'restoring' }
+  }
+
+  async abortCreation(runtime: SandboxRuntime) {
+    const id = this.slot && (this.row.cubeSandboxId ?? this.unconfirmedAllocation)
+    if (!id) return this.release('startup-failed', 'unbound')
+    // The provider has now attempted cleanup. Preserve the ID for reconciliation unless gone.
+    if (await runtime.probeState?.(id).catch(() => 'unknown') === 'missing') {
+      if (this.unconfirmedAllocation) return this.release('startup-failed', 'unbound')
+      return this.end('startup-failed')
+    }
+    if (this.unconfirmedAllocation) {
+      await this.reservation?.bind(id, true).catch(() => {
+        logWarn('SANDBOX_ALLOCATION_UNCONFIRMED', { sandboxId: this.row.sandboxId, cubeSandboxId: id })
+      })
+    }
+  }
+
   async restore(handle: SandboxHandle) {
+    if (handle.cubeSandboxId) await this.trackAllocation(handle.cubeSandboxId)
     const { backupEnabled, repoInitialized, leaseEpoch, lastSnapshotId, sessionPersist } = this.row
     if (!backupEnabled || !lastSnapshotId || (!this.backup && !this.requireGuestBackup)) return false
     if (!repoInitialized) throw Error('sandbox-repository-unavailable')
-    await this.requireBackup().restore(handle, leaseEpoch, lastSnapshotId, sessionPersist, this.profilePersist)
+    const backup = this.requireBackup()
+    try {
+      await backup.restore(handle, leaseEpoch, lastSnapshotId, sessionPersist, this.profilePersist)
+    } catch (err) {
+      if (err instanceof GuestRestoreFailed) this.restoreFailed = true
+      throw err
+    }
     return true
   }
 
@@ -106,7 +147,7 @@ export class SandboxRun {
       handle.ttlMs = this.ttlMs
       if (!await runtime.extend(handle)) throw Error('sandbox-lost')
     }
-    await this.bind(handle)
+    if (!this.slot || !handle.cubeSandboxId) await this.bind(handle)
     const cubeSandboxId = handle.cubeSandboxId ?? handle.id
     const wasLive = this.row.state === 'running' || this.row.state === 'pausing'
     const sameRun = restartingDsh && wasLive && this.row.cubeSandboxId === cubeSandboxId
@@ -154,15 +195,12 @@ export class SandboxRun {
     const saved = await this.store.get(sandboxId)
     if (saved?.leaseEpoch !== leaseEpoch || saved.lastSnapshotId !== result.snapshotId)
       throw Error('sandbox-snapshot-unconfirmed')
-    this.row = await this.store.update(sandboxId, leaseEpoch, {
-      oversizedSkippedCount: result.skippedLargeFiles,
-      lastSyncedAt: syncedAt,
-    })
+    this.row = saved
     return {
       kind: 'created',
       snapshotId: this.row.lastSnapshotId,
-      skippedLargeFiles: result.skippedLargeFiles,
-      syncedAt,
+      skippedLargeFiles: Math.max(saved.oversizedSkippedCount, result.skippedLargeFiles),
+      syncedAt: saved.lastSyncedAt ?? syncedAt,
     }
   }
 
@@ -188,10 +226,11 @@ export class SandboxRun {
   }
 
   async end(reason: string) {
-    const { sandboxId, leaseEpoch } = this.row
-    if (!(reason === 'lost' && this.protectedPause))
-      this.row = await this.store.update(sandboxId, leaseEpoch, { state: 'terminated' })
-    await this.store.release(sandboxId, leaseEpoch, reason)
+    if (reason === 'lost' && this.protectedPause) {
+      await this.store.release(this.row.sandboxId, this.row.leaseEpoch, reason)
+    } else {
+      this.row = await this.store.terminate(this.row, reason === 'startup-failed' && this.restoreFailed ? 'restore-failed' : reason)
+    }
     this.reservation = undefined
     this.slot = undefined
   }

@@ -82,6 +82,10 @@ def ref(name, key):
     return {"secretKeyRef": {"name": name, "key": key}}
 
 
+def s3_flag(site, key):
+    return site.get(key) or ("1" if site.get("s3Compat", "standard") == "standard" else "0")
+
+
 def app(site, name):
     gateway = name == GW
     port, health = (4318, "/_ac/health") if gateway else (8443, "/healthz")
@@ -98,9 +102,8 @@ def app(site, name):
         "S3_BUCKET": site["buckets"]["archives" if gateway else "restic"],
         "S3_ENDPOINT": site["s3Endpoint"], "S3_REGION": site["s3Region"],
         "S3_PREFIX": "aresclaw/v1/" if gateway else "restic/v1/", "S3_FORCE_PATH_STYLE": "true",
-        "ARES_S3_COMPAT": s3_compat}
-    if site.get("s3ConditionalPut"):
-        env["ARES_S3_CONDITIONAL_PUT"] = site["s3ConditionalPut"]
+        "ARES_S3_COMPAT": s3_compat,
+        "ARES_S3_CONDITIONAL_PUT": s3_flag(site, "s3ConditionalPut")}
     if gateway:
         s3 = urlsplit(site.get("s3PresignEndpoint") or site["s3Endpoint"])
         allow = [*site["allowOut"], site["resticHost"] + ":443:tcp"]
@@ -116,6 +119,7 @@ def app(site, name):
             ARES_MODE="cubesandbox", ARES_HOST="0.0.0.0", ARES_PORT=str(port),
             ARES_PUBLIC_ORIGIN="https://" + site["publicHost"], ARES_STORAGE_MODE="s3",
             ARES_S3_PRESIGN="1" if s3_presign else "0",
+            ARES_S3_CHECKSUMS=s3_flag(site, "s3Checksums"),
             ARES_DATA_DIR="/srv/data", ARES_DSH_PLUGIN_MODE="1", ARES_DISABLE_DEV_ACCOUNTS="1",
             ARES_MULTI_REPLICA="1",
             ARES_LOG_LEVEL=site.get("logLevel", "info"),
@@ -137,8 +141,6 @@ def app(site, name):
             CUBE_ALLOW_OUT=",".join(dict.fromkeys(allow)))
         if s3_presign:
             env["ARES_S3_PRESIGN_ENDPOINT"] = site.get("s3PresignEndpoint") or site["s3Endpoint"]
-        if site.get("s3Checksums"):
-            env["ARES_S3_CHECKSUMS"] = site["s3Checksums"]
         if site["oauth"]:
             dynamic_claim = bool(site.get("oauthUserClaim"))
             if dynamic_claim:

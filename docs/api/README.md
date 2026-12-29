@@ -35,7 +35,7 @@
 | 切换模型 | 列出可选模型 → 切换当前会话模型 | 需要 `sessionId`、`provider` 和 `model` |
 | 网页会话文件直传 | 申请预签名 → 直传/直下 S3 | 使用 `POST /_ac/api/artifacts/presign`（需校验 `Origin` 与 `sessionId`） |
 
-**如何区分同名功能**　网页定时任务由沙盒内 DSH 原生调度器执行，网关定时扫描并在离线时按需唤醒。手动触发 Restic 备份快照使用 `POST /_ac/api/sync`，数据落盘至 S3 的 `users/<user>/sandboxes/<sandbox_id>/restic/`。会话、文件和用户配置的持久化范围取决于业务模板与管理面治理策略。
+**如何区分同名功能**　网页定时任务由沙盒内 DSH 原生调度器执行，网关定时扫描并在离线时按需唤醒。手动触发 Restic 备份快照使用 `POST /_ac/api/sync`。S3 默认路径为 `restic/v1/users/<owner_sub>/sandboxes/<sandbox_id>/`，其中 `restic/v1/` 可通过备份代理的 `S3_PREFIX` 设置。会话、文件和用户配置的持久化范围取决于业务模板与管理面治理策略。
 
 下表按用途列出全部请求。WS 行表示同一个 `/api/remote.mux` 连接里的订阅名。每个调用的请求体示例见 [离线目录](index.html)。
 
@@ -85,7 +85,7 @@
 | 我要做什么 | 请求或订阅名 | 参数 |
 | --- | --- | --- |
 | 唤醒或复用当前用户的沙盒 | `POST /_ac/api/wake` | 查询 sandbox_id（可选） |
-| 立即同步会话和沙盒文件 | `POST /_ac/api/sync` | 查询 sandbox_id（可选） |
+| 立即备份沙盒 | `POST /_ac/api/sync` | 查询 sandbox_id（可选） |
 | 保存数据并休眠沙盒 | `POST /_ac/api/sleep` | 查询 sandbox_id（可选） |
 | 重连运行中的沙盒 | `POST /_ac/api/reconnect` | 查询 sandbox_id（可选） |
 
@@ -583,7 +583,7 @@
 <a id="chat"></a>
 ## 示例一 · 登录后发消息
 
-1. 用浏览器访问 `GET /_ac/login`。若要登录后继续使用指定沙盒，打开 `/_ac/login?sandbox_id=sb-0123456789ab`。直接打开 `/w/<ID>/`、沙盒子域名或 `/_ac/?sandbox_id=<ID>` 时，登录过期也会保留原沙盒 ID。
+1. 用浏览器访问 `GET /_ac/login`。若要登录后继续使用指定沙盒，打开 `/_ac/login?sandbox_id=sb-0123456789ab`。直接打开 `/w/<ID>/` 或 `/_ac/?sandbox_id=<ID>` 时，登录过期也会保留原沙盒 ID。
 
    - **OAuth 2.0 / OIDC**　网关返回 302 并写入临时 HttpOnly Cookie，浏览器前往认证中心。认证完成后，由同一浏览器在 300 秒内回到 `GET /_ac/oauth/callback`，携带 `code` 和 `state`。如传 `iss`，它应匹配配置的发行方。网关通过 PKCE 授权码流程校验身份，按 `issuer + sub` 映射已有账号。网关只从加密临时 Cookie 恢复登录前选定的沙盒，忽略回调 URL 中的 `sandbox_id`。认证中心不可用时登录入口可返回 502，回调失败或账号未映射时返回 401。Postman 中的回调条目只供查阅，请勿复制或重放真实授权码。
    - **账号密码**　未启用 OAuth 时返回登录页。可在 Postman 设置 `user` 和 `pass`，以 URL 编码表单发送 `POST /_ac/login`。指定沙盒时在提交地址中保留 `?sandbox_id=<ID>`。OAuth 启用时此接口返回 405。
@@ -592,9 +592,9 @@
 
    两种登录方式都使用网关会话 Cookie。HTTPS 且未指定共享 Cookie 域时使用 `__Host-acaccess`，其他情况下使用 `acaccess`。门户退出调用 `POST /_ac/logout`，上游登录状态由认证中心管理。
 
-2. 发送 `POST /_ac/api/wake`，按需加 `?sandbox_id=<ID>`，等待 `state=running`。下文以默认沙盒为例，其他沙盒沿用返回的 `redirect` 路径或子域名。采用 OAuth 时，网关在建立或重新建立 DSH 登录态时向认证插件发送 `Cookie: w3-sso=<access_token>`。业务调用方无需提交该 Cookie。后续 HTTP 与 WebSocket 代理仅使用 DSH 登录后签发的会话 Cookie。手动休眠调用 `POST /_ac/api/sleep`，再用 `wake` 恢复。
+2. 发送 `POST /_ac/api/wake`，按需加 `?sandbox_id=<ID>`，等待 `state=running`。下文以默认沙盒为例，其他沙盒沿用返回的 `redirect` 路径 `/w/<ID>/`。采用 OAuth 时，网关在建立或重新建立 DSH 登录态时向认证插件发送 `Cookie: w3-sso=<access_token>`。业务调用方无需提交该 Cookie。后续 HTTP 与 WebSocket 代理仅使用 DSH 登录后签发的会话 Cookie。手动休眠调用 `POST /_ac/api/sleep`，再用 `wake` 恢复。
 
-3. 发起 `POST /api/session/create` 创建会话。集合会保存 `result.value.sessionId`。续聊时，用 `POST /api/session/list` 找到已有会话，将其 ID 填入 `sessionId`。列表参数是 `{"_request":{}}`。`GET /_ac/api/sessions` 读取最近归档，和在线会话列表的时点可能不同。
+3. 发起 `POST /api/session/create` 创建会话。集合会保存 `result.value.sessionId`。续聊时，用 `POST /api/session/list` 找到已有会话，将其 ID 填入 `sessionId`。列表参数是 `{"_request":{}}`。
 4. 由企业 DSH 插件提供模型。可先调 `POST /api/models/catalog` 查询当前账号可用模型，再调 `POST /api/session/selectModel` 更改会话选择。集合中模型标识仅作示例。
 5. 发送 `POST /api/session/prompt`。`result.value.accepted=true` 仅表示已受理。可接着调用 `session/wait` 和 `session/events` 读取结果。要接收流式输出，先按下节建立订阅，再发消息。
 

@@ -11,6 +11,8 @@ Docker Desktop 的 K8s 运行 CubeSandbox 控制面和网关。WSL Ubuntu 24.04 
 
 ## 服务与网络
 
+使用 `wsl-gateway.sh` 前，在 `ac-gateway-db` 指向的业务库上完成[数据库初始化](../intranet/sql/README.md)。可在仓库根目录运行 `python3 deploy/intranet/k8s/migrate.py | psql -X -v ON_ERROR_STOP=1 "$ARES_DATABASE_URL"`。确认连接的是专用业务库，勿使用 Cube 控制库。
+
 以下 PowerShell 命令显示 K8s 工作负载、WSL 服务和计算节点的数据盘挂载。
 
 ```powershell

@@ -24,6 +24,7 @@ export class GovernanceObserver implements PoolLifecycleObserver {
   onSynced(info: EventOf<'onSynced'>) {
     if (!info.created || info.syncedAt == null) return
     return this.governance.catalog.recordSyncMetrics(info.user, info.sandboxId, {
+      snapshotId: info.snapshotId,
       oversizedSkippedCount: info.oversizedSkippedCount,
       syncedAt: info.syncedAt,
       nextWakeAt: info.nextWakeAt,

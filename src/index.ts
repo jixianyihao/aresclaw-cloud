@@ -111,13 +111,14 @@ async function main(): Promise<void> {
 
   const sandboxes = new Sandboxes(database, { restoreConcurrency: positive('ARES_RESTORE_CONCURRENCY', 12) })
   await sandboxes.ensure()
-  const governance = new UserGovernanceStore(database)
+  const governance = new UserGovernanceStore(database, storage instanceof S3Storage ? storage : undefined)
   await governance.ensure()
 
   const templates = config.cube
     ? new BusinessTemplates(database, config.cube.template, process.env.ARES_BUSINESS_TEMPLATE_CODE,
         process.env.ARES_ACCOUNT_TEMPLATES)
     : undefined
+  if (templates && process.env.ARES_BUSINESS_TEMPLATE_CODE) await templates.forAccount('')
   const standbySize = positive('CUBE_STANDBY_SIZE', 1)
   const runtime: SandboxRuntime = config.cube
     ? new CubeSandboxRuntime(config.cube, config.sandboxTtlMs, config.guestDir, modelProxy, sandboxes, box, templates, standbySize)

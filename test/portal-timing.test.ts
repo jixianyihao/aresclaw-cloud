@@ -54,19 +54,32 @@ it('labels the measured interval as overlay load and separates time before sendi
   const posts: string[] = []
   let check!: () => Promise<void>
   runInNewContext(script, {
-    window, location: { hash: '', replace() {} }, document: { body, createElement: () => new Element(), getElementById() {} },
+    window, location: { hash: '', replace() {} }, document: {
+      body, createElement: () => new Element(),
+      getElementById(id: string) { return body.children[0]?.children.find(el => el.id === id) },
+    },
     sessionStorage: { getItem: () => JSON.stringify({ phase: '启动', start: 1000, elapsed: 1500 }), removeItem() {} },
     performance: { timeOrigin: 2600, now: () => 400 }, clearInterval() {}, AbortSignal,
     setTimeout(fn: typeof check) { check = fn },
     fetch: async (url: string, init: RequestInit = {}) => {
       if (init.method === 'POST') posts.push(url)
-      if (url.endsWith('/sync')) return Response.json({ snapshotId: '1234567890abcdef', updatedAt: 100, skippedLargeFiles: 2 })
-      return Response.json({ reconnect: false, sandbox: { state: 'running' } })
+      if (url.endsWith('/sync')) return Response.json({
+        snapshotId: '1234567890abcdef', updatedAt: 100, skippedLargeFiles: 2,
+        backupEnabled: posts.length === 2 ? false : undefined,
+        sessionsExcluded: posts.length === 3,
+      })
+      return Response.json({ reconnect: false, sandbox: { state: 'running', sessionsExcluded: true } })
     },
   })
+  await check()
+  assert.match(body.children[0]!.children[0]!.textContent, /备份不包含会话和附件/)
   await body.children[0]!.children.find(el => el.textContent === '保存')!.click!()
   assert.deepEqual(posts, ['/_ac/api/sync'])
   assert.match(body.children[0]!.children[0]!.textContent, /已备份 12345678.*2 个超大文件未包含/)
+  await body.children[0]!.children.find(el => el.textContent === '保存')!.click!()
+  assert.match(body.children[0]!.children[0]!.textContent, /本次未备份.*下载/)
+  await body.children[0]!.children.find(el => el.textContent === '保存')!.click!()
+  assert.match(body.children[0]!.children[0]!.textContent, /会话和附件.*2 个超大文件/)
   const link = body.children[0]!.children.find(el => el.textContent.includes('新建沙盒'))!
   assert.ok(link)
   await check()

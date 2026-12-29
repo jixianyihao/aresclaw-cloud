@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import http from 'node:http'
 import https from 'node:https'
 import { isDeepStrictEqual } from 'node:util'
-import { Sandbox } from 'e2b'
+import { CommandExitError, Sandbox } from 'e2b'
 import { issueResticRepository } from '../backup-proxy/ticket.js'
 import { logWarn } from '../server/log.js'
 import type { SandboxHandle } from './types.js'
@@ -108,7 +108,9 @@ async function execute(handle: SandboxHandle, token: string, input: string, time
     try {
       // A newline is sufficient, including on envd builds without CloseStdin.
       await proc.sendStdin(input + '\n', { requestTimeoutMs: 10_000 })
-      return JSON.parse((await proc.wait()).stdout) as { ok?: unknown; commitVersion?: unknown; snapshotId?: unknown; skippedLargeFiles?: unknown }
+      return JSON.parse((await proc.wait()).stdout) as {
+        ok?: unknown; commitVersion?: unknown; snapshotId?: unknown; skippedLargeFiles?: unknown; autoBackupFailed?: unknown
+      }
     } finally {
       await proc.disconnect().catch(() => {})
     }
@@ -116,6 +118,10 @@ async function execute(handle: SandboxHandle, token: string, input: string, time
     server.close()
     server.closeAllConnections()
   }
+}
+
+export class GuestRestoreFailed extends Error {
+  constructor() { super('Guest backup restore failed') }
 }
 
 /** Internal operations only. Authorize each call against the initialized VM's binding. */
@@ -169,8 +175,10 @@ export class GuestBackup {
       const result = await execute(handle, key.envdToken, input, timeoutMs)
       if (result?.ok !== true) throw Error()
       return result
-    } catch {
+    } catch (err) {
       // Neither SDK errors nor raw command output are safe to publish.
+      if (action === 'restore' && err instanceof CommandExitError && err.exitCode === 1 &&
+          err.stdout.trim() === '{"ok":false,"stage":"restic-restore"}') throw new GuestRestoreFailed()
       throw Error('Guest backup ' + action + ' failed')
     }
   }
@@ -190,7 +198,14 @@ export class GuestBackup {
   }
 
   async refresh(handle: SandboxHandle, epoch: Epoch, sessionPersist = true, profilePersist?: boolean): Promise<void> {
-    await this.invoke('refresh', handle, epoch, sessionPersist, undefined, profilePersist)
+    const sandboxId = handle.sandboxId ?? handle.user
+    try {
+      const result = await this.invoke('refresh', handle, epoch, sessionPersist, undefined, profilePersist)
+      if (result.autoBackupFailed === true) logWarn('CUBE_AUTO_BACKUP_FAILED', { sandboxId })
+    } catch (err) {
+      logWarn('CUBE_AUTO_BACKUP_STATUS_UNKNOWN', { sandboxId })
+      throw err
+    }
   }
 
   async snapshot(handle: SandboxHandle, epoch: Epoch, sessionPersist = true, profilePersist?: boolean): Promise<GuestSnapshot> {

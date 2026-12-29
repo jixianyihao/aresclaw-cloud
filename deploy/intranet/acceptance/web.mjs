@@ -61,8 +61,12 @@ export class Gateway {
   }
 
   async rpc(method, request) {
+    return this.rpcArgs(method, { request })
+  }
+
+  async rpcArgs(method, args) {
     const { result } = await this.api('/api/' + method, {
-      type: 'client-request', rpcId: randomUUID(), method, payload: { args: { request } },
+      type: 'client-request', rpcId: randomUUID(), method, payload: { args },
     })
     requireCheck(result?.ok, method + '-failed')
     return result.value

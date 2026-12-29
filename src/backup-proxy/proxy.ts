@@ -57,10 +57,10 @@ async function publish(
             SET last_snapshot_id = $4,
                 last_synced_at = CURRENT_TIMESTAMP,
                 oversized_skipped_count = CAST($6 AS INTEGER),
-                last_sync_revision = CASE WHEN last_snapshot_id = $4 THEN last_sync_revision ELSE last_sync_revision + 1 END,
+                last_sync_revision = last_sync_revision + 1,
                 updated_at = CURRENT_TIMESTAMP
           WHERE sandbox_id = $1 AND owner_sub = $2 AND backup_enabled = TRUE AND lease_epoch = $3
-            AND repo_initialized = TRUE AND (COALESCE(last_snapshot_id, '') = $5 OR last_snapshot_id = $4)
+            AND repo_initialized = TRUE AND COALESCE(last_snapshot_id, '') = $5 AND $5 <> $4
           RETURNING sandbox_id`
       : `UPDATE sandboxes
             SET repo_initialized = TRUE, updated_at = CURRENT_TIMESTAMP
@@ -69,7 +69,17 @@ async function publish(
           RETURNING sandbox_id`,
     snapshot ? [sandboxId, account, epoch, snapshot, previous, String(skippedLargeFiles)] : [sandboxId, account, epoch],
   )
-  if (!rows.length) throw new RestError(409)
+  if (rows.length) return
+  // A retry after a lost response must not rewrite the original commit's timestamp or skipped count.
+  if (snapshot) {
+    const confirmed = await db.query(
+      `SELECT 1 FROM sandboxes WHERE sandbox_id=$1 AND owner_sub=$2 AND lease_epoch=$3
+        AND backup_enabled=TRUE AND repo_initialized=TRUE AND last_snapshot_id=$4`,
+      [sandboxId, account, epoch, snapshot],
+    )
+    if (confirmed.rows.length) return
+  }
+  throw new RestError(409)
 }
 
 // REST uses data/<id>. Direct S3 clients (including offline GC) use data/<first two digits>/<id>.

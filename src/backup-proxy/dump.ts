@@ -3,8 +3,7 @@ import { once } from 'node:events'
 import type { Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
-import { Pool } from 'pg'
-import { postgresRows, type Database } from '../agent/db.js'
+import { postgresPool, postgresRows, type Database } from '../agent/db.js'
 import { validUsername } from '../auth/accounts.js'
 import { nativeRepository, required, validSandboxId } from './config.js'
 
@@ -61,9 +60,7 @@ export async function dumpSandboxFile(
 if (import.meta.main) {
   const [account, file, ...extra] = process.argv.slice(2)
   if (!account || !file || extra.length) throw Error('Usage: dump.js <account> /home/user/workspace/<file>')
-  const database = new Pool({
-    connectionString: required('DUMP_DATABASE_URL'), max: 1, connectionTimeoutMillis: 5000, statement_timeout: 10_000,
-  })
+  const database = postgresPool(required('DUMP_DATABASE_URL'), 1)
   try {
     await dumpSandboxFile(postgresRows(database), account, file, process.stdout)
   } catch {

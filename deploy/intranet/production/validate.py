@@ -11,6 +11,16 @@ def index(objects, kind):
     return {obj["metadata"]["name"]: obj for obj in objects if obj["kind"] == kind}
 
 
+def env_values(container):
+    return {e["name"]: e.get("valueFrom", e.get("value", "")) for e in container.get("env", [])}
+
+
+def port_bindings(spec):
+    # Kubernetes defaults protocol and targetPort and may reorder port lists.
+    return {(p.get("name", ""), p.get("protocol", "TCP"), p.get("port", p.get("containerPort")),
+             p.get("targetPort", p.get("port"))) for p in spec.get("ports", [])}
+
+
 def validate(s, objects, dummy):
     deployments = index(objects, "Deployment")
     services = index(objects, "Service")
@@ -65,7 +75,7 @@ def validate(s, objects, dummy):
 
     def env(name):
         c = deployments[name]["spec"]["template"]["spec"]["containers"][0]
-        return {e["name"]: e.get("value", e.get("valueFrom")) for e in c.get("env", [])}
+        return env_values(c)
 
     master_names = ("ac-cube-master", "ac-cube-templatecenter")
     for name in master_names:
@@ -115,22 +125,33 @@ def runtime(s, expected, current):
             if kind == "Deployment":
                 need(live[name].get("status", {}).get("availableReplicas", 0) >= wanted["replicas"]
                      and actual["replicas"] == wanted["replicas"], "可用副本数不足 " + name)
+                template = actual["template"]
+                if name in (GW, RESTIC):
+                    revision = template["metadata"].get("annotations", {}).get("aresclaw/config-revision")
+                    need(revision == s["configRevision"], "配置版本漂移 " + name)
+                containers = {c["name"]: c for c in template["spec"]["containers"]}
                 for c in wanted["template"]["spec"]["containers"]:
-                    need(any(v["name"] == c["name"] and v["image"] == c["image"]
-                             for v in actual["template"]["spec"]["containers"]), "镜像漂移 " + name)
+                    running = containers.get(c["name"], {})
+                    need(running.get("image") == c["image"], "镜像漂移 " + name)
+                    if name in (GW, RESTIC):
+                        need(running.get("command") == c["command"] and
+                             port_bindings(running) == port_bindings(c) and
+                             env_values(c).items() <= env_values(running).items(), "应用配置漂移 " + name)
             elif kind == "Service":
-                need(actual["selector"] == wanted["selector"] and
-                     actual["type"] == wanted.get("type", "ClusterIP") and
+                need(actual.get("selector") == wanted["selector"] and
+                     actual.get("type", "ClusterIP") == wanted.get("type", "ClusterIP") and
+                     port_bindings(actual) == port_bindings(wanted) and
                      not any("nodePort" in port for port in actual["ports"]), "服务暴露漂移 " + name)
-                if actual["type"] == "LoadBalancer":
-                    need(actual["loadBalancerClass"] == s["lbClass"]
-                         and set(actual["loadBalancerSourceRanges"]) == set(wanted["loadBalancerSourceRanges"])
+                if actual.get("type") == "LoadBalancer":
+                    need(actual.get("loadBalancerClass") == s["lbClass"]
+                         and actual.get("externalTrafficPolicy") == wanted["externalTrafficPolicy"]
+                         and set(actual.get("loadBalancerSourceRanges", [])) == set(wanted["loadBalancerSourceRanges"])
                          and actual.get("allocateLoadBalancerNodePorts") is False
                          and live[name].get("status", {}).get("loadBalancer", {}).get("ingress"),
                          "LB 未分配或限源漂移 " + name)
             elif kind == "Ingress":
-                need(actual["ingressClassName"] == s["ingressClass"] and
-                     obj["metadata"]["annotations"].items() <= live[name]["metadata"]["annotations"].items(),
+                need(all(actual.get(k) == wanted.get(k) for k in ("ingressClassName", "rules", "tls", "defaultBackend")) and
+                     obj["metadata"]["annotations"].items() <= live[name]["metadata"].get("annotations", {}).items(),
                      "Ingress 配置漂移")
             else:
                 # Kubernetes may omit an empty ingress array during round-trip.

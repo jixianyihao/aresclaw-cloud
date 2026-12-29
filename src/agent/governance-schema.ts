@@ -115,6 +115,7 @@ export interface PolicyAuditLog {
 }
 
 export interface SyncMetricsInput {
+  snapshotId?: string | null
   oversizedSkippedCount: number
   syncedAt: number
   nextWakeAt: number | null
@@ -248,6 +249,7 @@ export function boolParam(db: Database, v: boolean | null | undefined): Param {
 }
 
 export async function ensureGovernanceSchema(db: Database): Promise<void> {
+  if (db.dialect === 'pg') return
   await ensureSandboxSchema(db)
   await db.write('aresclaw.governance.schema', async (rows) => {
     for (const stmt of governanceSchema.trim().split(';')) {

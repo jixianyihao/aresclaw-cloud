@@ -154,7 +154,7 @@ test('failed-restore rejects draining 503 and unentered restores, and passes onl
       if (sql.includes('FROM sandboxes')) {
         return { rows: [{ sandbox_id: 'lab', cube_sandbox_id: null, backup_enabled: true, last_snapshot_id: 'a'.repeat(64), lease_epoch: epoch, sandbox_state: 'terminated' }] }
       }
-      return { rows: runs }
+      return { rows: runs.map(r => ({ ...r, lease_epoch: epoch })) }
     },
   }
   const web = new Gateway('https://lab.invalid', 'cookie=PRIVATE', 'lab')
@@ -179,20 +179,26 @@ test('failed-restore rejects draining 503 and unentered restores, and passes onl
   }
   await assert.rejects(() => failedRestore(web, db, cube), /failed-restore-cleanup-unconfirmed/)
 
-  // 5) Wake allocates VM (cube_sandbox_id bound), restore fails, and VM is cleaned up -> passes!
+  // A VM id alone does not prove that restore was attempted.
   onWake = () => {
     epoch = '3'
     runs = [{ run_id: 'r1', cube_sandbox_id: 'cube-dead', ended_at: '2026-12-29T00:00:00Z', end_reason: 'startup-failed' }]
   }
+  await assert.rejects(() => failedRestore(web, db, cube), /failed-restore-cleanup-unconfirmed/)
+  onWake = () => {
+    epoch = '4'
+    runs = [{ run_id: 'r2', cube_sandbox_id: 'cube-dead', ended_at: '2026-12-29T00:00:00Z', end_reason: 'restore-failed' }]
+  }
   await failedRestore(web, db, cube)
 })
 
-test('cycle recovery rejects echoing missing filename and requires independent restored file payload', async t => {
+test('cycle recovery requires the complete restored file even if chat repeats the original payload', async t => {
   const { restore } = await import('../deploy/intranet/acceptance/recovery.mjs')
   t.mock.method(console, 'log', () => {})
   let step = 0
   let writtenPayload = ''
-  let verifyMode: 'echo-missing-filename' | 'real-payload' = 'echo-missing-filename'
+  let verifyMode = 'missing'
+  let writtenFile = ''
 
   const runRestore = async () => {
     step = 0
@@ -235,27 +241,28 @@ test('cycle recovery rejects echoing missing filename and requires independent r
         if (method === 'session/list') return { items: [{ sessionId: 'sess-1' }] }
         return {}
       },
+      async rpcArgs(method: string, args: unknown) {
+        assert.equal(method, 'workspaceFiles/read')
+        assert.deepEqual(args, { workspaceFileScopeId: 'sess-1', path: writtenFile, range: {} })
+        if (step === 2 && verifyMode === 'missing') return { text: 'File not found: ' + writtenFile }
+        const extra = step === 2 && verifyMode === 'extra' ? 1 : 0
+        return { text: writtenPayload, bytes: writtenPayload.length + extra, eof: true }
+      },
       async chat(_sid: string, prompt: string) {
         const writeMatch = /printf %s '(VERIFIED-[0-9a-f]+)' > \.\/(ac-check-[0-9a-f]+\.txt)/.exec(prompt)
         if (writeMatch) {
           writtenPayload = writeMatch[1]!
+          writtenFile = writeMatch[2]!
           return { response: writtenPayload }
         }
-        const readMatch = /读取 \.\/(ac-check-[0-9a-f]+\.txt)/.exec(prompt)
-        if (readMatch) {
-          // Verify prompt MUST NOT leak the expected payload!
-          assert.ok(!prompt.includes(writtenPayload), 'verify prompt leaked expected payload')
-          return verifyMode === 'echo-missing-filename'
-            ? { response: `File not found: ${readMatch[1]}` }
-            : { response: writtenPayload }
-        }
-        return { response: 'OK' }
+        return { response: writtenPayload }
       },
     }
     await restore(web, db, cube, false, async () => 'ready')
   }
 
-  verifyMode = 'echo-missing-filename'
+  await assert.rejects(runRestore, /fixture-verify-failed/)
+  verifyMode = 'extra'
   await assert.rejects(runRestore, /fixture-verify-failed/)
 
   verifyMode = 'real-payload'

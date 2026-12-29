@@ -51,7 +51,7 @@ release=build-$(date +%s)
 k exec "$pod" -- mkdir -p "app/$release" data
 k exec -i "$pod" -- tar xzf - -C "app/$release" < "$lab/deps.tgz"
 k exec -i "$pod" -- tar xzf - -C "app/$release" < "$lab/warm-assets.tgz"
-tar czf - dist guest/web.patch.yml package.json public | k exec -i "$pod" -- tar xzf - -C "app/$release"
+tar czf - dist guest/web.patch.yml package.json public deploy/intranet/sql/{migrations,verify.sql} | k exec -i "$pod" -- tar xzf - -C "app/$release"
 k exec "$pod" -- ln -sfn "$release" app/current
 sed "s/RELEASE_ID/$release/" deploy/cubesandbox/gateway.yaml | k apply -f -
 k rollout status deployment/ac-gateway --timeout=120s

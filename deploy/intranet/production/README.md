@@ -47,7 +47,7 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 
 ## 三、敏感配置
 
-由企业凭据系统预置。键名区分大小写，文本值去掉文件末尾换行。Secret 更新后调整站点 `configRevision` 并滚动对应工作负载。不要将 Secret 原文放在命令行、git、配置样例或工单里。
+由企业凭据系统预置。键名区分大小写，文本值去掉文件末尾换行。Secret 更新后递增站点 `configRevision` 并执行 `apps`。涉及 Cube 的改动先执行 `control`，再执行 `apps`。不要将 Secret 原文放在命令行、git、配置样例或工单里。
 
 | 对象 | 键与用途 |
 | --- | --- |
@@ -55,7 +55,7 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 | Secret `ac-gateway-redis` | 网关连接同组 Redis 的 `password`、`sentinel-password`。清单将两个键标为可选，`apps` 不会检查它们。服务端需要认证时必须提供，不能用 `ac-cube-input` 代替 |
 | Secret `cube-api-key` | `key` 由 CubeAPI 和网关引用 |
 | Secret `ac-pg-migrator` | `password` 为业务表所有者 aresclaw 的密码，迁移 Job 使用 |
-| Secret `ac-gateway-db`、`ac-restic-db` | 各自的 `url` 为 PostgreSQL URI，主机和端口与站点一致，路径 `/aresclaw?sslmode=verify-full`。密码需 URL 编码。网关启动时检查并创建所需表和索引，使用业务表所有者。代理使用独立受限角色 |
+| Secret `ac-gateway-db`、`ac-restic-db` | 各自的 `url` 为 PostgreSQL URI，主机和端口与站点一致，路径 `/aresclaw?sslmode=verify-full`。密码需 URL 编码。网关需要读写业务表并读取 `ac_schema_migrations`，启动时只核对版本和字段，建表由迁移 Job 负责。代理使用独立受限角色 |
 | Secret `ac-gateway-state` | `key` 为三副本共用的随机 32 字节，64 位十六进制，保留原值并备份。已有加密状态时严禁临时重建 |
 | Secret `ac-web-users` | `accounts` 沿用现有 ARES_ACCOUNTS 格式和账号，使用 scrypt 校验值。当启用 `oauth: true` 且配置了 `oauthUserClaim` 时该 Secret 变为可选 |
 | Secret `ac-web-oauth` | `oauth: true` 时需要 `issuer`、`client-id`、`client-secret`，以及静态 `users`（配置 `oauthUserClaim` 后变为可选），可选 `scope` 含 openid。回调路径 `/_ac/oauth/callback`。网关优先匹配静态 `users`，未命中且设置 `oauthUserClaim` 时按已验签 ID Token 声明动态映射企业账号，并在建立 DSH 登录态时把 access_token 作为 `w3-sso` Cookie 交给插件 |
@@ -73,14 +73,14 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 
 ## 四、首次部署与核查
 
-先完成上述前提。以下操作会实际写入所选内网集群，外置数据和内网节点不由脚本创建。
+先完成上述前提并准备空业务库。以下操作会实际写入所选内网集群，外置数据和内网节点不由脚本创建。
 
 ```bash
 python3 production/deploy.py migrate --site "$site"
 python3 production/deploy.py control --site "$site"
 ```
 
-迁移 Job 通过 psql 直连业务库，检查库名、PG 15、迁移顺序和摘要。单事务失败时停止。完成后由 DBA 向已建代理角色授予所需权限，示例角色名为 `ac_restic`。
+首次部署时，`migrate` 负责初始化业务库。Job 通过 psql 检查库名和 PostgreSQL 15 版本，在一个事务中执行 `001_init.sql`、登记版本并核对字段。首版只登记 `001_init`，无需额外执行增量 SQL。可按 [SQL 说明](../sql/README.md) 核对结果。完成后由 DBA 向已建代理角色授予所需权限，示例角色名为 `ac_restic`。
 
 ```sql
 GRANT CONNECT ON DATABASE aresclaw TO ac_restic;
@@ -101,7 +101,7 @@ kubectl --context "$CONTEXT" -n "$NS" port-forward svc/ac-cube-webui 12088:12088
 
 1. 按 [计算节点](../compute/README.md) 将实际 Master、Ops 地址和端口填入节点 `prod.env`，确认心跳、时间同步、池配额和防火墙。
 2. 按 [模板说明](../template/README.md) 构建生产镜像并注册到对应节点。`interactiveTemplate` 默认对应 `dsh-interactive`，只读受管模板 `dsh-standard` 需要额外构建和注册，与开发者模板共用交互节点。来宾系统必须信任 `resticHost` 的证书。
-3. 在业务库 [登记模板编码](../sql/README.md)。迁移不会创建 `standard`、`developer` 行。若使用门户默认的 `standard`，确认该编码指向可用镜像。未绑定的账号可通过 `businessTemplateCode` 选择默认模板，按需设置 `accountTemplates`。如修改站点配置，重新执行离线检查。
+3. 在业务库 [登记模板编码](../sql/README.md)。迁移不会创建 `standard`、`developer` 行。示例站点将 `businessTemplateCode` 设为 `standard`，发布前需登记并启用该编码，核实指向的 Cube 镜像可用。若只注册了研发模板，改为已登记的 `developer`，按需设置 `accountTemplates` 后重新执行离线检查。网关启动时检查显式配置的站点默认编码，镜像可用性由上线验收验证。
 4. 将 `publicHost` 指向内网 Ingress。为备份代理准备内网 DNS，取得私有 LB 地址后绑定 `resticHost`。在代理可达前不要开放需要备份的业务流量。
 
 ```bash
@@ -113,11 +113,23 @@ python3 production/deploy.py status --site "$site"
 
 需要定期清理备份时单独部署 [GC CronJob](../backup-proxy/gc-cronjob.yaml)。按现场填写镜像、S3 和 CA，准备独立的 `ac-restic-gc` Secret，含 `database-url`、`access-key`、`secret-key`，复用 `ac-restic-repository` 的仓库密码。默认仅预览。确认保留策略和恢复演练后再启用清理。
 
-`status` 只读显示副本、镜像、LB 分配、Service、PDB、Ingress 和策略状态。网关的健康、就绪和指标端点分别为 `/_ac/health`、`/_ac/ready` 和 `/_ac/metrics`（配置 `ARES_ADMIN_TOKEN` 时需携带管理员 Bearer 令牌）。日志级别由站点 `logLevel`（映射 `ARES_LOG_LEVEL`）控制。计算节点通过 `https://<resticHost>/healthz` 访问备份代理的健康端点。开启治理接口与指标保护请设置 `adminToken: true` 并预置 `ac-admin-token`。
+`status` 等待滚动发布结束，再只读核对副本、镜像、PDB 和网络策略。它还核对网关与备份代理的配置版本、启动命令、容器端口及清单声明的环境变量，检查 Service 端口映射、LB 分配与限源、Ingress 主机、后端路由和 TLS 引用。检查只比对 Secret 引用，不读取凭据内容。仍需从实际访问路径验证连通性和备份恢复。
+
+网关的健康、就绪和指标端点分别为 `/_ac/health`、`/_ac/ready` 和 `/_ac/metrics`（配置 `ARES_ADMIN_TOKEN` 时需携带管理员 Bearer 令牌）。日志级别由站点 `logLevel`（映射 `ARES_LOG_LEVEL`）控制。计算节点通过 `https://<resticHost>/healthz` 访问备份代理的健康端点。开启治理接口与指标保护请设置 `adminToken: true` 并预置 `ac-admin-token`。
+
+若出现 `SANDBOX_ALLOCATION_UNCONFIRMED`，网关无法确认新实例已删除，也无法确认其 ID 已写入数据库。请立即按日志中的 `sandboxId` 和 `cubeSandboxId` 对照 Cube 现状与数据库绑定。已记录 ID 的实例由网关持续对账。若 ID 未写入，原恢复期限内会阻止其他网关重复创建，期限届满后仍可能有未回收的实例。仅在确认没有有效绑定且实例不再使用后处理残留。
 
 ## 五、升级与回退
 
+旧站点可保留 `businessTemplateCode: ""`，部署脚本原样传递空字符串。未单独绑定的默认沙盒优先使用已登记的 `standard`，仅在业务模板表为空时使用 `interactiveTemplate`。若只登记了 `developer`，请显式配置该编码。新站点推荐使用示例的显式绑定，以便在网关启动时发现配置错误。
+
 1. 保存上一版 Git 提交、镜像标签、站点配置、模板 ID、Helm revision、Secret 版本和两库恢复点。先在预发核对数据兼容性和非空桶读写。迁移只追加版本。发布前先执行 `check` 和 `render`。
-2. 存在新增迁移时先执行 `migrate`。控制面有变动才运行 `control`。应用升级更新不可变标签，再执行 `apps`、`status`。模板按池切换别名，保留上一版 ID。更换共享状态密钥或仓库密码需要专项数据迁移，不能当作普通配置滚动。
+2. 存在新增迁移时先执行 `migrate`。控制面有变动才运行 `control`。应用升级更新不可变标签。每次更新应用或递增 `configRevision` 后均须执行 `apps`，再用 `status` 核对网关和备份代理的版本及 S3 配置。旧清单未显式声明 S3 开关时，先执行一次 `apps` 补齐默认值。模板按池切换别名，保留上一版 ID。更换共享状态密钥或仓库密码需要专项数据迁移，不能当作普通配置滚动。
 3. 应用异常时使用上一版已核对的脚本和站点配置重新运行 `apps`，同步恢复模板别名及兼容 Secret。若控制面升级失败，Helm atomic 会尝试撤回。必要时先查 `helm history ac --kube-context "$CONTEXT" -n "$NS"`，再按已知兼容 revision 执行 `helm rollback ac "$REVISION" --kube-context "$CONTEXT" -n "$NS" --wait --timeout 15m`。只回滚此生产方案生成的历史版本。
 4. 网络策略、PDB、业务资源由脚本独立管理。使用旧版生产配置恢复这些清单，并重新执行 `status` 和真实业务检查。Helm 回退不还原数据库、桶或外部 Secret。自有表已发生不兼容变动时先停写，按 DBA 演练方案恢复一致数据，再恢复流量。不要删库、删桶或重建状态密钥。
+
+### 直传对象用量
+
+网关需要对网关存储前缀下的 `users/` 拥有 S3 分页列举权限。账号汇总按账号前缀查询已上传的直传对象。管理端集群概览和沙盒列表共用每个网关副本的完整统计结果，缓存 30 秒。只签发上传链接不计入用量，Restic 仓库体积也不在该指标内。列举失败时查询报错，避免将不完整结果显示为零。
+
+每个网关副本为列举请求单独保留连接池，同一对象存储地址最多并发 8 个连接。连接空闲超时为 10 秒，分页和重试会延长整个统计过程。下载链接所需的对象查询使用独立连接。

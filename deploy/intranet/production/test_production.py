@@ -1,12 +1,16 @@
 """Unit checks need only Python and PyYAML, no kubectl, cluster or Helm."""
 import copy
+import os
 from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import yaml
 
-from deploy import HERE, archive_cors, migrate_job, read_site
+from deploy import HERE, archive_cors, migrate_job, migration_sql, read_site
 from manifests import GW, REPLICATED, RESTIC, app, postrender, protections, web
 from validate import index, runtime
 
@@ -33,6 +37,15 @@ class Production(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.config(**overrides)
 
+    def test_legacy_empty_template_binding_is_preserved(self):
+        legacy = self.config(businessTemplateCode="")
+        container = app(legacy, GW)[1]["spec"]["template"]["spec"]["containers"][0]
+        env = {v["name"]: v.get("value") for v in container["env"]}
+        self.assertEqual(env["ARES_BUSINESS_TEMPLATE_CODE"], "")
+        self.assertEqual(env["CUBE_TEMPLATE"], legacy["interactiveTemplate"])
+        with self.assertRaises(ValueError):
+            self.config(businessTemplateCode=None)
+
     def test_ha_and_credential_isolation(self):
         def env(apps):
             pod = apps[-1]["spec"]["template"]["spec"]
@@ -42,6 +55,7 @@ class Production(unittest.TestCase):
         gateway = env(self.gateway[:-1])
         proxy = env(self.proxy)
         self.assertEqual(gateway["ARES_MULTI_REPLICA"]["value"], "1")
+        self.assertEqual(gateway["ARES_BUSINESS_TEMPLATE_CODE"]["value"], "standard")
         self.assertEqual(gateway["ARES_REDIS_MASTER_NAME"]["value"], self.site["redisMaster"])
         self.assertEqual(gateway["ARES_REDIS_SENTINEL_NODES"]["value"], ",".join(self.site["sentinels"]))
         self.assertNotIn("ARES_GATEWAY_HEADLESS", gateway)
@@ -104,6 +118,57 @@ class Production(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime(self.site, controls, live)
 
+    def test_status_allows_an_apps_only_config_rollout(self):
+        control = copy.deepcopy(index(self.gateway, "Deployment")[GW])
+        control["metadata"]["name"] = "ac-cube-master"
+        live = copy.deepcopy(control)
+        live["status"] = {"availableReplicas": control["spec"]["replicas"]}
+        live["spec"]["template"]["metadata"]["annotations"]["aresclaw/config-revision"] = "previous"
+        runtime(self.site, [control], [live])
+
+    def test_status_checks_live_traffic_and_app_settings(self):
+        expected = self.gateway + self.proxy
+        live = copy.deepcopy(expected)
+        for obj in index(live, "Deployment").values():
+            obj["status"] = {"availableReplicas": obj["spec"]["replicas"]}
+            containers = obj["spec"]["template"]["spec"]["containers"]
+            containers[0]["ports"][0]["protocol"] = "TCP"
+            containers[0]["env"].append({"name": "INJECTED", "value": "ok"})
+            containers.insert(0, {"name": "sidecar", "image": "other"})
+        for obj in index(live, "Service").values():
+            obj["spec"].setdefault("type", "ClusterIP")
+            obj["spec"]["ports"][0]["protocol"] = "TCP"
+            obj["spec"]["clusterIP"] = "10.1.1.1"
+        index(live, "Service")[RESTIC]["status"] = {"loadBalancer": {"ingress": [{"ip": "10.1.1.2"}]}}
+        runtime(self.site, expected, live)
+
+        ingress = index(live, "Ingress")[GW]["spec"]
+        services = index(live, "Service")
+        template = index(live, "Deployment")[GW]["spec"]["template"]
+        proxy = index(live, "Deployment")[RESTIC]["spec"]["template"]
+        proxy_env = {v["name"]: v for v in proxy["spec"]["containers"][1]["env"]}
+        gateway = template["spec"]["containers"][1]
+        env = {v["name"]: v for v in gateway["env"]}
+        for field, change in (
+            (ingress["rules"][0], {"host": "wrong.invalid"}),
+            (ingress["rules"][0]["http"]["paths"][0]["backend"]["service"], {"name": RESTIC}),
+            (ingress["tls"][0], {"secretName": "other"}),
+            (ingress, {"defaultBackend": {"service": {"name": RESTIC}}}),
+            (services[GW]["spec"]["ports"][0], {"targetPort": 9999}),
+            (services[RESTIC]["spec"]["ports"][0], {"port": 80}),
+            (services[RESTIC]["spec"], {"externalTrafficPolicy": "Cluster"}),
+            (gateway, {"command": ["node", "dist/backup-proxy/index.js"]}),
+            (gateway["ports"][0], {"containerPort": 9999}),
+            (env["ARES_BUSINESS_TEMPLATE_CODE"], {"value": "unknown"}),
+            (env["ARES_S3_CHECKSUMS"], {"value": "0"}),
+            (env["ARES_S3_CONDITIONAL_PUT"], {"value": "0"}),
+            (proxy_env["ARES_S3_CONDITIONAL_PUT"], {"value": "0"}),
+            (template["metadata"]["annotations"], {"aresclaw/config-revision": "old"}),
+            (proxy["metadata"]["annotations"], {"aresclaw/config-revision": "old"}),
+        ):
+            with self.subTest(change=change), patch.dict(field, change), self.assertRaises(ValueError):
+                runtime(self.site, expected, live)
+
     def test_external_migration(self):
         cm, job = migrate_job(self.site)
         sql = cm["data"]["migrate.sql"]
@@ -111,12 +176,18 @@ class Production(unittest.TestCase):
         self.assertIn("business_templates", sql)
         self.assertIn("pg_advisory_xact_lock", sql)
         self.assertIn("001_init", sql)
+        self.assertRegex(sql, r"SELECT [^;]*\bpending_action\b[^;]*FROM public\.sandboxes LIMIT 0")
+        self.assertNotRegex(sql, r"ALTER TABLE public\.sandboxes\s+ADD COLUMN [^;]*\bpending_action\b")
         self.assertIn("allow_skill_install", sql)
         self.assertIn("envd_token_enc", sql)
         self.assertIn("ac_web_sessions", sql)
-        self.assertIn("SELECT sandbox_id,cube_sandbox_id FROM public.sandbox_runs LIMIT 0", sql)
+        self.assertRegex(sql, r"SELECT [^;]*\bcube_sandbox_id\b[^;]*FROM public\.sandbox_runs LIMIT 0")
         self.assertIn("FROM public.ac_sandbox_pins LIMIT 0", sql)
         self.assertIn("FROM public.ac_web_sessions LIMIT 0", sql)
+        self.assertIn("pg_index", sql)
+        self.assertIn("pg_get_expr", sql)
+        self.assertIn("indnullsnotdistinct", sql)
+        self.assertIn("a.attname='expires_ms'", sql)
         self.assertNotIn("ac_sandbox_keys", sql)
         self.assertNotIn("ac_paused_sandboxes", sql)
         self.assertNotIn("ac_runs", sql)
@@ -125,6 +196,42 @@ class Production(unittest.TestCase):
         self.assertIn(self.site["postgresHost"], spec["containers"][0]["command"])
         self.assertNotIn("ac-pg-0", str(job))
         self.assertEqual(spec["volumes"][0]["configMap"]["name"], cm["metadata"]["name"])
+
+    def test_sql_preview_matches_deployment_even_with_legacy_console_encoding(self):
+        preview = subprocess.check_output(
+            [sys.executable, str(HERE.parent / "k8s" / "migrate.py")],
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        )
+        self.assertEqual(preview, migration_sql().encode("utf-8"))
+
+    def test_migrations_can_follow_the_initial_schema(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            initial = HERE.parent / "sql" / "migrations" / "001_init.sql"
+            (directory / initial.name).write_bytes(initial.read_bytes())
+            baseline = migration_sql(directory)
+            change = "ALTER TABLE public.sandboxes ADD COLUMN future_flag BOOLEAN;"
+            (directory / "002_example.sql").write_text(change, encoding="utf-8")
+            upgraded = migration_sql(directory)
+
+        self.assertEqual(baseline.count("INSERT INTO public.ac_schema_migrations"), 1)
+        self.assertLess(upgraded.index("VALUES ('001_init'"), upgraded.index(change))
+        self.assertIn("Migration changed: 001_init", upgraded)
+        self.assertIn("WHERE version='002_example') AS pending", upgraded)
+        self.assertIn("\\if :pending\n" + change, upgraded)
+        self.assertLess(upgraded.index(change), upgraded.index("VALUES ('002_example'"))
+        self.assertIn("ARRAY['001_init', '002_example']", upgraded)
+        self.assertLess(upgraded.index("applied IS DISTINCT FROM planned[1:cardinality(applied)]"),
+                        upgraded.index("AS pending"))
+
+    def test_migration_filenames_must_be_contiguous_from_init(self):
+        for names in (("001_renamed",), ("001_init", "003_gap"), ("001_init", "002_a", "002_b")):
+            with self.subTest(names=names), TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                for name in names:
+                    (directory / (name + ".sql")).touch()
+                with self.assertRaises(ValueError):
+                    migration_sql(directory)
 
     def test_oceanstor_s3_and_dynamic_oidc_settings(self):
         def env(apps):
@@ -137,6 +244,8 @@ class Production(unittest.TestCase):
         px = env(app(custom, RESTIC))
         self.assertEqual(gw["ARES_S3_COMPAT"]["value"], "basic")
         self.assertEqual(px["ARES_S3_COMPAT"]["value"], "basic")
+        self.assertEqual(gw["ARES_S3_CHECKSUMS"]["value"], "0")
+        self.assertNotIn("ARES_S3_CHECKSUMS", px)
         self.assertEqual(gw["ARES_S3_CONDITIONAL_PUT"]["value"], "1")
         self.assertEqual(px["ARES_S3_CONDITIONAL_PUT"]["value"], "1")
         self.assertEqual(gw["ARES_S3_PRESIGN"]["value"], "0")
@@ -157,6 +266,8 @@ class Production(unittest.TestCase):
 
     def test_offline_and_wsl_deploy_scripts(self):
         repo_root = Path(__file__).resolve().parents[3]
+        if not (repo_root / "deploy/cubesandbox").is_dir():
+            repo_root = HERE.parent / "source/aresclaw-cloud"
         for rel in (
             "deploy/intranet/source/rebuild.sh",
             "deploy/cubesandbox/wsl-gateway.sh",
@@ -165,6 +276,17 @@ class Production(unittest.TestCase):
             text = (repo_root / rel).read_text(encoding="utf-8")
             self.assertNotIn("guest/archive.mjs", text, rel)
             self.assertNotRegex(text, r"\bsdk\b", rel)
+            if not rel.endswith("wsl-verify.sh"):
+                self.assertIn("verify.sql", text, rel)
+                self.assertIn("migrations", text, rel)
+
+    def test_image_build_checks_gateway_payload_before_docker(self):
+        build = (HERE.parent / "gateway/build.sh").read_text(encoding="utf-8")
+        checks = build.split("docker build")[0]
+        self.assertIn("tar -tzf gateway/app.tgz", checks)
+        for required in ("dist/index.js", "dist/backup-proxy/index.js", "deploy/intranet/sql/verify.sql",
+                         "deploy/intranet/sql/migrations/001_init.sql", "public/portal.js", "guest/web.patch.yml"):
+            self.assertIn(required, checks)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import type { SandboxRecord } from '../agent/sandboxes.js'
 export type SandboxProvider = 'local' | 'cubesandbox'
 
 export interface SandboxCreateOptions {
+  onAllocated?: (cubeSandboxId: string) => Promise<void>
   ttlMs?: number
   template?: string
   sandboxId?: string
@@ -64,6 +65,8 @@ export interface SandboxRuntime {
   rejoin?(row: SandboxRecord, rollback?: (handle: SandboxHandle) => Promise<void>): Promise<SandboxHandle | null>
   /** Delete a confirmed paused VM directly via CubeAPI without waking it. */
   discardPaused?(row: SandboxRecord): Promise<void>
+  /** Finish a previously authorized deletion without resuming the guest. */
+  destroyById?(cubeSandboxId: string): Promise<void>
   extendById?(cubeSandboxId: string, ttlMs: number): Promise<boolean>
   reconcile?(): Promise<{ lost: Set<string>; running: Map<string, string> }>
   probeState?(cubeSandboxId: string): Promise<'missing' | 'paused' | 'running' | 'unknown'>

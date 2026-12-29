@@ -213,9 +213,9 @@ it('reverts pausing on pre-pause DSH errors and self-heals stuck pausing rows in
   await assert.rejects(() => pool.sleep('alice', 'sleep'))
   assert.equal(pauseCalls, 0)
   assert.equal((await sandboxes.get('alice'))?.state, 'running')
-  const workRelease = await pool.beginWebWork('alice', 'alice')
-  assert.ok(workRelease, 'mutating Web RPC still allowed after pre-pause abort')
-  workRelease()
+  const work = await pool.beginWebWork('alice', 'alice')
+  assert.ok(work, 'mutating Web RPC still allowed after pre-pause abort')
+  work.release()
 
   // 2) Simulate stuck 'pausing' after Cube already paused (e.g. pod crashed before DB commit) -> reconcile heals to 'paused' and frees quota!
   failSessionList = false
@@ -314,8 +314,8 @@ it('fences schedule/prompt RPCs during sleep snapshot, prevents HTTP early-disco
   assert.equal(await envsB.hasActivePin('alice', true), false)
 
   // 2) WS fast-reconnect: closing old WS while new WS opens must NOT delete new WS's pin!
-  const releaseWs1 = await poolA.beginWs('alice')
-  const releaseWs2 = await poolA.beginWs('alice')
+  const { release: releaseWs1 } = await poolA.beginWs('alice')
+  const { release: releaseWs2 } = await poolA.beginWs('alice')
   await releaseWs1()
   assert.equal(await envsB.hasActivePin('alice', true), true, 'WS #2 pin remains intact after WS #1 unpin')
   const sb2 = await poolB.createSandbox('alice', 'Second')
@@ -366,8 +366,9 @@ it('keeps backup metadata truthful on periodic reuse and clears stale error when
     snapshot: async (_h, epoch) => {
       snapshotCalls++
       if (failManual) throw new Error('restic-upload-timeout')
-      await db.rows('UPDATE sandboxes SET repo_initialized=1, last_snapshot_id=? WHERE sandbox_id=? AND lease_epoch=?',
-        snap1, 'alice', epoch)
+      await db.rows(`UPDATE sandboxes SET repo_initialized=1, last_snapshot_id=?, last_sync_revision=last_sync_revision+1,
+        last_synced_at=?, oversized_skipped_count=4 WHERE sandbox_id=? AND lease_epoch=?`,
+        snap1, new Date(now + 500).toISOString(), 'alice', epoch)
       return { snapshotId: snap1, skippedLargeFiles: 4 }
     },
   }
@@ -386,11 +387,12 @@ it('keeps backup metadata truthful on periodic reuse and clears stale error when
   })
 
   await pool.wake('alice')
-  const t1 = now
+  const t1 = now + 500
   const first = await pool.sync('alice', 'manual')
   assert.equal(first?.snapshotId, snap1)
   assert.equal(first?.skippedLargeFiles, 4)
   assert.equal(first?.syncedAt, t1)
+  assert.equal((await gov.getUserSandboxSummary('alice')).sandboxes[0]?.lastSyncRevision, 1)
 
   now += 60_000
   failManual = true
@@ -408,8 +410,15 @@ it('keeps backup metadata truthful on periodic reuse and clears stale error when
 
   // Simulate background ac-backupd / peer replica committing a NEWER snap2 with skipped=2 -> clears stale syncError!
   const t2Iso = new Date(now + 10_000).toISOString()
-  await db.rows('UPDATE sandboxes SET last_snapshot_id=?, last_synced_at=?, oversized_skipped_count=2 WHERE sandbox_id=?',
+  await db.rows('UPDATE sandboxes SET last_snapshot_id=?, last_synced_at=?, oversized_skipped_count=2, last_sync_revision=2 WHERE sandbox_id=?',
     snap2, t2Iso, 'alice')
+  await gov.catalog.recordSyncMetrics('alice', 'alice', {
+    snapshotId: snap1, syncedAt: t1, oversizedSkippedCount: 4, nextWakeAt: now,
+  })
+  const latest = (await gov.getUserSandboxSummary('alice')).sandboxes[0]!
+  assert.equal(latest.lastSyncRevision, 2)
+  assert.equal(latest.lastSyncedAt, Date.parse(t2Iso))
+  assert.equal(latest.nextWakeAt, null)
   const statusAfterPeer = await pool.getSharedStatus('alice')
   assert.equal(statusAfterPeer.lastSnapshotId, snap2)
   assert.equal(statusAfterPeer.skippedLargeFiles, 2)
@@ -422,6 +431,69 @@ it('keeps backup metadata truthful on periodic reuse and clears stale error when
   assert.match(rendered, /aresclaw_backup_events_total\{result="error"\} 1/)
 })
 
+it('counts a sandbox created during a cold S3 scan in both the overview and its state', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ac-overview-'))
+  const db = await openDatabase(dir)
+  t.after(async () => { await db.close(); await rm(dir, { recursive: true, force: true }) })
+  const gov = new UserGovernanceStore(db, {
+    async *listObjects() {
+      await db.rows("INSERT INTO sandboxes(sandbox_id,owner_sub,name) VALUES ('alice','alice','Default')")
+      yield { key: 'users/alice/sandboxes/alice/artifacts/s1/a', bytes: 7 }
+    },
+  })
+  const overview = await gov.clusterOverview()
+  assert.equal(overview.totalSandboxes, 1)
+  assert.deepEqual(overview.byState, { terminated: 1 })
+  assert.equal(overview.artifactsS3Bytes, 7)
+})
+
+it('rejects malformed successful S3 listings without mistaking them for empty buckets', async t => {
+  let body = ''
+  const endpoint = await listen(t, createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/xml' }).end(body)
+  }))
+  const storage = new S3Storage({
+    endpoint, bucket: 'bucket', region: 'us-east-1', prefix: 'ac/',
+    forcePathStyle: true, accessKeyId: 'k', secretAccessKey: 's',
+  })
+  const page = (count: number) => `<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>${count}</KeyCount></ListBucketResult>`
+  for (const invalid of ['', '<html>upstream unavailable</html>', page(1)]) {
+    body = invalid
+    await assert.rejects(storage.list('users/'), /incomplete-s3-list/)
+  }
+  body = page(0)
+  assert.deepEqual(await storage.list('users/'), [])
+})
+
+it('keeps artifact lookups available during concurrent S3 usage scans', { timeout: 10000 }, async t => {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let scans = 0
+  let scansBeforeHead = 0
+  const endpoint = await listen(t, createServer(async (req, res) => {
+    if (req.method === 'HEAD') {
+      scansBeforeHead = scans
+      release.resolve()
+      return res.writeHead(404).end()
+    }
+    if (++scans === 8) started.resolve()
+    if (scans > 8) release.resolve()
+    await release.promise
+    res.writeHead(200, { 'content-type': 'application/xml' })
+      .end('<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>')
+  }))
+  const storage = new S3Storage({
+    endpoint, bucket: 'bucket', region: 'us-east-1', prefix: 'ac/',
+    forcePathStyle: true, accessKeyId: 'k', secretAccessKey: 's',
+  })
+  const listings = Array.from({ length: 50 }, (_, i) => storage.listObjects('users/' + i + '/').next())
+  await started.promise
+  assert.equal(await storage.uploadedArtifact('missing'), null)
+  await Promise.all(listings)
+  assert.equal(scansBeforeHead, 8)
+  assert.equal(scans, 50)
+})
+
 it('never pre-charges S3 quota on unuploaded presign PUT links and keeps summary/overview accounting consistent', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ac-codex-9-'))
   const db = await openDatabase(dir)
@@ -429,30 +501,55 @@ it('never pre-charges S3 quota on unuploaded presign PUT links and keeps summary
     await db.close()
     await rm(dir, { recursive: true, force: true })
   })
-  const gov = new UserGovernanceStore(db)
-  await gov.ensure()
-  await gov.upsertUserPolicy('alice', { s3QuotaBytes: 10 * 1024 * 1024 })
-  await db.rows(`INSERT INTO sandboxes(sandbox_id,owner_sub,name) VALUES ('alice','alice','Default')`)
-
-  const s3Endpoint = await listen(t, createServer((_req, res) => { res.writeHead(200).end() }))
+  const objects = new Map<string, number>()
+  let clusterScans = 0
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const s3Endpoint = await listen(t, createServer(async (req, res) => {
+    const url = new URL(req.url!, 'http://localhost')
+    if (req.method === 'PUT') {
+      let size = 0
+      for await (const chunk of req) size += chunk.length
+      objects.set(url.pathname.slice('/bucket/'.length), size)
+      return res.writeHead(200).end()
+    }
+    if (url.searchParams.get('list-type') !== '2') return res.writeHead(404).end()
+    const prefix = url.searchParams.get('prefix')!
+    const start = Number(url.searchParams.get('continuation-token'))
+    if (prefix === 'ac/users/' && start === 0) clusterScans++
+    const items = [...objects].filter(([key]) => key.startsWith(prefix))
+    const more = items.length > start + 1
+    const xml = items.slice(start, start + 1).map(([key, bytes]) =>
+      `<Contents><Key>${key}</Key><Size>${bytes}</Size></Contents>`).join('')
+    const next = more ? `<NextContinuationToken>${start + 1}</NextContinuationToken>` : ''
+    res.writeHead(200, { 'content-type': 'application/xml' })
+      .end(`<ListBucketResult><IsTruncated>${more}</IsTruncated>${next}${xml}</ListBucketResult>`)
+  }))
   const storage = new S3Storage({
     endpoint: s3Endpoint, bucket: 'bucket', region: 'us-east-1', prefix: 'ac/',
     forcePathStyle: true, accessKeyId: 'k', secretAccessKey: 's',
   })
+  const gov = new UserGovernanceStore(db, storage)
+  await gov.ensure()
+  await gov.upsertUserPolicy('alice', { s3QuotaBytes: 10 * 1024 * 1024 })
+  await db.rows(`INSERT INTO sandboxes(sandbox_id,owner_sub,name) VALUES ('alice','alice','Default')`)
   const origin = await listen(t, createServer(async (req, res) => {
     const handled = await handlePresign(req, res, new URL(req.url!, origin), 'alice', storage, { governance: gov })
     if (!handled) res.writeHead(404).end()
   }))
 
   const fourMiB = 4 * 1024 * 1024
-  const fakeSha = createHash('sha256').update('placeholder').digest('hex')
+  const payload = Buffer.alloc(fourMiB, 7)
+  const sha256 = createHash('sha256').update(payload).digest('hex')
   const postPresign = (body: unknown) => fetch(origin + '/_ac/api/artifacts/presign', {
     method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(body),
   })
 
   // Request TWO 4 MiB upload links without uploading -> 0 bytes, no false 80% warning, and consistent across all endpoints!
-  assert.equal((await postPresign({ name: 'a.bin', bytes: fourMiB, sha256: fakeSha, sessionId: 's1' })).status, 200)
-  assert.equal((await postPresign({ name: 'b.bin', bytes: fourMiB, sha256: fakeSha, sessionId: 's1' })).status, 200)
+  const grants = await Promise.all(['a.bin', 'b.bin'].map(async name => {
+    const res = await postPresign({ name, bytes: fourMiB, sha256, sessionId: 's1' })
+    assert.equal(res.status, 200)
+    return await res.json() as { url: string; method: string; headers: Record<string, string> }
+  }))
   const summary = await gov.getUserSandboxSummary('alice')
   const overview = await gov.clusterOverview()
   assert.equal(summary.storage.artifactsBytes, 0)
@@ -460,4 +557,30 @@ it('never pre-charges S3 quota on unuploaded presign PUT links and keeps summary
   assert.equal(summary.storage.warning, false)
   assert.equal(summary.storage.workspaceUsageAvailable, false)
   assert.equal(overview.s3TotalBytes, summary.storage.totalBytes)
+
+  for (const { url, method, headers } of grants) {
+    assert.equal((await fetch(url, { method, headers, body: payload })).status, 200)
+  }
+  objects.set('ac/users/alice/sandboxes/alice/data/ab/ignored', 99)
+  objects.set('ac/users/bob/sandboxes/bob/artifacts/s2/retained', 7)
+  const after = await gov.getUserSandboxSummary('alice')
+  assert.equal(after.storage.artifactsBytes, 2 * fourMiB)
+  assert.equal(after.storage.quotaPct, 80)
+  assert.equal(after.storage.warning, true)
+  assert.equal(after.sandboxes[0]?.artifactCount, 2)
+  assert.equal(after.sandboxes[0]?.s3TotalBytes, 2 * fourMiB)
+  t.mock.timers.tick(30_001)
+  const cluster = await gov.clusterOverview()
+  assert.equal(cluster.s3TotalBytes, 2 * fourMiB + 7)
+  assert.equal(cluster.totalArtifacts, 3)
+  assert.equal(cluster.usersOver80PctQuota, 1)
+  assert.equal((await gov.listSandboxes())[0]?.artifactsS3Bytes, 2 * fourMiB)
+  assert.equal(clusterScans, 2)
+  objects.delete(new URL(grants[0]!.url).pathname.slice('/bucket/'.length))
+  assert.equal((await gov.getUserSandboxSummary('alice')).storage.artifactsBytes, fourMiB)
+  objects.set('ac/users/alice/artifacts/s1/old', fourMiB - 1)
+  const nearQuota = await gov.getUserSandboxSummary('alice')
+  assert.equal(nearQuota.storage.totalBytes, 2 * fourMiB - 1)
+  assert.equal(nearQuota.storage.warning, false)
+  assert.equal(nearQuota.sandboxes[0]?.s3TotalBytes, fourMiB)
 })

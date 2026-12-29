@@ -1,6 +1,6 @@
-import { mkdirSync, realpathSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
 import { logError } from '../server/log.js'
 
@@ -13,6 +13,14 @@ export interface Database {
   rows<T extends Row>(sql: string, ...args: Param[]): Promise<T[]>
   write<T>(key: string, fn: (rows: Database['rows']) => Promise<T>): Promise<T>
   close(): Promise<void>
+}
+
+export function postgresPool(connectionString: string, max: number) {
+  return new Pool({
+    connectionString, max, connectionTimeoutMillis: 5000, statement_timeout: 10_000,
+    // Use the same business tables as migrate.py, regardless of the role's search_path.
+    async onConnect(client) { await client.query('SET search_path TO public, pg_catalog') },
+  })
 }
 
 export function postgresRows(client: Pool | PoolClient): Database['rows'] {
@@ -41,7 +49,32 @@ async function serialized<T>(path: string, operation: () => Promise<T>): Promise
   }
 }
 
-const schema = [
+// The deployment job owns PostgreSQL DDL. A rolling upgrade may already have applied
+// later migrations, but the release shipped with this gateway must be an exact prefix.
+async function verifyPostgres(pg: Pool) {
+  const schema = new URL('../../deploy/intranet/sql/', import.meta.url)
+  const dir = new URL('migrations/', schema)
+  const files = readdirSync(dir).filter(name => name.endsWith('.sql')).sort()
+  if (files[0] !== '001_init.sql') throw Error('Gateway package is missing the initial migration')
+  try {
+    const { rows } = await pg.query('SELECT version, sha256 FROM public.ac_schema_migrations ORDER BY version COLLATE "C"')
+    for (const [index, file] of files.entries()) {
+      const body = readFileSync(new URL(file, dir), 'utf8').replaceAll('\r\n', '\n')
+      const digest = createHash('sha256').update(body).digest('hex')
+      if (rows[index]?.version !== file.slice(0, -4) || rows[index]?.sha256 !== digest) {
+        throw Error('Missing or incompatible PostgreSQL migration: ' + file)
+      }
+    }
+    await pg.query(readFileSync(new URL('verify.sql', schema), 'utf8'))
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && (err.code === '42P01' || err.code === '42703')) {
+      throw Error('PostgreSQL schema incomplete. Check deployment migrations. ' + err.message, { cause: err })
+    }
+    throw err
+  }
+}
+
+const sqliteSchema = [
   `CREATE TABLE IF NOT EXISTS ac_environments (
     account TEXT PRIMARY KEY, holder TEXT, expires_ms BIGINT NOT NULL DEFAULT 0,
     next_ms BIGINT, retry_ms BIGINT NOT NULL DEFAULT 0)`,
@@ -60,13 +93,14 @@ const schema = [
 export async function openDatabase(dir: string, url?: string): Promise<Database> {
   let db: Database
   if (url) {
-    const pg = new Pool({
-      connectionString: url,
-      max: 10,
-      connectionTimeoutMillis: 5000,
-      statement_timeout: 10000,
-    })
+    const pg = postgresPool(url, 10)
     pg.on('error', (err) => logError('DB_CONNECTION_LOST', undefined, err))
+    try {
+      await verifyPostgres(pg)
+    } catch (err) {
+      await pg.end()
+      throw err
+    }
     db = {
       dialect: 'pg',
       rows: postgresRows(pg),
@@ -118,15 +152,17 @@ export async function openDatabase(dir: string, url?: string): Promise<Database>
       },
     }
   }
-  try {
-    await db.write('aresclaw.schema', async rows => {
-      for (const statement of schema) await rows(statement)
-    })
-    return db
-  } catch (error) {
-    await db.close()
-    throw error
+  if (db.dialect === 'sqlite') {
+    try {
+      await db.write('aresclaw.schema', async rows => {
+        for (const statement of sqliteSchema) await rows(statement)
+      })
+    } catch (error) {
+      await db.close()
+      throw error
+    }
   }
+  return db
 }
 
 export async function purgeExpiredSessions(db: Pick<Database, 'rows'>) {
@@ -216,29 +252,18 @@ export class Environments {
 
   async pin(sandboxId: string, ttlMs: number, customPinId?: string): Promise<string> {
     const pinId = customPinId ?? ('work:' + randomUUID())
-    await this.db.rows(
-      `INSERT INTO ac_sandbox_pins(pin_id,sandbox_id,expires_ms) VALUES(?,?,db_now_ms()+?)
-       ON CONFLICT(pin_id) DO UPDATE SET sandbox_id=excluded.sandbox_id, expires_ms=excluded.expires_ms`,
-      pinId, sandboxId, Math.max(1_000, Math.floor(ttlMs)),
-    )
+    await this.pinBatch([[pinId, sandboxId]], ttlMs)
     return pinId
   }
 
-  async renewPin(pinId: string, ttlMs: number): Promise<void> {
-    await this.db.rows(
-      `UPDATE ac_sandbox_pins SET expires_ms=db_now_ms()+? WHERE pin_id=?`,
-      Math.max(1_000, Math.floor(ttlMs)), pinId,
-    )
-  }
-
-  async renewPins(pinIds: string[], ttlMs: number): Promise<void> {
-    if (!pinIds.length) return
+  async pinBatch(pins: [pinId: string, sandboxId: string][], ttlMs: number): Promise<void> {
     const ttl = Math.max(1_000, Math.floor(ttlMs))
-    for (let i = 0; i < pinIds.length; i += 200) {
-      const batch = pinIds.slice(i, i + 200)
+    for (let i = 0; i < pins.length; i += 200) {
+      const batch = pins.slice(i, i + 200)
       await this.db.rows(
-        `UPDATE ac_sandbox_pins SET expires_ms=db_now_ms()+? WHERE pin_id IN (${batch.map(() => '?').join(',')})`,
-        ttl, ...batch,
+        `INSERT INTO ac_sandbox_pins(pin_id,sandbox_id,expires_ms) VALUES ${batch.map(() => '(?,?,db_now_ms()+?)').join(',')}
+         ON CONFLICT(pin_id) DO UPDATE SET sandbox_id=excluded.sandbox_id, expires_ms=excluded.expires_ms`,
+        ...batch.flatMap(([id, sandbox]) => [id, sandbox, ttl]),
       )
     }
   }

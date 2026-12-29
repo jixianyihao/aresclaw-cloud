@@ -39,7 +39,8 @@ buckets:
   ops: cube-ops
   archives: aresclaw-archives
   restic: aresclaw-restic
-# 可选，现有 ConfigMap 的 ca.crt 键。更换证书或外部 Secret 后增加 configRevision。
+# 可选，现有 ConfigMap 的 ca.crt 键。更换证书或外部 Secret 后增加 configRevision 并执行 apps。
+# 涉及 Cube 时先执行 control，再执行 apps。
 caConfigMap: ""
 configRevision: "1"
 oauth: true
@@ -50,7 +51,7 @@ adminToken: false
 # 网关结构化日志级别：debug | info | warn | error
 logLevel: info
 interactiveTemplate: dsh-interactive
-businessTemplateCode: ""
+businessTemplateCode: standard
 accountTemplates: {}
 # 另自动加入本配置的 resticHost 和 s3Endpoint。按现场 DNS 和插件依赖填写。
 allowOut: [192.0.2.53:53:udp, mirror.example.invalid:443:tcp, plugin.example.invalid:443:tcp]

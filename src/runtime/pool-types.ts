@@ -2,7 +2,7 @@ import type { GatewayCache } from '../storage/redis.js'
 import type { NativePolicy } from '../agent/native.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import type { BusinessTemplates, SandboxProfile } from '../agent/templates.js'
-import type { Sandboxes } from '../agent/sandboxes.js'
+import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
 import type { SecretBox } from '../auth/seal.js'
 import type { SandboxRun, BackupControl } from './sandbox-run.js'
 import type { SyncReason } from '../storage/types.js'
@@ -33,6 +33,7 @@ export type PoolState = 'sleeping' | 'waking' | 'running' | 'syncing' | 'paused'
 export interface SyncSummary {
   sandboxId: string
   backupEnabled: boolean
+  sessionsExcluded?: boolean
   reused: boolean
   snapshotId: string | null
   skippedLargeFiles: number
@@ -43,6 +44,7 @@ export interface SyncSummary {
 
 export interface SandboxStatusView {
   state: PoolState
+  sessionsExcluded?: boolean
   skippedLargeFiles?: number
   id: string | null
   provider: SandboxProvider | null
@@ -61,6 +63,7 @@ export interface SandboxSummaryView {
   sandboxId: string
   name: string
   profileCode: string
+  profileUnavailable?: boolean
   isDefault: boolean
   state: PoolState
   lastActiveAt: number
@@ -89,15 +92,21 @@ export interface ActiveEntry {
   dshCookie: string
   webCookies: WeakMap<WebGrant, string>
   state: PoolState
-  lastConfirmedSnapshotId?: string | null
   lastSyncedAt: number | null
   lastSyncReason: SyncReason | null
   lastSyncAttemptAt: number
   wsConnections: number
-  syncError: string | null
+  syncError: { message: string; at: number; snapshotId: string | null } | null
   syncFailures: number
   retryAfter: number
   lastError: string | null
+}
+
+// A failed final snapshot may restart DSH without replacing the VM.
+export function matchesRunningDsh(entry: ActiveEntry, row: SandboxRecord | null): row is SandboxRecord {
+  return row?.state === 'running' && row.ownerSub === entry.handle.user &&
+    row.cubeSandboxId === entry.handle.id && row.dshPid === (entry.dshPid ?? null) &&
+    row.launchPath === (entry.launchPath ?? null)
 }
 
 export interface CachedRunningRoute {
@@ -115,6 +124,7 @@ export interface CachedRunningRoute {
   createdAt: number
   template?: string
   launchPath: string
+  dshPid?: number | null
   leaseEpoch?: number
   dshCookie?: string
 }

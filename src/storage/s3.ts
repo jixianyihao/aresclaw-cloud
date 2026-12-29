@@ -13,6 +13,7 @@ import { StorageBackend, type BlobRef } from './types.js'
 
 export class S3Storage extends StorageBackend {
   private readonly client: S3Client
+  private readonly listingClient: S3Client
   private readonly presignClient: S3Client
   private readonly bucket: string
   private readonly prefix: string
@@ -42,6 +43,11 @@ export class S3Storage extends StorageBackend {
       maxAttempts: 3,
     }
     this.client = new S3Client({ ...baseOptions, endpoint: config.endpoint })
+    // Paginated usage scans must not occupy the sockets used for download lookups.
+    this.listingClient = new S3Client({
+      ...baseOptions, endpoint: config.endpoint,
+      requestHandler: { httpAgent: { maxSockets: 8 }, httpsAgent: { maxSockets: 8 }, socketTimeout: 10_000 },
+    })
     this.presignClient = this.presignEndpoint && this.presignEndpoint !== config.endpoint
       ? new S3Client({ ...baseOptions, endpoint: this.presignEndpoint })
       : this.client
@@ -134,25 +140,34 @@ export class S3Storage extends StorageBackend {
     )
   }
 
-  async list(prefix: string): Promise<string[]> {
+  async *listObjects(prefix: string) {
     const fullPrefix = `${this.prefix}${prefix.replace(/^\/+/, '')}`
-    const keys: string[] = []
     let token: string | undefined
     do {
-      const page = await this.client.send(
+      const page = await this.listingClient.send(
         new ListObjectsV2Command({
           Bucket: this.bucket,
           Prefix: fullPrefix,
           ContinuationToken: token,
         }),
       )
-      for (const obj of page.Contents ?? []) {
-        if (obj.Key && obj.Key.startsWith(this.prefix)) {
-          keys.push(obj.Key.slice(this.prefix.length))
-        }
+      const objects = page.Contents ?? []
+      if (typeof page.IsTruncated !== 'boolean' ||
+          (page.KeyCount != null && page.KeyCount !== objects.length) ||
+          (page.IsTruncated && (!page.NextContinuationToken || page.NextContinuationToken === token))) {
+        throw Error('incomplete-s3-list')
       }
-      token = page.NextContinuationToken
+      for (const obj of objects) {
+        if (!obj.Key?.startsWith(fullPrefix)) continue
+        yield { key: obj.Key.slice(this.prefix.length), bytes: obj.Size }
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined
     } while (token)
+  }
+
+  async list(prefix: string): Promise<string[]> {
+    const keys: string[] = []
+    for await (const { key } of this.listObjects(prefix)) keys.push(key)
     return keys.sort()
   }
 }

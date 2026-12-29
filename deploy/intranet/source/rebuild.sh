@@ -23,6 +23,7 @@ cp -R "$src"/{src,guest,public,scripts,test} "$work/build/"
 mkdir -p "$work/build/deploy/intranet/sql"
 cp -R "$src"/deploy/intranet/acceptance "$work/build/deploy/intranet/"
 cp -R "$src"/deploy/intranet/sql/migrations "$work/build/deploy/intranet/sql/"
+cp "$src"/deploy/intranet/sql/verify.sql "$work/build/deploy/intranet/sql/"
 cd "$work/build"
 node -v
 npm -v
@@ -35,7 +36,7 @@ if [[ "$target" != template ]]; then
   mkdir -p "$work/prod"
   cp package.json package-lock.json "$work/prod/"
   npm ci --offline --prefix "$work/prod" --omit=dev --ignore-scripts
-  tar -czf "$work/app.tgz" --owner=0 --group=0 dist public guest/web.patch.yml package.json
+  tar -czf "$work/app.tgz" --owner=0 --group=0 dist public guest/web.patch.yml package.json deploy/intranet/sql
   tar -czf "$work/gateway-deps.tgz" --owner=0 --group=0 -C "$work/prod" node_modules
 fi
 if [[ "$target" != gateway ]]; then

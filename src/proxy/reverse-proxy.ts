@@ -229,9 +229,15 @@ export function proxyWsToSandbox(
     socket.destroy()
   }, WS_HANDSHAKE_TIMEOUT_MS)
   handshakeTimer.unref()
+  const cancelHandshake = () => {
+    clearTimeout(handshakeTimer)
+    upstream.destroy()
+  }
+  socket.once('close', cancelHandshake)
 
   const activityKey = handle.sandboxId ?? handle.user
   upstream.on('upgrade', (upRes, remote, rest) => {
+    socket.off('close', cancelHandshake)
     clearTimeout(handshakeTimer)
     if (socket.destroyed || socket.writableEnded) {
       remote.destroy()

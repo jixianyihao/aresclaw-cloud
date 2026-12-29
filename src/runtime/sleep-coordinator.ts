@@ -6,7 +6,7 @@ import type { WebGrant } from '../auth/web-oauth.js'
 import type { GatewayCache } from '../storage/redis.js'
 import type { SyncReason } from '../storage/types.js'
 import { pauseExpired, REDIS_ACTIVITY_GRACE_MS } from './governance-loop.js'
-import type { SandboxPolicy } from './lifecycle-policy.js'
+import { sessionsExcluded, type SandboxPolicy } from './lifecycle-policy.js'
 import type {
   AccountPoolOptions,
   ActiveEntry,
@@ -27,6 +27,17 @@ type EffectiveTiming = {
 }
 
 type NonIdleSleepCommand = { id: string; action: 'pause' | 'destroy' | 'expire' }
+
+export function observeSnapshot(entry: ActiveEntry, id: string | null, syncedAt: number | null) {
+  if (!id || syncedAt == null) return
+  if (entry.lastSyncedAt == null || syncedAt > entry.lastSyncedAt) entry.lastSyncedAt = syncedAt
+  // A newly observed snapshot may have been committed before the failed attempt.
+  const failure = entry.syncError
+  if (failure && id !== failure.snapshotId && syncedAt > failure.at) {
+    entry.syncError = null
+    entry.syncFailures = 0
+  }
+}
 
 type NotifyFn = <K extends keyof PoolLifecycleObserver>(
   hook: K,
@@ -74,15 +85,8 @@ export interface SleepCoordinatorDeps {
 export class SandboxSleepCoordinator {
   constructor(private readonly deps: SleepCoordinatorDeps) {}
 
-  async syncEntry(
-    entry: ActiveEntry,
-    reason: SyncReason,
-    mode: 'live' | 'pause' | 'stop',
-    owner: Ownership,
-    grant?: WebGrant,
-  ): Promise<SyncSummary> {
+  private async prepareSync(entry: ActiveEntry, owner: Ownership, grant?: WebGrant) {
     const user = entry.handle.user
-    const sandboxId = entry.sandboxId
     entry.lastSyncAttemptAt = this.deps.clock()
 
     await owner.check()
@@ -90,24 +94,24 @@ export class SandboxSleepCoordinator {
       await this.deps.router.bindDsh(entry, grant ?? await this.deps.activeGrant?.(user))
     }
 
-    const nextWakeAt = (await this.resolveNextWakeAt(user, entry)) ?? null
-    if (mode !== 'live' && this.deps.native && reason !== 'shutdown') {
-      if ((nextWakeAt != null && nextWakeAt <= this.deps.clock() + this.deps.native.earlyMs) ||
-          (await hasNativeWork(entry)) || await this.deps.isPinned(sandboxId)) {
-        throw new TaskBusy()
-      }
-    }
-    if (mode === 'stop') {
-      entry.state = 'syncing'
-      await this.deps.control.stopDsh(entry.handle)
-      entry.liveHandoff = false
-    }
+    return (await this.resolveNextWakeAt(user, entry)) ?? null
+  }
 
+  private async syncLive(entry: ActiveEntry, reason: SyncReason, owner: Ownership, grant?: WebGrant) {
+    const nextWakeAt = await this.prepareSync(entry, owner, grant)
+    return this.snapshot(entry, reason, owner, nextWakeAt, false)
+  }
+
+  private async snapshot(
+    entry: ActiveEntry, reason: SyncReason, owner: Ownership, nextWakeAt: number | null, beforeSleep: boolean,
+  ): Promise<SyncSummary> {
+    const user = entry.handle.user
+    const sandboxId = entry.sandboxId
     const now = this.deps.clock()
     const snap = await entry.run.snapshot(entry.handle, reason === 'periodic', now)
     const snapshotId = snap.snapshotId
     const skippedLargeFiles = snap.skippedLargeFiles
-    if (mode !== 'live' && entry.run.row.backupEnabled && skippedLargeFiles > 0) {
+    if (beforeSleep && entry.run.row.backupEnabled && skippedLargeFiles > 0) {
       throw Error('sandbox-backup-incomplete-large-files')
     }
 
@@ -118,7 +122,6 @@ export class SandboxSleepCoordinator {
     const syncedAt = isLocalSave ? now : snap.syncedAt
 
     if (created) {
-      entry.lastConfirmedSnapshotId = snapshotId
       entry.lastSyncedAt = syncedAt
       entry.lastSyncReason = reason
       entry.syncError = null
@@ -126,12 +129,7 @@ export class SandboxSleepCoordinator {
       entry.retryAfter = 0
       this.deps.emit(sandboxId, 'sync-ok', snapshotId ? `snap=${snapshotId}` : 'local')
     } else if (reused) {
-      if (snapshotId && snapshotId !== entry.lastConfirmedSnapshotId) {
-        entry.lastConfirmedSnapshotId = snapshotId
-        entry.syncError = null
-        entry.syncFailures = 0
-      }
-      entry.lastSyncedAt = syncedAt ?? entry.lastSyncedAt
+      observeSnapshot(entry, snapshotId, syncedAt)
       this.deps.emit(sandboxId, 'sync-skipped', snapshotId ? `reused=${snapshotId}` : 'reused')
     } else {
       this.deps.emit(sandboxId, 'sync-skipped', 'backup-disabled')
@@ -147,6 +145,7 @@ export class SandboxSleepCoordinator {
     return {
       sandboxId,
       backupEnabled: entry.run.row.backupEnabled,
+      sessionsExcluded: (snap.kind !== 'disabled' && sessionsExcluded(entry.run.row)) || undefined,
       reused,
       snapshotId,
       skippedLargeFiles,
@@ -163,7 +162,7 @@ export class SandboxSleepCoordinator {
         const entry = await this.deps.ensureAttachedRunning(user, sandboxId, owner, { bumpEpoch: false })
         if (!entry || entry.pendingDestroy || entry.paused) return null
         try {
-          return await this.syncEntry(entry, reason, 'live', owner, grant)
+          return await this.syncLive(entry, reason, owner, grant)
         } catch (err) {
           this.recordSyncFailure(entry, sandboxId, err)
           throw err
@@ -278,8 +277,7 @@ export class SandboxSleepCoordinator {
         !current.backupEnabled || current.lastSnapshotId !== row.lastSnapshotId)) throw new TaskBusy()
     await owner.check()
     await runtime.discardPaused(current)
-    await sandboxes.update(sandboxId, current.leaseEpoch, { state: 'terminated' })
-    await sandboxes.release(sandboxId, current.leaseEpoch, 'destroyed')
+    await sandboxes.terminate(current, 'destroyed')
     await this.deps.router.invalidateRoute(sandboxId)
     await this.deps.notify('onStopped', { user, sandboxId, reason: 'expired', at: this.deps.clock(), runtimeSec: 0 })
     return true
@@ -297,7 +295,7 @@ export class SandboxSleepCoordinator {
 
   private recordSyncFailure(entry: ActiveEntry, sandboxId: string, err: unknown, prefix = ''): void {
     const msg = err instanceof Error ? err.message : String(err)
-    entry.syncError = msg
+    entry.syncError = { message: msg, at: this.deps.clock(), snapshotId: entry.run.row.lastSnapshotId }
     entry.syncFailures++
     entry.retryAfter = this.deps.clock() + Math.min(30_000, 2_000 * 2 ** Math.min(entry.syncFailures, 4))
     this.deps.emit(sandboxId, 'sync-error', prefix ? `${prefix}${msg.slice(0, 160)}` : msg.slice(0, 200))
@@ -335,7 +333,7 @@ export class SandboxSleepCoordinator {
       if (existing.paused) return null
       return await this.deps.withTransitionLock(sandboxId, async (owner) => {
         const attached = await this.deps.ensureAttachedRunning(user, sandboxId, owner, { bumpEpoch: false })
-        return attached ? await this.syncEntry(attached, reason, 'live', owner) : null
+        return attached ? await this.syncLive(attached, reason, owner) : null
       })
     } catch (err) {
       logError('SHUTDOWN_CHECKPOINT_FAILED', { user, sandboxId }, err)
@@ -433,9 +431,16 @@ export class SandboxSleepCoordinator {
       return null
     }
 
-    // Unified Dekker fence for BOTH pause and kill: publish 'pausing' and clear route cache
-    // BEFORE reading schedules, checking active work, or running the final snapshot.
-    await entry.run.pausing()
+    // Mark the local transition first so status readers and renewal cannot detach this handle.
+    if (entry.renewing) await entry.renewing
+    if (this.deps.entries.get(sandboxId) !== entry) return null
+    entry.state = 'syncing'
+    try {
+      await entry.run.pausing()
+    } catch (err) {
+      entry.state = 'running'
+      throw err
+    }
     try {
       await this.deps.router.invalidateRoute(sandboxId)
       if (await this.deps.isPinned(sandboxId, explicit) ||
@@ -449,7 +454,7 @@ export class SandboxSleepCoordinator {
       throw err
     }
 
-    const summary = await this.syncBeforeSleep(user, entry, reason, pause, owner, explicit)
+    const summary = await this.syncBeforeSleep(entry, reason, pause, owner, explicit)
     if (pause) return this.executePause(user, entry, summary, pause, owner, explicit)
 
     const beforeDestroy = this.deps.clock()
@@ -497,8 +502,31 @@ export class SandboxSleepCoordinator {
     return pause
   }
 
+  async restartDsh(entry: ActiveEntry, owner: Ownership, grant?: WebGrant) {
+    const { control, sandboxes, router } = this.deps
+    await owner.check()
+    try {
+      const { dshPid, launchPath } = await control.startDshAndWait(entry.handle)
+      if (!launchPath) throw new Error('DSH restarted without launchPath')
+      entry.run.row = await sandboxes.update(entry.sandboxId, entry.run.row.leaseEpoch, {
+        dshPid, launchPath, dshCookieEnc: null,
+      })
+      entry.dshPid = dshPid
+      entry.launchPath = launchPath
+    } catch (err) {
+      // Only this handle knows the new PID until the write succeeds.
+      await control.stopDsh(entry.handle).catch(error =>
+        logError('SANDBOX_RESTART_CLEANUP_FAILED', { sandboxId: entry.sandboxId }, error))
+      throw err
+    }
+    entry.webCookies = new WeakMap()
+    const active = await router.bindDsh(entry, grant ?? await this.deps.activeGrant?.(entry.handle.user), entry.launchPath)
+    if (this.deps.native) await hasNativeWork(active)
+    await this.deps.markRunning(entry, owner)
+    return active
+  }
+
   private async syncBeforeSleep(
-    user: string,
     entry: ActiveEntry,
     reason: SyncReason,
     pause: ((handle: SandboxHandle) => Promise<boolean>) | undefined,
@@ -511,9 +539,24 @@ export class SandboxSleepCoordinator {
       entry.state = 'running'
       await this.deps.router.publishRouteCache(sandboxId, entry).catch(() => {})
     }
+    let stopAttempted = false
     try {
-      if (pause) entry.state = 'syncing'
-      const summary = await this.syncEntry(entry, reason, pause ? 'pause' : 'stop', owner)
+      const nextWakeAt = await this.prepareSync(entry, owner)
+      const { native } = this.deps
+      if (native && reason !== 'shutdown' &&
+          ((nextWakeAt != null && nextWakeAt <= this.deps.clock() + native.earlyMs) ||
+            await hasNativeWork(entry) || await this.deps.isPinned(sandboxId))) throw new TaskBusy()
+      if (!pause) {
+        entry.run.row = await this.deps.sandboxes.update(sandboxId, entry.run.row.leaseEpoch, { pendingAction: 'restart' })
+        stopAttempted = true
+        await this.deps.control.stopDsh(entry.handle)
+        entry.liveHandoff = false
+      }
+      const summary = await this.snapshot(entry, reason, owner, nextWakeAt, true)
+      if (!pause) {
+        // Only a successful final snapshot authorizes another replica to finish the deletion.
+        entry.run.row = await this.deps.sandboxes.update(sandboxId, entry.run.row.leaseEpoch, { pendingAction: 'destroy' })
+      }
       if (pause && (await this.deps.isPinned(sandboxId, explicit) ||
           (explicit && (entry.wsConnections > 0 || this.deps.hasLocalWs(sandboxId))) ||
           (this.deps.native && await hasNativeWork(entry)))) {
@@ -521,23 +564,18 @@ export class SandboxSleepCoordinator {
       }
       return summary
     } catch (err) {
-      const dshStopped = !pause && entry.state === 'syncing'
-      if (!dshStopped) await restoreLive()
-      if (err instanceof TaskBusy) throw err
+      if (!stopAttempted) await restoreLive()
+      if (!stopAttempted && err instanceof TaskBusy) throw err
       this.recordSyncFailure(entry, sandboxId, err, 'abort-destroy: ')
-      await owner.check()
-      await this.deps.runtime.extend(entry.handle).catch(() => {})
-      if (!dshStopped) throw err
       try {
-        const restarted = await this.deps.control.startDshAndWait(entry.handle)
-        if (!restarted.launchPath) throw new Error('DSH restarted without launchPath')
-        entry.dshPid = restarted.dshPid
-        entry.webCookies = new WeakMap()
-        await this.deps.router.bindDsh(entry, await this.deps.activeGrant?.(user), restarted.launchPath)
-        await this.deps.markRunning(entry, owner)
+        await owner.check()
+        await this.deps.runtime.extend(entry.handle).catch(() => {})
+        if (stopAttempted) await this.restartDsh(entry, owner)
       } catch (restartErr) {
+        if (!stopAttempted) throw err
         entry.state = 'error'
         entry.lastError = restartErr instanceof Error ? restartErr.message : String(restartErr)
+        if (this.deps.runtime.attachRunning) this.deps.detachLocalEntry(sandboxId, entry)
       }
       throw err
     }

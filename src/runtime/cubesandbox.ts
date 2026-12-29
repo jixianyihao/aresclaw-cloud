@@ -82,7 +82,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     }
   }
 
-  private async allocate(user: string, template?: string, ttlMs = this.ttlMs): Promise<SandboxHandle> {
+  private async allocate(user: string, template?: string, ttlMs = this.ttlMs, onAllocated?: SandboxCreateOptions['onAllocated']): Promise<SandboxHandle> {
     template ??= await this.templateFor(user)
     const relay = await envdRelay(this.cfg.proxyUrl)
     let box: Sandbox | undefined
@@ -102,7 +102,9 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         httpVersion: '1.1',
         retries: 0,
       })
-      if (!box.trafficAccessToken || !/^[\w-]+$/.test(box.sandboxId)) {
+      if (!/^[\w-]+$/.test(box.sandboxId)) throw Error('Invalid CubeSandbox ID')
+      await onAllocated?.(box.sandboxId)
+      if (!box.trafficAccessToken) {
         throw new Error('Missing protected CubeSandbox endpoint')
       }
       const envdToken = randomBytes(32).toString('hex')
@@ -136,7 +138,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     const started = Date.now()
     const template = options.template ?? await this.templateFor(user)
     const spare = await this.standbyPool.checkout(template, options.ttlMs)
-    const handle = spare ?? await this.allocate(user, template, options.ttlMs)
+    const handle = spare ?? await this.allocate(user, template, options.ttlMs, options.onAllocated)
     handle.ttlMs = options.ttlMs
     handle.user = user
     if (options.sandboxId) handle.sandboxId = options.sandboxId
@@ -146,6 +148,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     handle.startupMs = { [spare ? 'standby' : 'create']: allocated - started }
     const { box, close } = this.active.get(handle)!
     try {
+      if (spare) await options.onAllocated?.(spare.id)
       if (options.ttlMs !== undefined) {
         const info = await box.getInfo({ requestTimeoutMs: 5_000 })
         if (info.sandboxId !== handle.cubeSandboxId || !info.templateId) throw Error('Unconfirmed CubeSandbox template')
@@ -164,7 +167,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       return handle
     } catch (err) {
       this.proxy?.revokeSandbox(handle.id)
-      await this.destroy(handle).catch(() => {})
+      await this.destroy(handle).catch(() => this.detach(handle))
       throw err
     }
   }
@@ -411,8 +414,12 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       return
     }
     if (!handle.cubeSandboxId) return
-    await this.api.requestSandbox(handle.cubeSandboxId, 'DELETE').then((r) => r.body?.cancel()).catch(() => {})
-    await this.api.confirmDeletion(handle.cubeSandboxId)
+    await this.destroyById(handle.cubeSandboxId)
     this.detach(handle)
+  }
+
+  async destroyById(id: string): Promise<void> {
+    await this.api.requestSandbox(id, 'DELETE').then(r => r.body?.cancel()).catch(() => {})
+    await this.api.confirmDeletion(id)
   }
 }
