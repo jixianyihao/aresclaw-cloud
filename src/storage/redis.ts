@@ -161,6 +161,7 @@ function buildIoRedisOptions(config: RedisConfig): RedisOptions {
  */
 export class RedisClient {
   private io?: Redis
+  private pendingIo?: Redis
   private connecting?: Promise<Redis>
   private closed = false
   private retryAt = 0
@@ -193,6 +194,7 @@ export class RedisClient {
     if (!this.connecting) {
       this.connecting = (async () => {
         const io = new Redis(buildIoRedisOptions(this.config))
+        this.pendingIo = io
         io.on('error', () => {})
         try {
           await io.connect()
@@ -205,6 +207,8 @@ export class RedisClient {
         } catch (err) {
           io.disconnect(false)
           throw err
+        } finally {
+          if (this.pendingIo === io) this.pendingIo = undefined
         }
       })().finally(() => {
         this.connecting = undefined
@@ -238,7 +242,7 @@ export class RedisClient {
             throw err
           }
           this.dropConnection(io)
-          if (attempt || this.closed || (Date.now() < this.retryAt && mode !== 'invalidate')) throw err
+          if (attempt || this.closed || (!probing && Date.now() < this.retryAt && mode !== 'invalidate')) throw err
         }
       }
     } finally {
@@ -251,8 +255,11 @@ export class RedisClient {
   async close(): Promise<void> {
     this.closed = true
     const io = this.io
+    const pending = this.pendingIo
     this.io = undefined
+    this.pendingIo = undefined
     if (io) io.disconnect(false)
+    if (pending && pending !== io) pending.disconnect(false)
   }
 }
 

@@ -395,9 +395,14 @@ export class CubeSandboxRuntime implements SandboxRuntime {
 
   async pause(handle: SandboxHandle): Promise<boolean> {
     const instance = this.active.get(handle)
-    if (!instance) throw Error('Missing CubeSandbox handle')
-    await instance.box.pause({ requestTimeoutMs: 60_000 }).catch(() => false)
-    return this.api.waitPauseConfirmed(instance.box.sandboxId)
+    if (instance) {
+      await instance.box.pause({ requestTimeoutMs: 60_000 }).catch(() => false)
+      return this.api.waitPauseConfirmed(instance.box.sandboxId)
+    }
+    if (!handle.cubeSandboxId) throw Error('Missing CubeSandbox handle')
+    // Support pause rollback when connect/rejoin failed before this.active was registered.
+    await this.api.pauseSandbox(handle.cubeSandboxId).catch(() => false)
+    return this.api.waitPauseConfirmed(handle.cubeSandboxId)
   }
 
   async connect(handle: SandboxHandle): Promise<Record<string, number> | null> {
@@ -463,9 +468,15 @@ export class CubeSandboxRuntime implements SandboxRuntime {
 
   async destroy(handle: SandboxHandle): Promise<void> {
     const instance = this.active.get(handle)
-    if (!instance) return
-    await instance.box.kill({ requestTimeoutMs: 20_000 }).catch(() => {})
-    await this.api.confirmDeletion(instance.box.sandboxId)
+    if (instance) {
+      await instance.box.kill({ requestTimeoutMs: 20_000 }).catch(() => {})
+      await this.api.confirmDeletion(instance.box.sandboxId)
+      await this.forget(handle)
+      return
+    }
+    if (!handle.cubeSandboxId) return
+    await this.api.requestSandbox(handle.cubeSandboxId, 'DELETE').then((r) => r.body?.cancel()).catch(() => {})
+    await this.api.confirmDeletion(handle.cubeSandboxId)
     await this.forget(handle)
   }
 }

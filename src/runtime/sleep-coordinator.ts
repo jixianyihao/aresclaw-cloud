@@ -19,6 +19,7 @@ import type {
 } from './pool-types.js'
 import type { SandboxRouteCoordinator } from './route-cache.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
+import { logError } from '../server/log.js'
 
 type EffectiveTiming = {
   timeoutSeconds: number
@@ -37,6 +38,7 @@ type NotifyFn = <K extends keyof PoolLifecycleObserver>(
 export interface SleepCoordinatorDeps {
   entries: Map<string, ActiveEntry>
   pins: Map<string, number>
+  isPinned: (sandboxId: string) => Promise<boolean>
   sandboxes?: Sandboxes
   governance?: UserGovernanceStore
   cache?: GatewayCache
@@ -101,7 +103,7 @@ export class SandboxSleepCoordinator {
     const nextWakeAt = await this.resolveNextWakeAt(user, entry)
     if (mode !== 'live' && this.deps.native && reason !== 'shutdown') {
       if ((nextWakeAt != null && nextWakeAt <= this.deps.clock() + this.deps.native.earlyMs) ||
-          (await hasNativeWork(entry)) || this.deps.pins.has(sandboxId)) {
+          (await hasNativeWork(entry)) || await this.deps.isPinned(sandboxId)) {
         throw new TaskBusy()
       }
     }
@@ -262,8 +264,8 @@ export class SandboxSleepCoordinator {
     target: { id: string } | { pause: SandboxRecord },
     owner?: Ownership,
   ): Promise<UserManifest | null> {
-    const { sandboxes, native, runtime, pins } = this.deps
-    if (!sandboxes || !native || !owner || !runtime.discardPaused || pins.has(sandboxId)) throw new TaskBusy()
+    const { sandboxes, native, runtime } = this.deps
+    if (!sandboxes || !native || !owner || !runtime.discardPaused || await this.deps.isPinned(sandboxId)) throw new TaskBusy()
     const row = await sandboxes.get(sandboxId)
     if (!row || row.ownerSub !== user || row.state !== 'paused' || !row.cubeSandboxId) throw new TaskBusy()
     if ('id' in target) {
@@ -277,7 +279,7 @@ export class SandboxSleepCoordinator {
     const manifest = await this.deps.storage.getJson<UserManifest>(manifestKeyOf(user, sandboxId))
     if (!manifest || manifest.user !== user || !matchesInstance(manifest, sandboxId, row.cubeSandboxId)) throw new TaskBusy()
     const current = await sandboxes.claim(sandboxId, owner.holder, undefined, { bumpEpoch: false, ownerSub: user })
-    if (current.state !== 'paused' || current.cubeSandboxId !== row.cubeSandboxId || pins.has(sandboxId)) throw new TaskBusy()
+    if (current.state !== 'paused' || current.cubeSandboxId !== row.cubeSandboxId || await this.deps.isPinned(sandboxId)) throw new TaskBusy()
     if ('pause' in target && (current.leaseEpoch !== row.leaseEpoch || current.pausedAt !== row.pausedAt ||
         !current.backupEnabled || current.lastSnapshotId !== row.lastSnapshotId)) throw new TaskBusy()
     await owner.check()
@@ -334,8 +336,15 @@ export class SandboxSleepCoordinator {
         const attached = await this.deps.ensureAttachedRunning(user, sandboxId, owner, { bumpEpoch: false })
         return attached ? await this.syncEntry(attached, reason, 'live', owner) : null
       })
-    } catch {
+    } catch (err) {
+      logError('SHUTDOWN_CHECKPOINT_FAILED', { user, sandboxId }, err)
       this.deps.emit(sandboxId, 'sync-error', 'shutdown-checkpoint-failed')
+      await this.deps.notify('onError', {
+        user,
+        sandboxId,
+        error: 'shutdown-checkpoint-failed',
+        at: this.deps.clock(),
+      }).catch(() => {})
       return null
     } finally {
       this.deps.detachLocalEntry(sandboxId, existing)
@@ -350,7 +359,7 @@ export class SandboxSleepCoordinator {
     owner?: Ownership,
   ): Promise<UserManifest | null> {
     const paused = this.deps.entries.get(sandboxId)
-    if (!paused?.paused || paused.paused !== expiring || paused.handle.id !== expectedId || this.deps.pins.has(sandboxId)) {
+    if (!paused?.paused || paused.paused !== expiring || paused.handle.id !== expectedId || await this.deps.isPinned(sandboxId)) {
       return null
     }
     if (!paused.run) return null
@@ -367,6 +376,12 @@ export class SandboxSleepCoordinator {
     sandboxId: string,
     owner?: Ownership,
   ): Promise<UserManifest | null> {
+    // Managed sandboxes stay alive across web logouts; return early without attaching remote VMs.
+    if (this.deps.sandboxes && reason === 'logout' && !target) {
+      return this.deps.entries.get(sandboxId)?.paused?.manifest ?? null
+    }
+    if (await this.deps.isPinned(sandboxId)) throw new TaskBusy()
+
     const manifestKey = manifestKeyOf(user, sandboxId)
     const wasLocal = this.deps.entries.has(sandboxId)
     if (!wasLocal && target?.action === 'idle' && this.deps.sandboxes) {
@@ -392,11 +407,15 @@ export class SandboxSleepCoordinator {
       if (!wasLocal && entry && this.deps.entries.get(sandboxId) === entry) this.deps.detachLocalEntry(sandboxId, entry)
       return null
     }
-    if (this.deps.sandboxes && reason === 'logout') return entry?.paused?.manifest ?? null
+    if (this.deps.sandboxes && reason === 'logout') {
+      const pausedManifest = entry?.paused?.manifest ?? null
+      if (!wasLocal && entry && this.deps.entries.get(sandboxId) === entry) this.deps.detachLocalEntry(sandboxId, entry)
+      return pausedManifest
+    }
     if (!entry) return this.handleDetachedSleep(user, sandboxId, manifestKey, reason, owner)
 
     const explicit = command?.action === 'pause' || command?.action === 'destroy'
-    if (this.deps.pins.has(sandboxId) || (explicit && entry.wsConnections > 0) ||
+    if (await this.deps.isPinned(sandboxId) || (explicit && entry.wsConnections > 0) ||
         (command?.action === 'pause' && entry.pendingDestroy) ||
         (!command && reason !== 'shutdown' && entry.protectUntil > this.deps.clock())) abortAttached()
 
@@ -434,7 +453,7 @@ export class SandboxSleepCoordinator {
     if (reason === 'logout' && this.deps.runtime.discardPaused && this.deps.native && owner) {
       const manifest = await this.deps.storage.getJson<UserManifest>(manifestKey)
       await owner.check()
-      if (manifest && !this.deps.pins.has(sandboxId) && !this.deps.getUserSessionState(user).activeCount) {
+      if (manifest && !await this.deps.isPinned(sandboxId) && !this.deps.getUserSessionState(user).activeCount) {
         await this.deps.runtime.discardPaused(sandboxId, manifest, false, user)
       }
       return manifest
@@ -492,7 +511,7 @@ export class SandboxSleepCoordinator {
     try {
       if (pause) entry.state = 'syncing'
       const manifest = await this.syncEntry(entry, reason, pause ? 'pause' : 'stop', owner)
-      if (pause && (this.deps.pins.has(sandboxId) || (this.deps.native && await hasNativeWork(entry)))) {
+      if (pause && (await this.deps.isPinned(sandboxId) || (this.deps.native && await hasNativeWork(entry)))) {
         throw new TaskBusy()
       }
       return manifest
@@ -526,8 +545,10 @@ export class SandboxSleepCoordinator {
   ): Promise<UserManifest> {
     const sandboxId = entry.sandboxId
     const started = this.deps.clock()
+    let pauseConfirmed = false
     try {
       if (!await pause(entry.handle)) throw new TaskBusy()
+      pauseConfirmed = true
       if (owner && this.deps.runtime.savePaused && this.deps.runtime.detach && this.deps.runtime.saveRunning) {
         await owner.check()
         const durable = await this.deps.runtime.savePaused(entry.handle, manifest.revision)
@@ -541,7 +562,19 @@ export class SandboxSleepCoordinator {
         entry.paused = { manifest, checkedAt: this.deps.clock() }
         entry.state = 'error'
         entry.lastError = 'pause-unconfirmed'
+        if (pauseConfirmed) {
+          // Cube already confirmed pause; still persist paused state and release quota if the lease is valid.
+          await entry.run?.paused().catch(() => {})
+        }
+        logError('SANDBOX_PAUSE_FAILED', { user, sandboxId, pauseConfirmed }, err)
         this.deps.emit(sandboxId, 'error', entry.lastError)
+        await this.deps.notify('onError', {
+          user,
+          sandboxId,
+          state: pauseConfirmed ? 'paused' : undefined,
+          error: entry.lastError,
+          at: this.deps.clock(),
+        }).catch(() => {})
       }
       throw err
     }

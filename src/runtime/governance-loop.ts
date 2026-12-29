@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { Environments, OwnerBusy, purgeExpiredCommands, type Ownership } from '../agent/db.js'
+import {
+  Environments,
+  OwnerBusy,
+  purgeExpiredCommands,
+  purgeExpiredOAuthState,
+  purgeExpiredPins,
+  type Ownership,
+} from '../agent/db.js'
 import type { UserGovernanceStore } from '../agent/governance.js'
 import { TaskBusy, type NativePolicy } from '../agent/native.js'
 import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
@@ -210,6 +217,12 @@ export class PoolGovernanceLoop {
     try {
       if (entry.paused) {
         entry.paused.checkedAt = this.host.clock()
+        if (entry.state === 'error' && this.host.sandboxes) {
+          const row = await this.host.sandboxes.get(sandboxId)
+          if (!row || row.state !== 'paused' || row.cubeSandboxId !== entry.handle.id) {
+            this.host.detachLocalEntry(sandboxId, entry)
+          }
+        }
         return
       }
       if (this.host.sandboxes) {
@@ -326,21 +339,8 @@ export class PoolGovernanceLoop {
     }
   }
 
-  private async acquireLeader(): Promise<boolean> {
-    if (!this.host.cache) return true
-    const renewed = this.holdsGovernanceLock &&
-      await this.host.cache.renewLock('governance', this.podId, governanceTtlMs).catch(() => false)
-    const elected = renewed ||
-      await this.host.cache.tryAcquireLock('governance', this.podId, governanceTtlMs, 'throw').catch(() => null)
-    this.holdsGovernanceLock = elected === true
-    if (!this.host.native) return this.holdsGovernanceLock
-
-    if (elected === false) {
-      const lease = this.governanceLease
-      this.governanceLease = undefined
-      await lease?.release().catch(() => {})
-      return false
-    }
+  private async acquireDbGovernanceLease(): Promise<boolean> {
+    if (!this.host.native) return true
     if (this.governanceLease) {
       try {
         await this.governanceLease.check()
@@ -360,12 +360,46 @@ export class PoolGovernanceLoop {
     }
   }
 
+  private async renewLeaderLease(lease?: Ownership): Promise<void> {
+    await lease?.check()
+    if (this.holdsGovernanceLock && this.host.cache) {
+      await this.host.cache.renewLock('governance', this.podId, governanceTtlMs).catch(() => {})
+    }
+  }
+
+  private async acquireLeader(): Promise<boolean> {
+    if (!this.host.cache) {
+      // PG-only multi-replica deployments still require a single governance leader.
+      return this.acquireDbGovernanceLease()
+    }
+    const renewed = this.holdsGovernanceLock &&
+      await this.host.cache.renewLock('governance', this.podId, governanceTtlMs).catch(() => false)
+    const elected = renewed ||
+      await this.host.cache.tryAcquireLock('governance', this.podId, governanceTtlMs, 'throw').catch(() => null)
+    this.holdsGovernanceLock = elected === true
+    if (!this.host.native) return this.holdsGovernanceLock
+
+    if (elected === false) {
+      const lease = this.governanceLease
+      this.governanceLease = undefined
+      await lease?.release().catch(() => {})
+      return false
+    }
+    return this.acquireDbGovernanceLease()
+  }
+
   private async maintainSandboxes(now: number, isLeader: boolean): Promise<void> {
     const lease = this.governanceLease
     await this.flushActivity()
     if (!isLeader || !this.host.native || lease !== this.governanceLease) return
-    this.commandCleanup ??= purgeExpiredCommands(this.host.native.environments.db)
-      .catch((err) => logWarn('COMMAND_CLEANUP_FAILED', undefined, err))
+    const db = this.host.native.environments.db
+    this.commandCleanup ??= Promise.all([
+      purgeExpiredCommands(db),
+      purgeExpiredOAuthState(db),
+      purgeExpiredPins(db),
+    ])
+      .then(() => {})
+      .catch((err) => logWarn('STATE_CLEANUP_FAILED', undefined, err))
       .finally(() => { this.commandCleanup = undefined })
     this.maintenance ??= this.sweepSandboxes(now, lease).finally(() => { this.maintenance = undefined })
     await Promise.all([this.commandCleanup, this.maintenance])
@@ -379,7 +413,7 @@ export class PoolGovernanceLoop {
     const { batchSize } = this.host.native
     let afterId = ''
     while (lease === this.governanceLease) {
-      await lease?.check()
+      await this.renewLeaderLease(lease)
       const page = await this.host.sandboxes.expiredPauses(now, batchSize, afterId)
       for (const sandboxId of page) {
         if (lease !== this.governanceLease) return
@@ -416,7 +450,7 @@ export class PoolGovernanceLoop {
     }
     let afterId = ''
     while (lease === this.governanceLease) {
-      if (afterId) await lease?.check()
+      if (afterId) await this.renewLeaderLease(lease)
       const page = await this.host.sandboxes.listRunning(pageSize, afterId)
       if (!page.length) return
       const remote = page.filter(({ sandboxId }) => {

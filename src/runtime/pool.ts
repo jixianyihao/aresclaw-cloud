@@ -14,7 +14,7 @@ import { DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
 import type { WebGrant } from '../auth/web-oauth.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 import { GovernanceObserver } from './governance-observer.js'
-import { logError } from '../server/log.js'
+import { logError, logWarn } from '../server/log.js'
 import { PoolGovernanceLoop } from './governance-loop.js'
 import { SandboxRouteCoordinator } from './route-cache.js'
 import { SandboxManager } from './sandbox-manager.js'
@@ -72,6 +72,9 @@ export class AccountSandboxPool {
   private readonly clock: () => number
   private readonly control: GuestControl
   private readonly native?: NativePolicy
+
+  private static readonly MAX_EVENT_KEYS = 2_000
+  private static readonly MAX_ACTIVITY_KEYS = 5_000
 
   private readonly entries = new Map<string, ActiveEntry>()
   private readonly locks = new Map<string, Promise<void>>()
@@ -140,6 +143,7 @@ export class AccountSandboxPool {
     this.sleeper = new SandboxSleepCoordinator({
       entries: this.entries,
       pins: this.pins,
+      isPinned: (sandboxId) => this.isPinned(sandboxId),
       sandboxes: this.sandboxes,
       governance: this.governance,
       cache: this.cache,
@@ -228,7 +232,14 @@ export class AccountSandboxPool {
   }
 
   private emit(key: string, type: LifecycleEvent['type'], detail?: string, elapsedMs?: Record<string, number>): void {
-    const list = this.events.get(key) ?? []
+    let list = this.events.get(key)
+    if (!list) {
+      if (this.events.size >= AccountSandboxPool.MAX_EVENT_KEYS) {
+        const oldest = this.events.keys().next().value
+        if (oldest !== undefined) this.events.delete(oldest)
+      }
+      list = []
+    }
     list.unshift({ at: this.clock(), type, ...(detail ? { detail } : {}), ...(elapsedMs ? { elapsedMs } : {}) })
     if (list.length > 50) list.length = 50
     this.events.set(key, list)
@@ -323,7 +334,12 @@ export class AccountSandboxPool {
   createSandbox(user: string, name: string, profileCode = 'standard') {
     return this.sandboxManager.createSandbox(user, name, profileCode)
   }
-  deleteSandbox(user: string, sandboxId: string) { return this.sandboxManager.deleteSandbox(user, sandboxId) }
+  async deleteSandbox(user: string, sandboxId: string) {
+    await this.sandboxManager.deleteSandbox(user, sandboxId)
+    this.events.delete(sandboxId)
+    this.lastRedisActivity.delete(sandboxId)
+    this.pendingActivity.delete(sandboxId)
+  }
   getSandboxPolicy(user: string, sandboxId = user) { return this.sandboxManager.getSandboxPolicy(user, sandboxId) }
   setSandboxPolicy(user: string, policy: SandboxPolicy, expectedVersion: number, sandboxId = user) {
     return this.sandboxManager.setSandboxPolicy(user, policy, expectedVersion, sandboxId)
@@ -345,12 +361,20 @@ export class AccountSandboxPool {
     return status.state === 'running' && status.id === expectedId
   }
 
+  private setLastRedisActivity(sandboxId: string, now: number): void {
+    if (!this.lastRedisActivity.has(sandboxId) && this.lastRedisActivity.size >= AccountSandboxPool.MAX_ACTIVITY_KEYS) {
+      const oldest = this.lastRedisActivity.keys().next().value
+      if (oldest !== undefined) this.lastRedisActivity.delete(oldest)
+    }
+    this.lastRedisActivity.set(sandboxId, now)
+  }
+
   recordActivity(sandboxId: string): void {
     const now = this.clock()
     const prev = this.pendingActivity.get(sandboxId) ?? 0
     if (now > prev) this.pendingActivity.set(sandboxId, now)
     if (this.cache && now - (this.lastRedisActivity.get(sandboxId) ?? 0) >= 5_000) {
-      this.lastRedisActivity.set(sandboxId, now)
+      this.setLastRedisActivity(sandboxId, now)
       void this.cache.touchActivity(sandboxId, now, 600, 'throw').catch(() => {
         // Fall back to PG when Redis is cooling down or timed out so peers see fresh activity.
         void this.sandboxes?.touch(new Map([[sandboxId, now]])).catch(() => {})
@@ -362,7 +386,7 @@ export class AccountSandboxPool {
     const now = this.clock()
     const prev = this.pendingActivity.get(sandboxId) ?? 0
     if (now > prev) this.pendingActivity.set(sandboxId, now)
-    this.lastRedisActivity.set(sandboxId, now)
+    this.setLastRedisActivity(sandboxId, now)
     const entry = this.entries.get(sandboxId)
     if (entry?.run && entry.run.row.lastActiveAt < now) entry.run.row.lastActiveAt = now
     await Promise.all([
@@ -506,7 +530,20 @@ export class AccountSandboxPool {
 
   private detachLocalEntry(key: string, entry: ActiveEntry): void {
     if (this.entries.get(key) === entry) this.entries.delete(key)
+    this.lastRedisActivity.delete(key)
     this.runtime.detach?.(entry.handle)
+  }
+
+  /** Cross-replica active-use check; fails closed if the shared DB cannot be queried. */
+  private async isPinned(sandboxId: string): Promise<boolean> {
+    if (this.pins.has(sandboxId)) return true
+    if (!this.native) return false
+    try {
+      return await this.native.environments.hasActivePin(sandboxId)
+    } catch (err) {
+      logWarn('SANDBOX_PIN_CHECK_FAILED', { sandboxId }, err)
+      return true
+    }
   }
 
   private matchesPause(entry: Pick<ActiveEntry, 'run' | 'handle'>, current: SandboxRecord | null): boolean {
@@ -564,11 +601,17 @@ export class AccountSandboxPool {
     sandboxId = user,
   ): Promise<T> {
     this.pins.set(sandboxId, (this.pins.get(sandboxId) ?? 0) + 1)
+    const beatMs = Math.min(30_000, Math.max(1_000, Math.floor(this.idleTimeoutMs / 3)))
+    const pinTtlMs = Math.max(beatMs * 3, 45_000)
+    let sharedPinId: string | undefined
     try {
+      if (this.native) sharedPinId = await this.native.environments.pin(sandboxId, pinTtlMs)
       const active = await this.wake(user, undefined, sandboxId)
       await this.touchSharedActivity(sandboxId)
-      const beatMs = Math.min(30_000, Math.max(1_000, Math.floor(this.idleTimeoutMs / 3)))
-      const heartbeat = setInterval(() => { void this.touchSharedActivity(sandboxId) }, beatMs)
+      const heartbeat = setInterval(() => {
+        void this.touchSharedActivity(sandboxId)
+        if (sharedPinId) void this.native?.environments.renewPin(sharedPinId, pinTtlMs).catch(() => {})
+      }, beatMs)
       heartbeat.unref()
       try {
         return await action(active)
@@ -581,6 +624,7 @@ export class AccountSandboxPool {
         this.recordActivity(sandboxId)
       }
     } finally {
+      if (sharedPinId) await this.native?.environments.unpin(sharedPinId).catch(() => {})
       const count = (this.pins.get(sandboxId) ?? 1) - 1
       if (count) this.pins.set(sandboxId, count)
       else this.pins.delete(sandboxId)
@@ -700,7 +744,7 @@ export class AccountSandboxPool {
     if (!this.sandboxes || !this.runtime.pause || !this.runtime.connect) return false
     const candidates = await this.sandboxes.findEvictableRunning(ownerSub, excludeSandboxId)
     for (const candidate of candidates) {
-      if (!candidate.cubeSandboxId || this.pins.has(candidate.sandboxId)) continue
+      if (!candidate.cubeSandboxId || await this.isPinned(candidate.sandboxId)) continue
       const policy = this.governance
         ? (await this.effectiveTiming(ownerSub, candidate)).idlePolicy
         : candidate.idlePolicy
@@ -1071,6 +1115,7 @@ export class AccountSandboxPool {
   }
 
   private forget(sandboxId: string, entry: ActiveEntry, reason = 'destroyed') {
+    this.lastRedisActivity.delete(sandboxId)
     return this.sleeper.forget(sandboxId, entry, reason)
   }
 

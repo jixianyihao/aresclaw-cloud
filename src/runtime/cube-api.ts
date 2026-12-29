@@ -57,6 +57,17 @@ export class CubeApiClient {
     throw new Error('CubeSandbox timeout HTTP ' + response.status)
   }
 
+  async pauseSandbox(cubeSandboxId: string): Promise<boolean> {
+    const response = await fetch(this.cfg.apiUrl + '/sandboxes/' + encodeURIComponent(cubeSandboxId) + '/pause', {
+      method: 'POST',
+      headers: { 'X-API-Key': this.cfg.apiKey },
+      signal: AbortSignal.timeout(60_000),
+      redirect: 'error',
+    })
+    await response.body?.cancel()
+    return response.ok
+  }
+
   async waitPauseConfirmed(cubeSandboxId: string, maxAttempts = 20, intervalMs = 250): Promise<boolean> {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const response = await this.requestSandbox(cubeSandboxId, 'GET')

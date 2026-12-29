@@ -70,6 +70,10 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS ac_oauth_state (
     token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, expires_ms BIGINT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS idx_oauth_state_expires ON ac_oauth_state (expires_ms)`,
+  `CREATE TABLE IF NOT EXISTS ac_sandbox_pins (
+    pin_id TEXT PRIMARY KEY, sandbox_id TEXT NOT NULL, expires_ms BIGINT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_sandbox_pins_sandbox ON ac_sandbox_pins (sandbox_id, expires_ms)`,
+  `CREATE INDEX IF NOT EXISTS idx_sandbox_pins_expires ON ac_sandbox_pins (expires_ms)`,
 ]
 
 export async function openDatabase(dir: string, url?: string): Promise<Database> {
@@ -152,6 +156,18 @@ export async function purgeExpiredCommands(db: Pick<Database, 'rows'>) {
   // Recheck expiry if a concurrent completion has extended the result's lifetime.
   await db.rows(`DELETE FROM ac_sandbox_jobs WHERE expires_ms<=db_now_ms() AND job_id IN (
     SELECT job_id FROM ac_sandbox_jobs WHERE expires_ms<=db_now_ms() ORDER BY expires_ms LIMIT 100
+  )`)
+}
+
+export async function purgeExpiredOAuthState(db: Pick<Database, 'rows'>) {
+  await db.rows(`DELETE FROM ac_oauth_state WHERE expires_ms<=db_now_ms() AND token_hash IN (
+    SELECT token_hash FROM ac_oauth_state WHERE expires_ms<=db_now_ms() ORDER BY expires_ms LIMIT 100
+  )`)
+}
+
+export async function purgeExpiredPins(db: Pick<Database, 'rows'>) {
+  await db.rows(`DELETE FROM ac_sandbox_pins WHERE expires_ms<=db_now_ms() AND pin_id IN (
+    SELECT pin_id FROM ac_sandbox_pins WHERE expires_ms<=db_now_ms() ORDER BY expires_ms LIMIT 100
   )`)
 }
 
@@ -251,6 +267,38 @@ export class Environments {
       `UPDATE ac_environments SET retry_ms=db_now_ms()+30000 WHERE account=? AND expires_ms<=db_now_ms()`,
       account,
     )
+  }
+
+  /** Record a cross-replica active-use pin so peer replicas do not pause or evict the sandbox mid-operation. */
+  async pin(sandboxId: string, ttlMs: number): Promise<string> {
+    const pinId = randomUUID()
+    await this.db.rows(
+      `INSERT INTO ac_sandbox_pins(pin_id,sandbox_id,expires_ms) VALUES(?,?,db_now_ms()+?)`,
+      pinId,
+      sandboxId,
+      Math.max(1_000, Math.floor(ttlMs)),
+    )
+    return pinId
+  }
+
+  async renewPin(pinId: string, ttlMs: number): Promise<void> {
+    await this.db.rows(
+      `UPDATE ac_sandbox_pins SET expires_ms=db_now_ms()+? WHERE pin_id=?`,
+      Math.max(1_000, Math.floor(ttlMs)),
+      pinId,
+    )
+  }
+
+  async unpin(pinId: string): Promise<void> {
+    await this.db.rows('DELETE FROM ac_sandbox_pins WHERE pin_id=?', pinId)
+  }
+
+  async hasActivePin(sandboxId: string): Promise<boolean> {
+    const rows = await this.db.rows(
+      'SELECT 1 AS ok FROM ac_sandbox_pins WHERE sandbox_id=? AND expires_ms>db_now_ms() LIMIT 1',
+      sandboxId,
+    )
+    return rows.length > 0
   }
 }
 

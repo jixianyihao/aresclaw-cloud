@@ -7,6 +7,19 @@ import type { AccountStore } from './accounts.js'
 import { digestToken, PasswordSessionDb } from './session-db.js'
 import type { WebGrant, WebOAuth } from './web-oauth.js'
 
+function appendSetCookie(res: ServerResponse, cookie: string, cookieName: string): void {
+  const existing = typeof res.getHeader === 'function' ? res.getHeader('set-cookie') : undefined
+  const list = Array.isArray(existing)
+    ? existing.map(String)
+    : typeof existing === 'string'
+      ? [existing]
+      : []
+  const prefix = cookieName + '='
+  const next = list.filter((entry) => !entry.startsWith(prefix))
+  next.push(cookie)
+  res.setHeader('set-cookie', next.length === 1 ? next[0]! : next)
+}
+
 export function readUniqueCookie(req: IncomingMessage, name: string): string | undefined {
   const raw = req.headers.cookie
   if (!raw) return undefined
@@ -112,7 +125,7 @@ export class SessionStore {
   async isRateLimitedShared(ip: string): Promise<boolean> {
     if (this.isRateLimited(ip)) return true
     if (!this.cache) return false
-    const raw = await this.cache.getString('loginfail:' + ip)
+    const raw = await this.cache.getString('ratelimit:loginfail:' + ip)
     return raw !== null && Number(raw) >= 8
   }
 
@@ -125,14 +138,14 @@ export class SessionStore {
       entry.count++
     }
     if (this.cache) {
-      const count = this.failures.get(ip)?.count ?? 1
-      void this.cache.setString('loginfail:' + ip, String(count), 60)
+      // Atomic INCR+EXPIRE across gateway replicas so distributed brute-force attempts accumulate.
+      void this.cache.checkRateLimit('loginfail:' + ip, 7, 60)
     }
   }
 
   clearFailures(ip: string): void {
     this.failures.delete(ip)
-    if (this.cache) void this.cache.delKey('loginfail:' + ip)
+    if (this.cache) void this.cache.delKey('ratelimit:loginfail:' + ip)
   }
 
   create(user: string, existingToken?: string): UserSession {
@@ -184,28 +197,36 @@ export class SessionStore {
     return session
   }
 
+  private openOAuthFromRequest(req: IncomingMessage): { session: UserSession; hash: string } | undefined {
+    const value = this.readCookie(req)
+    if (!value || !this.oauth) return undefined
+    const session = this.oauth.openSession(value, this.clock(), this.ttlMs, req, token => this.getByToken(token))
+    if (!session) return undefined
+    const hash = digestToken(session.token)
+    if (this.revoked.has(hash)) return undefined
+    return { session, hash }
+  }
+
   getFromRequest(req: IncomingMessage): UserSession | undefined {
     const value = this.readCookie(req)
     if (!value || !this.oauth) return this.getByToken(value)
-    const session = this.oauth.openSession(value, this.clock(), this.ttlMs, req, token => this.getByToken(token))
-    if (!session) return
-    const hash = digestToken(session.token)
-    if (this.revoked.has(hash)) return
-    this.sessions.set(hash, session)
-    return session
+    const opened = this.openOAuthFromRequest(req)
+    if (!opened) return undefined
+    this.sessions.set(opened.hash, opened.session)
+    return opened.session
   }
 
   /** Stateless shared session lookup: validates password sessions in DB and OAuth revocations across replicas. */
   async getSharedSession(req: IncomingMessage): Promise<UserSession | undefined> {
     if (this.oauth) {
-      const session = this.getFromRequest(req)
-      if (!session) return undefined
-      const hash = digestToken(session.token)
-      if (await this.isOAuthRevoked(hash)) {
-        this.forgetOAuth(session)
+      const opened = this.openOAuthFromRequest(req)
+      if (!opened) return undefined
+      if (await this.isOAuthRevoked(opened.hash)) {
+        this.forgetOAuth(opened.session)
         return undefined
       }
-      return session
+      this.sessions.set(opened.hash, opened.session)
+      return opened.session
     }
     if (!this.passwords) return this.getFromRequest(req)
     const token = this.readCookie(req)
@@ -389,7 +410,7 @@ export class SessionStore {
   private async renewOAuthCookie(session: UserSession, req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!session.oauth || !this.oauth?.needsRenewal(req, session.oauth)) return
     if (await this.isOAuthRevoked(digestToken(session.token)) || this.getByToken(session.token) !== session) return
-    res.setHeader('set-cookie', this.buildSetCookie(session.token))
+    appendSetCookie(res, this.buildSetCookie(session.token), this.cookieName)
   }
 
   buildSetCookie(token: string): string {

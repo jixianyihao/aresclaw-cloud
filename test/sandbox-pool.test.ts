@@ -828,8 +828,10 @@ it('pages past older retained pauses and expires a detached VM exactly at its ow
     await storage.putJson(userManifestKey(key), { user: key, sandboxId: key, cubeSandboxId: 'cube-' + key })
   }
   state.now = paused.pausedAt + 3_600_000 - 1
-  await makePool(undefined, governance).tick()
+  const scanner = makePool(undefined, governance)
+  await scanner.tick()
   assert.deepEqual(discarded, [])
+  await scanner.shutdownAll()
   state.now++
   await makePool(undefined, governance).tick()
   assert.deepEqual(discarded, [user])

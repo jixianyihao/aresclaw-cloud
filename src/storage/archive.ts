@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
-import { decompress as fzstdDecompress } from 'fzstd'
+import { Decompress as FzstdDecompress } from 'fzstd'
 import { create as tarCreate, Parser as TarParser, type EntryData } from 'tar'
 import type {
   SessionSummary,
@@ -43,6 +43,32 @@ function mapTarEntryType(rawType: EntryData['type'], rel: string): TarEntry['typ
   return 'other'
 }
 
+const DEFAULT_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+
+function parseTarSize(header: Buffer): number {
+  const field = header.subarray(124, 136)
+  if (field[0]! & 0x80) {
+    let value = 0
+    for (let i = 1; i < field.length; i++) value = value * 256 + field[i]!
+    return value
+  }
+  const raw = field.toString('ascii').replace(/\0.*$/, '').trim()
+  return raw ? parseInt(raw, 8) : 0
+}
+
+/** Advance past POSIX Global PAX ('g') meta-entries so they never get glued into the next entry's rawRecord. */
+function skipGlobalPaxHeaders(tarBuf: Buffer, start: number, limit: number): number {
+  let offset = start
+  while (offset + 512 <= limit && tarBuf[offset + 156] === 0x67) {
+    const size = parseTarSize(tarBuf.subarray(offset, offset + 512))
+    if (!Number.isFinite(size) || size < 0) break
+    const step = 512 + Math.ceil(size / 512) * 512
+    if (offset + step > limit) break
+    offset += step
+  }
+  return offset
+}
+
 export function parseTarEntries(
   tarBuf: Buffer,
   includeData = true,
@@ -74,6 +100,7 @@ export function parseTarEntries(
     }
     if (ev.type !== 'entryEnd' || !current) continue
 
+    recordStart = skipGlobalPaxHeaders(tarBuf, recordStart, parser.offset)
     const rawRecord = tarBuf.subarray(recordStart, parser.offset)
     recordStart = parser.offset
     const cur = current
@@ -340,10 +367,21 @@ export function parseDshJsonlSession(raw: Buffer, fallbackSessionId: string): Se
   }
 }
 
-/** Decompress single- or multi-frame Zstd payloads via `fzstd`. */
-export function decompressZstdAllFrames(source: Buffer): Buffer {
+/** Decompress single- or multi-frame Zstd payloads via `fzstd` with a strict output byte cap. */
+export function decompressZstdAllFrames(source: Buffer, maxBytes = DEFAULT_MAX_DECOMPRESSED_BYTES): Buffer {
   if (source.length === 0) return Buffer.alloc(0)
-  return Buffer.from(fzstdDecompress(source))
+  const chunks: Buffer[] = []
+  let total = 0
+  const stream = new FzstdDecompress((chunk) => {
+    if (!chunk.length) return
+    total += chunk.length
+    if (total > maxBytes) {
+      throw new Error(`Zstd archive exceeds maximum decompressed size (${maxBytes} bytes)`)
+    }
+    chunks.push(Buffer.from(chunk))
+  })
+  stream.push(source, true)
+  return Buffer.concat(chunks, total)
 }
 
 export function parseDshStateTarZst(archive: Buffer): SessionSummary[] {

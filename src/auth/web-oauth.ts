@@ -28,6 +28,7 @@ interface Credentials {
   access: string
   refresh?: string
   expires: number
+  refreshAt?: number
   revision: number
 }
 
@@ -72,6 +73,7 @@ export class WebOAuth {
   private readonly issuerUrl: URL
   private readonly clientId: string
   private readonly clientSecret: string
+  private readonly authMethod: 'basic' | 'post'
   private readonly scope: string
   private readonly userClaim?: string
 
@@ -100,12 +102,18 @@ export class WebOAuth {
     this.cookie = this.secure ? '__Host-ac-oauth' : 'ac-oauth'
     this.issuer = issuer
     this.issuerUrl = issuerUrl
+    const rawAuthMethod = (env.ARES_WEB_OAUTH_AUTH_METHOD || 'basic').trim().toLowerCase()
+    if (rawAuthMethod !== 'basic' && rawAuthMethod !== 'post') {
+      throw new Error('Invalid ARES_WEB_OAUTH_AUTH_METHOD (expected basic or post)')
+    }
     this.clientId = id
     this.clientSecret = secret
+    this.authMethod = rawAuthMethod
     this.scope = env.ARES_WEB_OAUTH_SCOPE || 'openid'
     this.userClaim = rawClaim || undefined
     if (!this.scope.split(' ').includes('openid')) throw new Error('Web login requires the openid scope')
-    if ((env.ARES_DATABASE_URL || env.ARES_REDIS_URL || env.ARES_REDIS_SENTINEL_NODES || env.ARES_MULTI_REPLICA === '1') &&
+    if ((env.ARES_DATABASE_URL || env.ARES_REDIS_URL || env.REDIS_URL ||
+         env.ARES_REDIS_SENTINEL_NODES || env.REDIS_SENTINEL_NODES || env.ARES_MULTI_REPLICA === '1') &&
         (!this.secure || !env.ARES_STATE_KEY)) {
       throw Error('Shared Web OAuth requires HTTPS and ARES_STATE_KEY')
     }
@@ -141,11 +149,14 @@ export class WebOAuth {
 
   private async discoverConfig(): Promise<oidc.Configuration> {
     const allowHttp = this.issuerUrl.protocol === 'http:'
+    const clientAuth = this.authMethod === 'post'
+      ? oidc.ClientSecretPost(this.clientSecret)
+      : oidc.ClientSecretBasic(this.clientSecret)
     const config = await oidc.discovery(
       this.issuerUrl,
       this.clientId,
       { redirect_uris: [this.redirect] },
-      oidc.ClientSecretBasic(this.clientSecret),
+      clientAuth,
       {
         timeout: 8,
         ...(allowHttp ? { execute: [oidc.allowInsecureRequests] } : {}),
@@ -230,12 +241,16 @@ export class WebOAuth {
       ? staticUser
       : (!staticUser ? this.resolveDynamicUser(claims as Record<string, unknown>) : undefined)
     if (!user) throw new Error('Unmapped OAuth user')
+    const ttlMs = (tokens.expires_in ?? 3600) * 1000
+    const expires = Date.now() + ttlMs
+    const refreshAt = expires - (ttlMs > 60_000 ? 30_000 : 0)
     const grant = this.grant(user, {
       sub: claims.sub,
       nonce: flow.nonce,
       access: tokens.access_token,
       refresh: tokens.refresh_token,
-      expires: Date.now() + (tokens.expires_in ?? 3600) * 1000,
+      expires,
+      refreshAt,
       revision: 0,
     })
     return { grant, clearCookie: this.flowCookie('', 0), sandboxId: flow.sandboxId }
@@ -298,7 +313,7 @@ export class WebOAuth {
 
   private grant(user: string, credentials: Credentials): WebGrant {
     let pending: Promise<string> | undefined
-    const expired = () => Date.now() >= credentials.expires
+    const expired = () => Date.now() >= (credentials.refreshAt ?? credentials.expires)
     const refresh = async () => {
       if (!credentials.refresh) throw new Error('OAuth login expired')
       const config = await this.configuration()
@@ -311,9 +326,12 @@ export class WebOAuth {
           throw new Error('Invalid OAuth identity')
         }
       }
+      const ttlMs = (next.expires_in ?? 3600) * 1000
+      const expires = Date.now() + ttlMs
       credentials.access = next.access_token
       credentials.refresh = next.refresh_token ?? credentials.refresh
-      credentials.expires = Date.now() + (next.expires_in ?? 3600) * 1000
+      credentials.expires = expires
+      credentials.refreshAt = expires - (ttlMs > 60_000 ? 30_000 : 0)
       credentials.revision++
       return credentials.access
     }
