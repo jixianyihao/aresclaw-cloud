@@ -67,7 +67,7 @@ async function setup(t: TestContext) {
     provider: 'cubesandbox',
     async create(user) {
       return { id: 'cube', cubeSandboxId: 'cube', provider: 'cubesandbox', user, serviceUrl, serviceToken: 'local',
-        workDir: '/home/aresclaw/workspace', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now() }
+        workDir: '/root/workspace', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now() }
     },
     control: {
       async startDshAndWait() { return { launchPath: '/?token=launch', dshPid: 1 } },
@@ -254,7 +254,7 @@ it('maps enterprise OIDC users dynamically by verified ID token claim without a 
     provider: 'cubesandbox',
     async create(user) {
       return { id: 'vm', provider: 'cubesandbox', user, serviceUrl: 'http://127.0.0.1:9', serviceToken: 't',
-        workDir: '/home/aresclaw/workspace', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now() }
+        workDir: '/root/workspace', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now() }
     },
     control: {
       async startDshAndWait() { return { launchPath: '/?token=launch', dshPid: 1 } },

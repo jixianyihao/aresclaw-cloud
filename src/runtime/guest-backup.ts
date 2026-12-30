@@ -4,6 +4,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { isDeepStrictEqual } from 'node:util'
 import { CommandExitError, Sandbox } from 'e2b'
+import { repositoryPassword } from '../backup-proxy/config.js'
 import { issueResticRepository } from '../backup-proxy/ticket.js'
 import { logWarn } from '../server/log.js'
 import type { SandboxHandle } from './types.js'
@@ -42,8 +43,8 @@ async function fixedCommand(req: http.IncomingMessage) {
   return body
 }
 
-// SDK 2.x does not propagate the CubeProxy traffic token on envd RPCs. Keep
-// envdRelay's user-only policy intact. This single-use loopback URL accepts
+// SDK 2.x does not propagate the CubeProxy traffic token on envd RPCs.
+// This single-use loopback URL accepts
 // only the SDK's Start followed by SendInput, never /init or a file operation.
 async function execute(handle: SandboxHandle, token: string, input: string, timeoutMs: number) {
   const proxy = new URL(handle.serviceUrl)
@@ -151,8 +152,7 @@ export class GuestBackup {
       throw Error('Invalid backup sandbox binding')
     }
     const scope = action === 'restore' || action === 'init' ? action : 'backup'
-    const password = action === 'stop' ? undefined : this.env.RESTIC_PASSWORD
-    if (action !== 'stop' && !password) throw Error('RESTIC_PASSWORD is required')
+    const password = action === 'stop' ? undefined : repositoryPassword(handle.user, sandboxId, this.env)
     const repository = action === 'stop'
       ? undefined
       : await issueResticRepository(handle.user, epoch, scope, this.env, sandboxId)

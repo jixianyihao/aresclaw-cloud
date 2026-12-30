@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import { validUsername } from '../auth/accounts.js'
 
 export function required(name: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -20,6 +21,13 @@ export function sandboxPrefix(prefix: string, account: string, sandboxId = accou
   return prefix + 'users/' + account + '/sandboxes/' + sandboxId + '/'
 }
 
+// Guest root can read its own backup process. Keep the master outside the VM.
+export function repositoryPassword(account: string, sandboxId: string, env: NodeJS.ProcessEnv): string {
+  return createHmac('sha256', required('RESTIC_PASSWORD', env))
+    .update(JSON.stringify(['aresclaw-restic-v1', account, sandboxId]))
+    .digest('hex')
+}
+
 /** Operations credentials are explicitly separate from each other and from the append-only proxy. */
 export function nativeRepository(
   purpose: 'GC' | 'DUMP',
@@ -38,7 +46,7 @@ export function nativeRepository(
   const childEnv: NodeJS.ProcessEnv = {
     PATH: env.PATH, SSL_CERT_FILE: env.SSL_CERT_FILE,
     RESTIC_REPOSITORY: 's3:' + new URL(endpoint).origin + '/' + bucket + '/' + root,
-    RESTIC_PASSWORD: required('RESTIC_PASSWORD', env),
+    RESTIC_PASSWORD: repositoryPassword(account, sandboxId, env),
     AWS_ACCESS_KEY_ID: required(purpose + '_S3_ACCESS_KEY', env),
     AWS_SECRET_ACCESS_KEY: required(purpose + '_S3_SECRET_KEY', env),
   }

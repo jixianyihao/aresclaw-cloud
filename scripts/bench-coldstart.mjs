@@ -2,7 +2,7 @@
 /**
  * AresClaw Cloud — Real-Host Cold-Start, Pause-Wake & Plugin-Pruning Benchmark
  *
- * Zero external dependencies. Works on Windows (local Node) and Linux physical hosts / WSL.
+ * Runs directly on Node.js without external dependencies.
  *
  * Modes:
  *   1) --mode local

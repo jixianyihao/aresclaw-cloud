@@ -258,7 +258,7 @@ it('fences schedule/prompt RPCs during sleep snapshot, prevents HTTP early-disco
         id: row.cubeSandboxId, user: row.ownerSub, sandboxId: row.sandboxId,
         provider: runtime.provider, cubeSandboxId: row.cubeSandboxId,
         serviceUrl: dsh.url, serviceToken: 'test-token', createdAt: now, renewedAt: now,
-        workDir: '/home/aresclaw/workspace', dshHome: '/home/aresclaw/.dsh',
+        workDir: '/root/workspace', dshHome: '/root/.dsh',
       } : null,
     detach: () => {},
   }

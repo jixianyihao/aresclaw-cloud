@@ -62,7 +62,7 @@
 "网站功能","文件与工作区","查看在线文件","订阅文件或目录变化","WS","/api/remote.mux","workspaceFiles/changes","网站登录","args.workspaceFileScopeId，args.path","101（握手）","需先唤醒沙盒。workspaceFileScopeId 传入当前会话的 sessionId。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。","沙盒",""
 "网站功能","文件与工作区","查看在线文件","查找可引用的文件","POST","/api/fileReferences/list","","网站登录","args.agentId，args.query","200","需先唤醒沙盒。查找可引用的文件。请检查响应中的 result.ok。","沙盒","rpc_fileReferences_list"
 "网站功能","文件与工作区","工作区和目录","订阅工作区与会话列表","WS","/api/remote.mux","workspace/follow","网站登录","args 为空对象","101（握手）","需先唤醒沙盒。订阅工作区与会话列表。 在同一 WebSocket 连接中发送 open 帧，按 streamId 区分订阅。","沙盒",""
-"网站功能","文件与工作区","工作区和目录","将已有目录添加为工作区","POST","/api/workspace/create","","网站登录","args.request（path）","200","需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /home/aresclaw/workspace。请检查响应中的 result.ok。","沙盒","rpc_workspace_create"
+"网站功能","文件与工作区","工作区和目录","将已有目录添加为工作区","POST","/api/workspace/create","","网站登录","args.request（path）","200","需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /root/workspace。请检查响应中的 result.ok。","沙盒","rpc_workspace_create"
 "网站功能","文件与工作区","工作区和目录","修改工作区名称","POST","/api/workspace/rename","","网站登录","args.request（workspaceId、title）","200","需先唤醒沙盒。修改工作区名称。请检查响应中的 result.ok。","沙盒","rpc_workspace_rename"
 "网站功能","文件与工作区","工作区和目录","调整工作区显示顺序","POST","/api/workspace/insertBefore","","网站登录","args.request（workspaceId）","200","需先唤醒沙盒。调整工作区显示顺序。请检查响应中的 result.ok。","沙盒","rpc_workspace_insertBefore"
 "网站功能","文件与工作区","工作区和目录","初始化默认工作区","POST","/api/workspace/initializeDefault","","网站登录","args 为空对象","200","需先唤醒沙盒。初始化默认工作区。请检查响应中的 result.ok。","沙盒","rpc_workspace_initializeDefault"

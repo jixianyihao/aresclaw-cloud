@@ -117,8 +117,8 @@ it('supports multi-sandbox CRUD, path isolation, cross-user 403, and LRU quota e
       return {
         id: 'cube-' + seq, user, sandboxId: options.sandboxId, profileCode: options.profileCode,
         profilePersist: options.profilePersist, provider: 'cubesandbox', cubeSandboxId: 'cube-' + seq,
-        serviceUrl: dshUrl, serviceToken: 'tok-' + seq, workDir: '/home/aresclaw/workspace',
-        dshHome: '/home/aresclaw/.dsh', createdAt: Date.now(), renewedAt: Date.now(), ttlMs: options.ttlMs,
+        serviceUrl: dshUrl, serviceToken: 'tok-' + seq, workDir: '/root/workspace',
+        dshHome: '/root/.dsh', createdAt: Date.now(), renewedAt: Date.now(), ttlMs: options.ttlMs,
         meta: { cubeTemplate: options.template ?? 'dsh-standard' },
       }
     },
@@ -402,7 +402,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with (home / "attachments" / "input.bin").open("wb") as attachment:
         attachment.truncate(100 * 1024 * 1024 + 1)
     g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=root / "exclude",
-             start_daemon=lambda: None, user_directory=lambda p: None, private_directory=lambda p: None,
+             DATA_OWNER=(root.stat().st_uid, root.stat().st_gid),
+             start_daemon=lambda: None, private_directory=lambda p: None,
              check_backup_mounts=lambda: None, recovery_point=lambda *args: "",
              workspace_exclusions=lambda deadline: ([], []))
     if os.name == "nt":

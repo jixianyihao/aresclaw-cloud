@@ -18,7 +18,11 @@ computeCidrs: [192.0.2.64/27]
 podCidrs: [198.51.100.0/24]
 postgresHost: pg-rw.example.invalid
 postgresPort: 5432
+# external 沿用已有 Sentinel。集群内自建改为 managed 并将 sentinels 设为 []。
+redisMode: external
 redisMaster: mymaster
+redisStorageClass: ""
+redisStorageSize: 2Gi
 sentinels:
   - redis-a.example.invalid:26379
   - redis-b.example.invalid:26379

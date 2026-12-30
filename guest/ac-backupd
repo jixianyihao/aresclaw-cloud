@@ -17,8 +17,9 @@ from urllib.parse import urlsplit
 
 RUN = Path("/run/ac-backupd")
 CACHE = Path("/tmp/restic-cache")
-WORK = Path("/home/aresclaw/workspace")
-DSH = Path("/home/aresclaw/.dsh")
+WORK = Path("/root/workspace")
+DSH = Path("/root/.dsh")
+DATA_OWNER = (0, 0)
 EXCLUDES = Path("/etc/aresclaw/restic.exclude")
 MOUNTINFO = Path("/proc/self/mountinfo")
 HELPER = "/usr/local/bin/ac-backupd"
@@ -42,9 +43,9 @@ def private_directory(path):
     check(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700)
 
 
-def user_directory(path):
+def data_directory(path):
     info = path.lstat()
-    check(path.resolve() == path and stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 1000)
+    check(path.resolve() == path and stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) == DATA_OWNER)
 
 
 def remaining(deadline):
@@ -129,9 +130,9 @@ def restore(config, deadline):
     snapshot = config["snapshotId"]
     check(SNAPSHOT.fullmatch(snapshot))
     for root in (WORK, DSH):
-        user_directory(root)
+        data_directory(root)
     check(not any(WORK.iterdir()))
-    # Standard images already contain a read-only profile and empty data directories.
+    # Standard images already contain a prebuilt profile and empty data directories.
     # Stage the entire restore away from those directories before exposing any files.
     with tempfile.TemporaryDirectory(dir="/", prefix=".ac-restore-") as tmp:
         try:
@@ -144,7 +145,7 @@ def restore(config, deadline):
         workspace = Path(tmp) / WORK.relative_to("/")
         home = Path(tmp) / DSH.relative_to("/")
         for directory in (workspace, home):
-            user_directory(directory)
+            data_directory(directory)
             directory.chmod(0o700)
         for i, path in enumerate(excluded(config)):
             item = home / path
@@ -157,7 +158,7 @@ def restore(config, deadline):
             check(not target.is_symlink() and not item.is_symlink())
             if target.exists():
                 check(item.name in ("sessions", "attachments", "storages"))
-                user_directory(target)
+                data_directory(target)
                 check(not any(target.iterdir()))
         workspace.replace(WORK)
         for item in entries:
@@ -231,7 +232,7 @@ def recovery_point(config, deadline, snapshot=None, previous="", skipped_large=0
 
 def backup(config, deadline, forced):
     for root in (WORK, DSH):
-        user_directory(root)
+        data_directory(root)
     check_backup_mounts()
     args = ["backup", "--host", "workspace", "--no-scan", "--exclude-file", str(EXCLUDES)]
     previous = recovery_point(config, deadline)

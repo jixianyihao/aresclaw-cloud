@@ -31,11 +31,11 @@
 | --- | --- | --- |
 | 沙盒文件与 DSH 会话 | 两者都保留 | 两者都保留 |
 | DSH 的 `profiles/` | 使用模板自带配置，恢复时保护该目录 | 保留本沙盒的个人配置及插件 |
-| 个人 Skill 目录 | 不开放安装，不备份个人 Skill | 允许安装，随本沙盒恢复 |
+| 个人 Skill 目录 | 隐藏插件管理入口，不备份个人 Skill | 允许安装，随本沙盒恢复 |
 | 空闲后暂停 / 暂停保留 | 1,800 秒 / 86,400 秒 | 900 秒 / 86,400 秒 |
 
 - `workspace_backup` 和 `session_persist` 在创建时写入 `sandboxes.backup_enabled` 与 `session_persist`。修改模板不会批量改写存量沙盒的策略，也不会自动替换运行中或暂停的实例；需要新建实例时会重新解析绑定的业务编码。
-- `profile_persist` 和 `allow_skill_install` 分别控制个人配置与个人 Skill 的 Restic 备份与恢复。受管镜像的只读目录见 [Standard.Dockerfile](../deploy/intranet/template/Standard.Dockerfile)。沙盒内的 `/home/aresclaw/workspace` 仍可写，其中的项目 Skill 与脚本随文件一起备份。
+- `profile_persist` 和 `allow_skill_install` 分别控制个人配置与个人 Skill 的 Restic 备份与恢复。两种模板均以 `root` 运行，用户可以修改来宾系统。[标准版](../deploy/intranet/template/Standard.Dockerfile)预置默认配置，重建时按模板策略恢复。`/root/workspace` 中的项目 Skill 与脚本随项目文件一起备份。
 - 空闲动作、暂停保留期、资源规格与备份开关完全由平台两层治理控制（管理员用户覆盖 → 策略档位 → 业务模板），门户只读展示，不开放用户侧热切换。非临时沙盒未开启文件备份时，治理不能将已保存的暂停或常驻动作改为自动销毁，手动休眠时保留原实例。详见[策略解析](../src/agent/policy-store.ts)和[生命周期策略](../src/runtime/lifecycle-policy.ts)。
 
 ## 打开、暂停与销毁
@@ -79,6 +79,6 @@
 | Restic 备份仓库 | 备份代理前缀下的 `users/{u}/sandboxes/{s}/`（默认沙盒 `{s}` 等于 `{u}`） |
 | 网页会话文件（预签名直传） | 网关前缀下的 `users/{u}/sandboxes/{s}/artifacts/{sessionId}/{id}` |
 
-[沙盒内的备份程序](../guest/ac-backupd)对 `/home/aresclaw/workspace` 和 `/home/aresclaw/.dsh` 做增量快照。首次自动检查等待 45 秒加 0 至 29 秒错峰，后续每轮结束后等待 45 秒。项目常见构建目录会跳过（项目 Skill 内的依赖例外）。项目目录下超过 100 MiB 的单文件会被跳过，启用文件备份时检测到此类遗漏会阻止暂停或销毁。备份范围与部署要求见[备份代理说明](../deploy/intranet/backup-proxy/README.md)。
+[沙盒内的备份程序](../guest/ac-backupd)对 `/root/workspace` 和 `/root/.dsh` 做增量快照。首次自动检查等待 45 秒加 0 至 29 秒错峰，后续每轮结束后等待 45 秒。项目常见构建目录会跳过（项目 Skill 内的依赖例外）。项目目录下超过 100 MiB 的单文件会被跳过，启用文件备份时检测到此类遗漏会阻止暂停或销毁。备份范围与部署要求见[备份代理说明](../deploy/intranet/backup-proxy/README.md)。
 
 重建时严格按 PG 的 `last_snapshot_id` 经来宾 Restic 恢复项目目录与 DSH 数据目录；本地开发模式（`local`）直接复用开发机 `.data/` 目录，不做打包/解压归档。

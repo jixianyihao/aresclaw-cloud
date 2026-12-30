@@ -126,8 +126,8 @@ def app(site, name):
             ARES_ADMIN_TOKEN=admin_ref,
             ARES_REDIS_MASTER_NAME=site["redisMaster"],
             ARES_REDIS_SENTINEL_NODES=",".join(site["sentinels"]),
-            ARES_REDIS_PASSWORD={"secretKeyRef": {"name": "ac-gateway-redis", "key": "password", "optional": True}},
-            ARES_REDIS_SENTINEL_PASSWORD={"secretKeyRef": {"name": "ac-gateway-redis", "key": "sentinel-password", "optional": True}},
+            ARES_REDIS_PASSWORD=ref("ac-gateway-redis", "password"),
+            ARES_REDIS_SENTINEL_PASSWORD=ref("ac-gateway-redis", "sentinel-password"),
             ARES_STATE_KEY=ref("ac-gateway-state", "key"), ARES_ACCOUNTS=accounts_ref,
             ARES_RESTIC_PROXY_URL="https://" + site["resticHost"], ARES_RESTIC_TOKEN_TTL_SECONDS="900",
             RESTIC_PASSWORD=ref("ac-restic-repository", "password"),
@@ -141,6 +141,9 @@ def app(site, name):
             CUBE_ALLOW_OUT=",".join(dict.fromkeys(allow)))
         if s3_presign:
             env["ARES_S3_PRESIGN_ENDPOINT"] = site.get("s3PresignEndpoint") or site["s3Endpoint"]
+        if site["redisMode"] == "external":
+            for key in ("ARES_REDIS_PASSWORD", "ARES_REDIS_SENTINEL_PASSWORD"):
+                env[key]["secretKeyRef"]["optional"] = True
         if site["oauth"]:
             dynamic_claim = bool(site.get("oauthUserClaim"))
             if dynamic_claim:

@@ -2,14 +2,14 @@ import type { Sandbox } from 'e2b'
 import type { GuestControl, SandboxHandle } from './types.js'
 
 export const DSH_PORT = 3081
-export const GUEST_USER = 'aresclaw'
-const HOME = `/home/${GUEST_USER}`
+export const GUEST_USER = 'root'
+const HOME = '/root'
 export const DSH_HOME = `${HOME}/.dsh`
 export const WORK_DIR = `${HOME}/workspace`
 const NODE = '/opt/node/bin/node'
 const DSH = '/opt/dsh/node_modules/.bin/dsh'
 const guest = { user: GUEST_USER, cwd: WORK_DIR } as const
-const cleanEnv = `/usr/bin/setpriv --no-new-privs /usr/bin/env -i HOME=${HOME} USER=${GUEST_USER} LOGNAME=${GUEST_USER} PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8`
+const cleanEnv = `/usr/bin/env -i HOME=${HOME} USER=${GUEST_USER} LOGNAME=${GUEST_USER} PATH=/opt/node/bin:${HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8`
 
 function prepareAgentSkills(handle: SandboxHandle) {
   if (!handle.user || handle.provider !== 'cubesandbox' || handle.allowSkillInstall === false) return ''
@@ -120,7 +120,7 @@ export class EnvdControl implements GuestControl {
       `  mkdir -p ${HOME}/.local/bin`,
       `  ln -sfn /opt/node/lib/node_modules/corepack/dist/pnpm.js ${HOME}/.local/bin/pnpm`,
       'fi',
-      `exec ${cleanEnv} PATH=/opt/node/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin CI=1 NO_COLOR=1 DSH_TELEMETRY_DISABLED=1 DSH_PERMISSION_MODE=danger-full-access` +
+      `exec ${cleanEnv} CI=1 NO_COLOR=1 DSH_TELEMETRY_DISABLED=1 DSH_PERMISSION_MODE=danger-full-access` +
         ' COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0' +
         ` DSH_HOME=${DSH_HOME} NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt` +
         ` ${keys} ${NODE} --preserve-symlinks ${DSH} --profile web` +

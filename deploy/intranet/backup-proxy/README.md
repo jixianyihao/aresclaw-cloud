@@ -25,9 +25,11 @@
 
 | 范围 | 保存规则 |
 | --- | --- |
-| `/home/aresclaw/workspace/` | 受 `backup_enabled` 控制。常规项目忽略 `node_modules`、`.venv`、`__pycache__`、`target` 和 `dist` 等生成目录。`.agents/skills/` 与 `.dsh/skills/` 中随 Skill 发布的依赖保留 |
-| `/home/aresclaw/.dsh/` | `session_persist` 控制 `sessions/` 和 `attachments/`。排除 `.credentials.yaml` 与 `storages/session_projcache`。DSH 登录凭据需要重新建立 |
+| `/root/workspace/` | 受 `backup_enabled` 控制。常规项目忽略 `node_modules`、`.venv`、`__pycache__`、`target` 和 `dist` 等生成目录。`.agents/skills/` 与 `.dsh/skills/` 中随 Skill 发布的依赖保留 |
+| `/root/.dsh/` | `session_persist` 控制 `sessions/` 和 `attachments/`。排除 `.credentials.yaml` 与 `storages/session_projcache`。DSH 登录凭据需要重新建立 |
 | 个人配置与 Skill | `profile_persist` 控制 `profiles/`，`allow_skill_install` 控制 `skills/`、`agent-skills/`。允许安装时，`~/.agents/skills` 指向 DSH 数据目录内的 `agent-skills/`。受管模板恢复时保留镜像自带配置 |
+
+沙盒里的 DSH、终端和备份程序共用 `root` 身份。用户可以修改或停止备份程序，也能读取该沙盒的仓库密码和当前短期票据。只备份表中列出的数据，系统包、`/etc` 和 `/root` 下的其他文件不会随重建恢复。
 
 项目单文件超过 **100 MiB** 会被跳过。检查 `CUBE_BACKUP_SKIPPED_LARGE_FILES`，发现不完整文件备份时网关会拒绝暂停或销毁运行实例并报 `sandbox-backup-incomplete-large-files`。运行中同步成功不代表超限文件已保存，请将大文件另行保存并核对后再回收。
 
@@ -40,9 +42,9 @@
 | 使用方 | 配置 |
 | --- | --- |
 | 网关和代理 | 共用 `ARES_RESTIC_SIGNING_KEY`，32 个随机字节编码为 64 位十六进制 |
-| 网关 | `ARES_RESTIC_PROXY_URL=https://restic.example.internal`，不带子路径。`ARES_RESTIC_TOKEN_TTL_SECONDS` 默认 900 秒，最大 3600 秒。`RESTIC_PASSWORD` 通过受控进程传给来宾，需长期安全保管 |
+| 网关 | `ARES_RESTIC_PROXY_URL=https://restic.example.internal`，不带子路径。`ARES_RESTIC_TOKEN_TTL_SECONDS` 默认 900 秒，最大 3600 秒。`RESTIC_PASSWORD` 作为主密钥长期保管。网关按账号和逻辑沙盒 ID 派生仓库密码，只把该仓库的密码交给来宾。重建时沿用逻辑沙盒 ID |
 | 代理 | `ARES_DATABASE_URL` 指向 `aresclaw`。`ARES_TLS_CERT`、`ARES_TLS_KEY` 为证书、私钥路径。`ARES_RESTIC_PROXY_PORT` 默认 8443。仅可信前置服务终止 TLS 时设 `ARES_RESTIC_TLS_TERMINATED=1`。若对象存储不支持 2024+ `PutObject If-None-Match: *`（如 OceanStor Pacific 8.2），设置 `ARES_S3_COMPAT=basic` 或 `ARES_S3_CONDITIONAL_PUT=0`（改用 `HeadObject` 判重） |
-| 代理、GC 和导出 | `S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_PREFIX`、`S3_FORCE_PATH_STYLE` 指向同一备份桶和前缀，默认区域 `us-east-1`，默认按路径访问。GC 和导出直接走 S3，须配置 `RESTIC_PASSWORD`，代理无需仓库密码 |
+| 代理、GC 和导出 | `S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_PREFIX`、`S3_FORCE_PATH_STYLE` 指向同一备份桶和前缀，默认区域 `us-east-1`，默认按路径访问。GC 和导出直接走 S3，须配置与网关一致的主密钥 `RESTIC_PASSWORD`，代理无需仓库密码 |
 | 代理身份 | `S3_ACCESS_KEY`、`S3_SECRET_KEY`。授予仓库前缀的 List/Get/Put，允许条件写 `If-None-Match: *`（若支持）。仅允许删除 `<前缀>users/*/sandboxes/*/locks/*` |
 | GC 身份 | `GC_DATABASE_URL`、`GC_S3_ACCESS_KEY`、`GC_S3_SECRET_KEY`。允许维护仓库和删除旧对象 |
 | 单文件导出身份 | `DUMP_DATABASE_URL`、`DUMP_S3_ACCESS_KEY`、`DUMP_S3_SECRET_KEY`。只读授权沙盒的 PG 归属、状态和快照，S3 限定该仓库的 List/Get。由运维平台绑定 `DUMP_SANDBOX_ID` |
@@ -87,8 +89,8 @@ docker build -f backup-proxy/Dockerfile --target gc \
 ```bash
 umask 077
 tmp=$(mktemp ./report.csv.part.XXXXXXXX)
-node dist/backup-proxy/dump.js "$ACCOUNT" /home/aresclaw/workspace/report.csv > "$tmp" &&
+node dist/backup-proxy/dump.js "$ACCOUNT" /root/workspace/report.csv > "$tmp" &&
   mv -n "$tmp" report.csv
 ```
 
-项目文件使用 `/home/aresclaw/workspace/`，DSH 文件使用 `/home/aresclaw/.dsh/`。导出路径与快照内的实际路径一致。程序在 PG 指定的快照内核对普通文件和完整路径，复核恢复点再流式导出。失败时丢弃临时文件。目录、符号链接、路径穿越和其他根目录不支持导出。
+项目文件使用 `/root/workspace/`，DSH 文件使用 `/root/.dsh/`。导出路径与快照内的实际路径一致。程序在 PG 指定的快照内核对普通文件和完整路径，复核恢复点再流式导出。失败时丢弃临时文件。目录、符号链接、路径穿越和其他根目录不支持导出。

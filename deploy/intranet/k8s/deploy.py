@@ -20,7 +20,6 @@ from migrate import script as migration_sql
 
 ROOT = Path(__file__).resolve().parents[1]
 HERE = ROOT / "k8s"
-SRC = ROOT / "source/aresclaw-cloud/deploy/cubesandbox"
 CHART = ROOT / "cube/chart"
 MC_IMAGE = "minio:RELEASE.2025-09-07T16-13-09Z"
 NODE = {"kubernetes.io/arch": "amd64"}
@@ -110,26 +109,14 @@ def postgres(d):
            "CREATE DATABASE aresclaw_cube OWNER cube;\n"
            "CREATE DATABASE aresclaw OWNER aresclaw;\n")
     url = "postgresql://aresclaw:"+d["app"]+"@ac-pg:5432/aresclaw"
-    service, db = yaml.safe_load_all((SRC/"wsl-postgres.yaml").read_text())
+    service, db = yaml.safe_load_all((HERE/"postgres.yaml").read_text(encoding="utf-8"))
     for item in (service,db):
-        item["metadata"].update(name="ac-pg",namespace=NS)
-    service["spec"]["selector"]["app"]="ac-pg"
-    service["spec"]["clusterIP"]="None"
-    db["spec"]["serviceName"]="ac-pg"
-    db["spec"]["selector"]["matchLabels"]["app"]="ac-pg"
-    template=db["spec"]["template"]
-    template["metadata"]["labels"]["app"]="ac-pg"
-    pod=template["spec"]
+        item["metadata"]["namespace"]=NS
+    pod=db["spec"]["template"]["spec"]
     placement(pod)
-    pod["volumes"]=[{"name":"init","secret":{"secretName":"ac-pg-init","items":[{"key":"init.sql","path":"01-databases.sql"}]}}]
     pg=pod["containers"][0]
-    pg["image"]=REG+"/postgres:15-alpine"
-    pg["env"]=[{"name":"POSTGRES_PASSWORD","valueFrom":{"secretKeyRef":{"name":"ac-pg-init","key":"password"}}},
-               {"name":"PGDATA","value":"/var/lib/postgresql/data/pgdata"}]
-    pg["readinessProbe"]["exec"]["command"]=["pg_isready","-h","127.0.0.1","-U","postgres","-d","postgres"]
-    pg["volumeMounts"].append({"name":"init","mountPath":"/docker-entrypoint-initdb.d","readOnly":True})
+    pg["image"]=REG+"/"+pg["image"]
     claim=db["spec"]["volumeClaimTemplates"][0]["spec"]
-    claim["resources"]["requests"]["storage"]="10Gi"
     storage(claim)
     return [secret("ac-pg-init",{"password":d["admin"],"init.sql":sql}),secret("ac-gateway-db",{"url":url}),
             secret("cube-api-key",{"key":d["api"]}),secret("ac-archives",{"password":d["archive"]}),service,db]
@@ -181,26 +168,21 @@ def archive_job():
     return obj("Job","ac-archive-init",{"backoffLimit":4,"template":{"spec":pod}},"batch/v1")
 
 def gateway():
-    deploy, service = yaml.safe_load_all((SRC/"gateway.yaml").read_text())
+    deploy, service = yaml.safe_load_all((HERE/"gateway.yaml").read_text(encoding="utf-8"))
     for item in (deploy,service):
         item["metadata"]["namespace"]=NS
     template=deploy["spec"]["template"]
-    template["metadata"]["annotations"]["aresclaw/build"]=S["GATEWAY_TAG"]
+    template["metadata"]["annotations"]={"aresclaw/build":S["GATEWAY_TAG"]}
     pod=template["spec"]
     placement(pod)
     app=pod["containers"][0]
-    app["image"]=REG+"/aresclaw-gateway:"+S["GATEWAY_TAG"]
-    app["readinessProbe"]["httpGet"]["path"]="/_ac/ready"
-    app["volumeMounts"]=[{"name":"store","mountPath":"/srv/data"}]
-    env={e["name"]:e for e in app["env"] if e["name"] not in ("MINIMAX_CN_API_KEY","MINIMAX_CN_BASE_URL","DEEPSEEK_API_KEY","DEEPSEEK_BASE_URL")}
-    for key,value in {"S3_BUCKET":"aresclaw-archives","S3_PREFIX":"aresclaw/v1/","S3_ACCESS_KEY":"ac-archives",
-                      "CUBE_TEMPLATE":S.get("CUBE_TEMPLATE","ac-dsh-warm"),
-                      "ARES_DSH_PLUGIN_MODE":"1","CUBE_ALLOW_OUT":S.get("DSH_ALLOW_OUT",""),
+    app["image"]=REG+"/"+app["image"]+":"+S["GATEWAY_TAG"]
+    env={e["name"]:e for e in app["env"]}
+    for key,value in {"CUBE_TEMPLATE":S.get("CUBE_TEMPLATE","ac-dsh-warm"),
+                      "CUBE_ALLOW_OUT":S.get("DSH_ALLOW_OUT",""),
                       "ARES_BUSINESS_TEMPLATE_CODE":S.get("BUSINESS_TEMPLATE_CODE",""),
                       "ARES_PUBLIC_ORIGIN":S["PUBLIC_ORIGIN"]}.items():
         env[key]={"name":key,"value":value}
-    env["S3_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["name"]="ac-archives"
-    env["ARES_STATE_KEY"]={"name":"ARES_STATE_KEY","valueFrom":{"secretKeyRef":{"name":"ac-gateway-state","key":"key"}}}
     bindings=ROOT/"account-templates.json"
     if bindings.is_file():
         pairs=json.loads(bindings.read_text(encoding="utf-8"))
@@ -227,20 +209,21 @@ def check():
     migration_sql()
     d={k:secrets.token_hex(24) for k in ("admin","cube","app","redis","minio","api","archive")}
     rendered = list(filter(None,yaml.safe_load_all(helm(d,True))))
+    require("cube_mvp" not in json.dumps(rendered), "控制面仍使用上游默认数据库")
     objects = rendered + postgres(d) + access() + [archive_job()] + gateway()
     services = {item["metadata"]["name"]:item["spec"] for item in objects if item["kind"]=="Service"}
     pods = [o["spec"]["template"] for o in objects if o["kind"] in {"Deployment","StatefulSet","Job"}]
     for n,spec in services.items():
         sel=spec.get("selector",{})
         require(sel and any(sel.items() <= p["metadata"]["labels"].items() for p in pods if "metadata" in p and "labels" in p["metadata"]), n+" 无匹配 Pod")
-    tags={REG+"/"+x.split()[1] for x in (ROOT/"images/tags.txt").read_text().splitlines() if x.strip()}
+    tags={REG+"/"+tag for tag in json.loads((ROOT/"images/inventory.json").read_text())}
     tags.add(REG+"/aresclaw-gateway:"+S["GATEWAY_TAG"])
     for p in pods:
         spec=p["spec"]
+        require(not spec.get("nodeName") and "kubernetes.io/hostname" not in spec.get("nodeSelector", {}),
+                "工作负载不能绑定到固定节点")
         for c in spec.get("initContainers",[])+spec["containers"]:
             require(c["image"] in tags, "缺少镜像 "+c["image"])
-    for stale in ("desktop-worker3","10.81.0.1:9000","aresclaw-cube-poc","poc-pg","ac-poc-archives","cube_mvp"):
-        require(stale not in json.dumps(objects), "遗留部署值 "+stale)
     app=next(o for o in objects if o["kind"]=="Deployment" and o["metadata"]["name"]=="ac-gateway")
     env=app["spec"]["template"]["spec"]["containers"][0]["env"]
     require(not any(e["name"].startswith(("MINIMAX_", "DEEPSEEK_")) for e in env), "DSH 插件模式不可注入模型配置")

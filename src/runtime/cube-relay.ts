@@ -61,7 +61,7 @@ export async function initEnvdAccess(
 /**
  * Private loopback envd relay for one CubeSandbox control handle.
  * The E2B SDK requires `sandboxUrl` before `Sandbox.create` returns the traffic token;
- * this relay injects the per-sandbox `x-access-token` and enforces the non-root guest account.
+ * this relay injects the per-sandbox `x-access-token` and pins the configured guest account.
  */
 export async function envdRelay(proxy: string): Promise<EnvdRelayHandle> {
   let box: Pick<Sandbox, 'sandboxId' | 'trafficAccessToken'> | undefined

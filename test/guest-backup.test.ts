@@ -5,6 +5,7 @@ import http from 'node:http'
 import { it } from 'node:test'
 import { GuestBackup, GuestRestoreFailed } from '../src/runtime/guest-backup.js'
 import type { SandboxHandle } from '../src/runtime/types.js'
+import { repositoryPassword } from '../src/backup-proxy/config.js'
 import { resticSigningKey, verifyResticTicket } from '../src/backup-proxy/ticket.js'
 
 const snapshotId = 'd'.repeat(64)
@@ -14,8 +15,8 @@ const key = {
 const resolveKey = async () => key
 const handle: SandboxHandle = {
   id: 'vm', user: key.ownerSub, provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy',
-  serviceToken: 'traffic', cubeSandboxId: 'vm', workDir: '/home/aresclaw/workspace',
-  dshHome: '/home/aresclaw/.dsh', createdAt: 1, renewedAt: 1,
+  serviceToken: 'traffic', cubeSandboxId: 'vm', workDir: '/root/workspace',
+  dshHome: '/root/.dsh', createdAt: 1, renewedAt: 1,
 }
 
 function frame(event: object, end = false) {
@@ -71,7 +72,8 @@ it('executes only the root helper on an initialized VM, with scoped credentials 
       assert.equal(data.repository, undefined)
       assert.equal(data.password, undefined)
     } else {
-      assert.equal(data.password, env.RESTIC_PASSWORD)
+      assert.equal(data.password, repositoryPassword('alice', 'alice', env))
+      assert.ok(!line.includes(env.RESTIC_PASSWORD!))
       const repo = new URL(data.repository.slice(5))
       const auth = Buffer.from(repo.username + ':' + repo.password).toString('base64')
       assert.deepEqual(await verifyResticTicket('Basic ' + auth, resticSigningKey(env)), {
@@ -156,8 +158,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 g = runpy.run_path("guest/ac-backupd")["control"].__globals__
-assert g["DSH"] == Path("/home/aresclaw/.dsh")
-assert g["WORK"] == Path("/home/aresclaw/workspace")
+assert g["DSH"] == Path("/root/.dsh")
+assert g["WORK"] == Path("/root/workspace")
 control = g["control"]
 snapshot = "d" * 64
 claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 900}).encode()).decode().rstrip("=")
@@ -177,8 +179,19 @@ with tempfile.TemporaryDirectory() as tmp:
     work, home = root / "workspace", root / ".dsh"
     work.mkdir()
     home.mkdir()
+    # The guest checks both UID and GID, including in the staged snapshot.
+    assert g["DATA_OWNER"] == (0, 0)
+    directory = Mock()
+    directory.resolve.return_value = directory
+    directory.lstat.return_value = Mock(st_mode=0o40700, st_uid=0, st_gid=0)
+    g["data_directory"](directory)
+    for uid, gid in ((1000, 1000), (1000, 0), (0, 1000)):
+        directory.lstat.return_value = Mock(st_mode=0o40700, st_uid=uid, st_gid=gid)
+        rejects(lambda: g["data_directory"](directory))
+    # Keep real directory validation when the test process runs unprivileged.
     g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=root / "exclude",
-             start_daemon=lambda: None, user_directory=lambda p: None, private_directory=lambda p: None)
+             DATA_OWNER=(root.stat().st_uid, root.stat().st_gid),
+             start_daemon=lambda: None, private_directory=lambda p: None)
     mounts = root / "mountinfo"
     g["MOUNTINFO"] = mounts
     for tree in (work, home):
@@ -194,6 +207,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (work / "dist").mkdir()
         (work / "big").replace(work / "dist" / "big")
         (work / "link").symlink_to(work / "dist", target_is_directory=True)
+        rejects(lambda: g["data_directory"](work / "link"))
         assert g["workspace_exclusions"](time.monotonic() + 1) == ([str(work / "dist")], [])
         (work / "dist" / "big").replace(work / "big")
         assert g["workspace_exclusions"](time.monotonic() + 1)[1] == [str(work / "big")]
@@ -364,8 +378,7 @@ if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
         g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=rules,
                  private_directory=lambda p: p.mkdir(mode=0o700, exist_ok=True))
         g["ENV"]["PATH"] = str(binary.parent) + ":" + g["ENV"]["PATH"]
-        if os.getuid() != 1000 or os.getgid() != 1000:
-            g.update(user_directory=lambda p: g["check"](p.is_dir() and not p.is_symlink()))
+        g["DATA_OWNER"] = (os.getuid(), os.getgid())
         config = dict(repository=str(root / "repo"), password="offline-test", sessionPersist=False)
         deadline = time.monotonic() + 50
         g["restic"](config, ["init"], deadline)

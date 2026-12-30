@@ -60,7 +60,7 @@ async function createMultiReplicaFixture(t: TestContext) {
         ...(options.sandboxId ? { sandboxId: options.sandboxId } : {}),
         provider: 'cubesandbox', cubeSandboxId: id, envdToken: 'envd-' + id,
         serviceUrl, serviceToken: 'tok', createdAt: now, renewedAt: now, ttlMs: options.ttlMs,
-        workDir: '/home/aresclaw/workspace', dshHome: '/dsh', meta: { cubeTemplate: 'interactive' },
+        workDir: '/root/workspace', dshHome: '/dsh', meta: { cubeTemplate: 'interactive' },
       }
       liveHandles.set(id, h)
       return h
@@ -222,7 +222,7 @@ it('pauses an unregistered CubeSandbox handle via CubeApiClient during rejoin ro
   )
   const handle: SandboxHandle = {
     id: 'sb-rejoin-1', cubeSandboxId: 'sb-rejoin-1', user: 'alice', provider: 'cubesandbox',
-    serviceUrl: apiUrl, serviceToken: 'tok', workDir: '/home/aresclaw/workspace', dshHome: '/dsh',
+    serviceUrl: apiUrl, serviceToken: 'tok', workDir: '/root/workspace', dshHome: '/dsh',
     createdAt: Date.now(), renewedAt: Date.now(),
   }
   assert.equal(await runtime.pause(handle), true)

@@ -77,7 +77,7 @@ async function fixture(t: TestContext, withGuest = true) {
         ...(options.sandboxId ? { sandboxId: options.sandboxId } : {}),
         provider: 'cubesandbox', cubeSandboxId: 'cube-' + state.creates, envdToken: 'envd-tok-' + state.creates,
         serviceUrl, serviceToken: 'fixture', createdAt: state.now, renewedAt: state.now, ttlMs: options.ttlMs,
-        workDir: '/home/aresclaw/workspace', dshHome: '/home/aresclaw/.dsh', meta: { cubeTemplate: 'interactive' },
+        workDir: '/root/workspace', dshHome: '/root/.dsh', meta: { cubeTemplate: 'interactive' },
       }
     },
     control: {

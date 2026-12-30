@@ -9,7 +9,7 @@ import { nativeRepository, required, validSandboxId } from './config.js'
 
 // Expose only the two logical trees backed up by guest/ac-backupd.
 export function snapshotPath(path: string): string {
-  const match = /^\/home\/aresclaw\/(?:workspace|\.dsh)\/(.+)$/.exec(path)
+  const match = /^\/root\/(?:workspace|\.dsh)\/(.+)$/.exec(path)
   if (!match || /[\x00-\x1f\x7f\\]/.test(path) || match[1]!.split('/').some(p => !p || p === '.' || p === '..')) {
     throw Error('Expected one canonical workspace file path')
   }
@@ -59,7 +59,7 @@ export async function dumpSandboxFile(
 
 if (import.meta.main) {
   const [account, file, ...extra] = process.argv.slice(2)
-  if (!account || !file || extra.length) throw Error('Usage: dump.js <account> /home/aresclaw/workspace/<file>')
+  if (!account || !file || extra.length) throw Error('Usage: dump.js <account> /root/workspace/<file>')
   const database = postgresPool(required('DUMP_DATABASE_URL'), 1)
   try {
     await dumpSandboxFile(postgresRows(database), account, file, process.stdout)

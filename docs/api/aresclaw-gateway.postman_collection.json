@@ -2369,13 +2369,13 @@
                         "create"
                       ]
                     },
-                    "description": "需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /home/aresclaw/workspace。请检查响应中的 result.ok。\n\nCreate or idempotently resolve one Workspace over an existing directory.\n\nthe Workspace and whether this call created it.\n\n模板声明的方法，需登录并唤醒。示例中的标识和空值需替换。\n\n使用网页登录后保存的 Cookie。 请先唤醒沙盒。部分插件取决于运行环境。",
+                    "description": "需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /root/workspace。请检查响应中的 result.ok。\n\nCreate or idempotently resolve one Workspace over an existing directory.\n\nthe Workspace and whether this call created it.\n\n模板声明的方法，需登录并唤醒。示例中的标识和空值需替换。\n\n使用网页登录后保存的 Cookie。 请先唤醒沙盒。部分插件取决于运行环境。",
                     "auth": {
                       "type": "noauth"
                     },
                     "body": {
                       "mode": "raw",
-                      "raw": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/create\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"path\": \"/home/aresclaw/workspace\"\n      }\n    }\n  }\n}",
+                      "raw": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/create\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"path\": \"/root/workspace\"\n      }\n    }\n  }\n}",
                       "options": {
                         "raw": {
                           "language": "json"

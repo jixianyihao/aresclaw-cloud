@@ -110,7 +110,7 @@ class RegisterTests(unittest.TestCase):
             move_alias(self.api, "interactive", "tpl-0", "tpl-1")
         self.assertEqual(len(self.api.writes), 2)
 
-    def test_standard_pool_uses_readonly_image(self):
+    def test_standard_pool_uses_standard_image(self):
         self.assertEqual(
             image_for_pool("registry.test/ac", "v1", "standard"),
             "registry.test/ac/ac-dsh-standard:v1",

@@ -904,8 +904,8 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "POST",
               "path": "/api/workspace/create",
               "auth": "网站登录",
-              "note": "需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /home/aresclaw/workspace。请检查响应中的 result.ok。",
-              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/create\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"path\": \"/home/aresclaw/workspace\"\n      }\n    }\n  }\n}",
+              "note": "需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /root/workspace。请检查响应中的 result.ok。",
+              "example": "{\n  \"type\": \"client-request\",\n  \"rpcId\": \"{{$guid}}\",\n  \"method\": \"workspace/create\",\n  \"payload\": {\n    \"args\": {\n      \"request\": {\n        \"path\": \"/root/workspace\"\n      }\n    }\n  }\n}",
               "params": "args.request（path）",
               "codes": "200"
             },

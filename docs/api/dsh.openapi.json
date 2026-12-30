@@ -12211,7 +12211,7 @@
         ],
         "operationId": "rpc_workspace_create",
         "summary": "将已有目录添加为工作区",
-        "description": "需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /home/aresclaw/workspace。请检查响应中的 result.ok。\n\nCreate or idempotently resolve one Workspace over an existing directory.\n\nthe Workspace and whether this call created it.\n\n模板声明的方法，需登录并唤醒。示例中的标识和空值需替换。",
+        "description": "需先唤醒沙盒。选择沙盒中已存在的目录。当前 CubeSandbox 模板的工作目录为 /root/workspace。请检查响应中的 result.ok。\n\nCreate or idempotently resolve one Workspace over an existing directory.\n\nthe Workspace and whether this call created it.\n\n模板声明的方法，需登录并唤醒。示例中的标识和空值需替换。",
         "security": [
           {
             "WebSession": []
@@ -12289,7 +12289,7 @@
                 "payload": {
                   "args": {
                     "request": {
-                      "path": "/home/aresclaw/workspace"
+                      "path": "/root/workspace"
                     }
                   }
                 }

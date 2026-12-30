@@ -1,48 +1,49 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: poc-pg
-  namespace: aresclaw-cube-poc
+  name: ac-pg
 spec:
-  selector: {app: poc-pg}
+  clusterIP: None
+  selector: {app: ac-pg}
   ports:
     - port: 5432
 ---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: poc-pg
-  namespace: aresclaw-cube-poc
+  name: ac-pg
 spec:
-  serviceName: poc-pg
+  serviceName: ac-pg
   replicas: 1
   selector:
-    matchLabels: {app: poc-pg}
+    matchLabels: {app: ac-pg}
   template:
     metadata:
-      labels: {app: poc-pg}
+      labels: {app: ac-pg}
     spec:
-      automountServiceAccountToken: false
-      nodeSelector: {kubernetes.io/hostname: desktop-worker3}
+      volumes:
+        - name: init
+          secret:
+            secretName: ac-pg-init
+            items: [{key: init.sql, path: 01-databases.sql}]
       containers:
         - name: postgres
           image: postgres:15-alpine
           env:
-            - {name: POSTGRES_DB, value: aresclaw_cube}
-            - {name: POSTGRES_USER, value: cube}
             - name: POSTGRES_PASSWORD
               valueFrom:
-                secretKeyRef: {name: poc-pg, key: password}
+                secretKeyRef: {name: ac-pg-init, key: password}
             - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
           readinessProbe:
             exec:
-              command: [pg_isready, -U, cube, -d, aresclaw_cube]
+              command: [pg_isready, -h, 127.0.0.1, -U, postgres, -d, postgres]
             periodSeconds: 3
           volumeMounts:
             - {name: db, mountPath: /var/lib/postgresql/data}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
   volumeClaimTemplates:
     - metadata: {name: db}
       spec:
         accessModes: [ReadWriteOnce]
         resources:
-          requests: {storage: 2Gi}
+          requests: {storage: 10Gi}

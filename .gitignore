@@ -16,3 +16,13 @@ __pycache__/
 *.tgz
 
 .runtime/
+
+# Intranet site configuration and upstream installation files
+/deploy/intranet/site.env
+/deploy/intranet/prod.env
+/deploy/intranet/production/site.yaml
+/deploy/intranet/account-templates.json
+/deploy/intranet/*.crt
+/deploy/intranet/assets/
+/deploy/intranet/cube/
+/deploy/intranet/compute-inbound.nft

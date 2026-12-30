@@ -4,16 +4,15 @@
 
 ## 构建应用镜像
 
-从 Linux amd64 管理机的部署目录根运行。先按 [源码构建](../FROM-GIT.md) 或 [离线重建](../source/README.md) 准备依赖。为每次发布填写新的 `GATEWAY_TAG`，确认内网仓库中已有 `node:24.22.3-bookworm-slim`。
+在 Linux amd64 构建机按[正式部署入口](../FROM-GIT.md)准备工作树和内网镜像仓库。从 `deploy/intranet/` 执行，每次发布使用新的 `GATEWAY_TAG`。
 
 ```bash
 source ./site.env
 docker login "${REGISTRY%%/*}"
-bash source/rebuild.sh source/aresclaw-cloud gateway
 bash gateway/build.sh
 ```
 
-如果交付物已按当前提交生成，可以跳过重建。使用单独的开发克隆时改用对应的源码路径。`gateway/build.sh` 会用 `gateway/Dockerfile`、`gateway/app.tgz` 和 `assets/gateway-deps.tgz` 构建并推送 `$REGISTRY/aresclaw-gateway:$GATEWAY_TAG`。两套内网清单都使用 DSH 插件模式，网关不需要模型服务密钥。静态资源由模板中的 DSH 提供。
+`gateway/build.sh` 根据根目录的锁文件安装依赖，编译到新的临时目录并运行测试。镜像只包含编译结果、运行资源、SQL 和生产依赖。构建成功后推送 `$REGISTRY/aresclaw-gateway:$GATEWAY_TAG`。两套内网清单都使用 DSH 插件模式，网关不需要模型服务密钥。静态资源由模板中的 DSH 提供。
 
 ## 更新与回退
 

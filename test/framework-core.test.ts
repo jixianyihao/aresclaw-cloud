@@ -184,7 +184,7 @@ describe('Core sandbox allocation & connection framework', () => {
     }
   })
 
-  it('envdRelay blocks /init and root impersonation, injects auth headers, and closes idempotently', async () => {
+  it('envdRelay blocks /init and account changes, injects auth headers, and closes idempotently', async () => {
     const receivedHeaders: Array<http.IncomingHttpHeaders> = []
     const upstreamProxy = http.createServer((req, res) => {
       receivedHeaders.push({ ...req.headers })
@@ -196,19 +196,19 @@ describe('Core sandbox allocation & connection framework', () => {
 
     try {
       // Unattached relay rejects with 400
-      const preAttach = await fetch(`${relay.sandboxUrl}/files?username=aresclaw`)
+      const preAttach = await fetch(`${relay.sandboxUrl}/files?username=root`)
       assert.equal(preAttach.status, 400)
 
       relay.attach({ sandboxId: 'sbx-99', trafficAccessToken: 'tok-traffic' }, 'tok-access')
 
-      // /init and non-user usernames are strictly forbidden (403)
+      // The relay pins the account even after attaching.
       const initRes = await fetch(`${relay.sandboxUrl}/init`, { method: 'POST' })
       assert.equal(initRes.status, 403)
-      const rootRes = await fetch(`${relay.sandboxUrl}/files?username=root`)
-      assert.equal(rootRes.status, 403)
+      const otherRes = await fetch(`${relay.sandboxUrl}/files?username=other`)
+      assert.equal(otherRes.status, 403)
 
-      // Valid non-root user call injects per-sandbox credentials and strips x-api-key
-      const okRes = await fetch(`${relay.sandboxUrl}/files?username=aresclaw`, {
+      // A guest call injects per-sandbox credentials and strips x-api-key.
+      const okRes = await fetch(`${relay.sandboxUrl}/files?username=root`, {
         headers: { 'x-api-key': 'should-be-stripped' },
       })
       assert.equal(okRes.status, 200)

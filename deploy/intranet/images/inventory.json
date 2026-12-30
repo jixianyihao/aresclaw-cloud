@@ -1,119 +1,16 @@
-[
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/alpine-k8s:1.28.15",
-    "index": "sha256:782c4ec6276a7112ee358a11c4bfc238f2373e978cd97eada57494e05a980545",
-    "linux_amd64": "sha256:3df5ac8354c3defd37a76951bb0ee789451d30fe44003792afc7227e63dbc4d8",
-    "oci": "sha256:af26c33b21fdff6bddeb0a10625c86e661789d2c05be0d6d7a6ad2f8e179cb00",
-    "tarball": "alpine-k8s.tar",
-    "tar_sha256": "1d3a9e8d854348c793967093b93748ba1a33d318314290ca98b451b9345bccbf",
-    "size": 311040000
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-api:v0.9.1-rc1",
-    "index": "sha256:f600a3450e72dcc049cfeffda70ccbb0e3a4d6d73f396a60867b60d95d0c7f4e",
-    "linux_amd64": "sha256:a4430b5d3cd4a164399c7a34fe1816cb0545363bd6627d8b377885f7a9848bca",
-    "oci": "sha256:a4430b5d3cd4a164399c7a34fe1816cb0545363bd6627d8b377885f7a9848bca",
-    "tarball": "cube-api.tar",
-    "tar_sha256": "b7f8753f7ff70fa9920a1357f29de75e8c5c5e2910f0bb967a0c7ff405aaba1c",
-    "size": 11458560
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-master:v0.9.1-rc1",
-    "index": "sha256:627aaa511b4df3eefeb5fccb0d7d69dccf85e25eb840605074db7c5c9d56c5ca",
-    "linux_amd64": "sha256:288cbb1fa53fd46a971fcd3115cb538b12f6effdaf62bda724d87d2a36d21ae1",
-    "oci": "sha256:288cbb1fa53fd46a971fcd3115cb538b12f6effdaf62bda724d87d2a36d21ae1",
-    "tarball": "cube-master.tar",
-    "tar_sha256": "f77e59fa4dfec999fcecfe7a03c82d7d4ab40fbce8b76b9904050a31075e825f",
-    "size": 248033280
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-ops:v0.9.1-rc1",
-    "index": "sha256:c311710f448476bb8695a9f3a9f2e5475b697f0a4e46a2fb7775cbdcdff8a5e0",
-    "linux_amd64": "sha256:42a446b32efd1c09588ef9dda02bac954d6edc905832e18ccbbc20ea9e5a4172",
-    "oci": "sha256:42a446b32efd1c09588ef9dda02bac954d6edc905832e18ccbbc20ea9e5a4172",
-    "tarball": "cube-ops.tar",
-    "tar_sha256": "25548c13c224fa1ab46dd9f0f2c51898240b58ec8db1bb4438b88acd25a345f9",
-    "size": 26716160
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1-rc1",
-    "index": "sha256:a1e95bb03eda305335f2e78c7e481e49ee17ef0f1defc906526cbc5bc7e54c11",
-    "linux_amd64": "sha256:a3dd18ed76de4cbe494176668b4f409b62a11462a4eff3a35bcdf24c8df8ded9",
-    "oci": "sha256:a3dd18ed76de4cbe494176668b4f409b62a11462a4eff3a35bcdf24c8df8ded9",
-    "tarball": "cube-proxy.tar",
-    "tar_sha256": "2cfb525a9308a9e2c877f30bf0d19f390cc49e67ae5fc6dd05c6db275a11e239",
-    "size": 145049600
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-templatecenter:v0.9.1-rc1",
-    "index": "sha256:d9af44e7c6d22be8e7ea8a968112288153ddb2553b9ff0fca61f36aceb326ec2",
-    "linux_amd64": "sha256:944a25dea37da9424ba44726b5c63eb90e7e00841b37fac300116e450071b408",
-    "oci": "sha256:944a25dea37da9424ba44726b5c63eb90e7e00841b37fac300116e450071b408",
-    "tarball": "cube-templatecenter.tar",
-    "tar_sha256": "6e733879481baac09a9e73fcb7e8917fffceaf7d88fa1bffd2ccd2577e58aa63",
-    "size": 117125120
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-webui:v0.9.1-rc1",
-    "index": "sha256:9cd1b81fe4dfecfafde31deb5d18ad1f4e4b576783148b4e62cb7ad543456895",
-    "linux_amd64": "sha256:210b2170ea4dfc0d09fd7cea13487943c8884da7cecadb062c05a0b3ed61769e",
-    "oci": "sha256:210b2170ea4dfc0d09fd7cea13487943c8884da7cecadb062c05a0b3ed61769e",
-    "tarball": "cube-webui.tar",
-    "tar_sha256": "6e07cccef17f6ae7a0f3c8a6a799bbb619929baba4b3e878a909d70ce8fc6283",
-    "size": 143011840
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubemastercli:v0.9.1-rc1",
-    "index": "sha256:2c69d4eca357456ff5678569b4c14ac853c462c5521c8a85c0e862589c330e03",
-    "linux_amd64": "sha256:695088c2c8ef4adee9c4202e2e2e20a0aff913872908868704227b094d2cf08b",
-    "oci": "sha256:695088c2c8ef4adee9c4202e2e2e20a0aff913872908868704227b094d2cf08b",
-    "tarball": "cubemastercli.tar",
-    "tar_sha256": "7e5a1ffcd5e6b89f8deb7120b8e7d55fac94c1b7d6f8fafd602ba524220e9341",
-    "size": 49203200
-  },
-  {
-    "source": "ghcr.io/tencentcloud/cubesandbox-base:latest",
-    "index": "sha256:a1dd972a4eef85448f967daed3bda42c6be2b7f42bf64c1f4d38e63b3e935472",
-    "linux_amd64": "sha256:127ca10b571c9790f8f08794fa91196edca86baba69acc86ff9995589bda68aa",
-    "oci": "sha256:127ca10b571c9790f8f08794fa91196edca86baba69acc86ff9995589bda68aa",
-    "tarball": "cubesandbox-base.tar",
-    "tar_sha256": "63e446288a08762e62079a73f782b71f047de1cbe805217992dde88b8ab97b77",
-    "size": 37693440
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/minio:RELEASE.2025-09-07T16-13-09Z",
-    "index": "sha256:37a173a1c3042bdbbd9904bd3ab7c4c7b17f607b268220a607a685c14d94d1cb",
-    "linux_amd64": "sha256:52dfd5c0bbd38d3219f2058c7af216d9f9a27a994b7b5baad09bbd38866015ff",
-    "oci": "sha256:035a6436e5701c14082fdbd4205226055b462c0b2295bbf3532f4c1e5ee8facf",
-    "tarball": "minio.tar",
-    "tar_sha256": "6cdc910fa8bfb1a896ed51b6415d41a18720e5267e87327626426031084c56d7",
-    "size": 62023680
-  },
-  {
-    "source": "docker.io/library/node:24.22.3-bookworm-slim",
-    "index": "sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530",
-    "linux_amd64": "sha256:e0e989b967dacc279681ed81774b2ce9eeebbb0efb8e0c427573235bebf1eda1",
-    "oci": "sha256:e0e989b967dacc279681ed81774b2ce9eeebbb0efb8e0c427573235bebf1eda1",
-    "tarball": "node.tar",
-    "tar_sha256": "12f40fa548e6ec6fee973fc3190b454790be51ae998acba3205610333e9040c6",
-    "size": 81090560
-  },
-  {
-    "source": "docker.io/library/postgres:15-alpine",
-    "index": "sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1",
-    "linux_amd64": "sha256:5431b29c59f807043386076eca4cada025b77cf0a4210578a98ec39f833ad9d9",
-    "oci": "sha256:5431b29c59f807043386076eca4cada025b77cf0a4210578a98ec39f833ad9d9",
-    "tarball": "postgres.tar",
-    "tar_sha256": "da0f86611afd6ce8a28bd6da58f03f707f48dfaa50e310d233193590a80175df",
-    "size": 118200320
-  },
-  {
-    "source": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/redis:7-alpine",
-    "index": "sha256:b19e03b4b48b28e207b0f28f09bf49c99bd6d6eb6c32bd2f4d9188b7a1d04213",
-    "linux_amd64": "sha256:9677a54779e2ab4fcec12638c40ef9b3d8836d4cd58d79fdc1c33dd672eddc05",
-    "oci": "sha256:f7166bcf1eb80a9c007b9a795633012938b9fd7038198cc1d9d24b667d9eadcc",
-    "tarball": "redis.tar",
-    "tar_sha256": "04a7cb2d05e15b4efb7afbf15769fdfb798503fdcf481b02dbf1aa5b880c29cd",
-    "size": 16281600
-  }
-]
+{
+  "alpine-k8s:1.28.15": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/alpine-k8s@sha256:3df5ac8354c3defd37a76951bb0ee789451d30fe44003792afc7227e63dbc4d8",
+  "cube-api:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-api@sha256:a4430b5d3cd4a164399c7a34fe1816cb0545363bd6627d8b377885f7a9848bca",
+  "cube-master:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-master@sha256:288cbb1fa53fd46a971fcd3115cb538b12f6effdaf62bda724d87d2a36d21ae1",
+  "cube-ops:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-ops@sha256:42a446b32efd1c09588ef9dda02bac954d6edc905832e18ccbbc20ea9e5a4172",
+  "cube-proxy:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy@sha256:a3dd18ed76de4cbe494176668b4f409b62a11462a4eff3a35bcdf24c8df8ded9",
+  "cube-templatecenter:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-templatecenter@sha256:944a25dea37da9424ba44726b5c63eb90e7e00841b37fac300116e450071b408",
+  "cube-webui:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-webui@sha256:210b2170ea4dfc0d09fd7cea13487943c8884da7cecadb062c05a0b3ed61769e",
+  "cubemastercli:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubemastercli@sha256:695088c2c8ef4adee9c4202e2e2e20a0aff913872908868704227b094d2cf08b",
+  "cubesandbox-base:latest": "ghcr.io/tencentcloud/cubesandbox-base@sha256:127ca10b571c9790f8f08794fa91196edca86baba69acc86ff9995589bda68aa",
+  "minio:RELEASE.2025-09-07T16-13-09Z": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/minio@sha256:52dfd5c0bbd38d3219f2058c7af216d9f9a27a994b7b5baad09bbd38866015ff",
+  "node:24.22.3-bookworm-slim": "docker.io/library/node@sha256:e0e989b967dacc279681ed81774b2ce9eeebbb0efb8e0c427573235bebf1eda1",
+  "postgres:15-alpine": "docker.io/library/postgres@sha256:5431b29c59f807043386076eca4cada025b77cf0a4210578a98ec39f833ad9d9",
+  "redis:7-alpine": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/redis@sha256:9677a54779e2ab4fcec12638c40ef9b3d8836d4cd58d79fdc1c33dd672eddc05",
+  "cube-egress:v0.9.1-rc1": "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-egress@sha256:24cd8027444ade8a10d4b9b7e05abef80ae9e0bc4d5c2953ff586bc05ce2585d"
+}

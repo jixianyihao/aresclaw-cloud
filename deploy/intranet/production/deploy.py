@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
+import redis_ha
 from manifests import GW, RESTIC, REPLICATED, app, need, protections, resource, s3_flag, web
 
 HERE = Path(__file__).resolve().parent
@@ -36,6 +37,9 @@ def read_site(path, online):
     s = yaml.safe_load(path.read_text(encoding="utf-8"))
     example = yaml.safe_load((HERE / "site.example.yaml").read_text(encoding="utf-8"))
     if isinstance(s, dict):
+        s.setdefault("redisMode", "external")
+        s.setdefault("redisStorageClass", "")
+        s.setdefault("redisStorageSize", "2Gi")
         s.setdefault("s3PresignEndpoint", "")
         s.setdefault("s3Compat", "standard")
         s.setdefault("s3Checksums", "")
@@ -46,7 +50,7 @@ def read_site(path, online):
         s.setdefault("logLevel", "info")
     need(isinstance(s, dict) and s.keys() == example.keys(), "请按 site.example.yaml 核对配置项")
     for k, v in s.items():
-        allow_empty = k in ("pullSecret", "businessTemplateCode") or not example[k]
+        allow_empty = k in ("pullSecret", "businessTemplateCode", "sentinels") or not example[k]
         need(type(v) is type(example[k]) and (isinstance(v, bool) or allow_empty or v), "缺失或类型错误 " + k)
     need(s["s3Compat"] in ("standard", "basic"), "s3Compat 仅支持 standard 或 basic")
     need(s["s3Checksums"] in ("", "0", "1"), "s3Checksums 仅支持空值、0 或 1")
@@ -75,6 +79,13 @@ def read_site(path, online):
             need(not any(net.overlaps(other) for other in networks), "来源网段重叠")
             networks.append(net)
     need(0 < s["postgresPort"] < 65536, "PG 端口无效")
+    need(s["redisMode"] in ("managed", "external"), "redisMode 仅支持 managed 或 external")
+    need(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", s["redisMaster"]), "Redis 主节点组名称无效")
+    if s["redisMode"] == "managed":
+        need(not s["sentinels"], "自建 Redis 请设置 sentinels: []")
+        need(not s["redisStorageClass"] or re.fullmatch(HOST, s["redisStorageClass"]), "Redis 存储类无效")
+        need(re.fullmatch(r"[1-9][0-9]*(Mi|Gi|Ti)", s["redisStorageSize"]), "Redis 数据卷大小无效")
+        s["sentinels"] = redis_ha.sentinel_nodes(s)
     sentinels = s["sentinels"]
     need(len(sentinels) >= 3 and len(set(sentinels)) == len(sentinels)
          and all(re.fullmatch(rf"{HOST}:\d+", a) and 0 < int(a.split(":")[1]) < 65536 for a in sentinels),
@@ -126,8 +137,8 @@ def kubectl(s, *args, **kwargs):
 
 
 @contextmanager
-def helm_bin(kit):
-    archive = kit / "assets/helm-linux-amd64.tar.gz"
+def helm_bin():
+    archive = ROOT / "assets/helm-linux-amd64.tar.gz"
     need(hashlib.sha256(archive.read_bytes()).hexdigest() == HELM_SHA256, "Helm 3.19.0 归档摘要不符")
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "helm"
@@ -161,8 +172,8 @@ def chart_values(s, d):
     return values
 
 
-def helm(s, kit, binary, credentials, online=False):
-    chart = kit / "cube/chart"
+def helm(s, binary, credentials, online=False):
+    chart = ROOT / "cube/chart"
     need(yaml.safe_load((chart / "Chart.yaml").read_text())["version"] == "0.9.1-rc1", "Cube Chart 版本不匹配")
     verb = ["upgrade", "--install", "--kube-context", s["context"], "--atomic", "--timeout", "15m",
             "--history-max", "5"] if online else ["template"]
@@ -210,13 +221,14 @@ END $$;
     return [cm, job]
 
 
-def offline(s, kit, binary):
+def offline(s, binary):
     from validate import validate
     dummy = {key: secrets.token_hex(24) for key in CUBE_INPUT}
-    chart = helm(s, kit, binary, dummy)
+    chart = helm(s, binary, dummy)
     proxy, gateway = app(s, RESTIC), web(s)
     controls = list(protections(s, chart + proxy + gateway))
-    resources = [*controls, *chart, *migrate_job(s), *proxy, *gateway]
+    redis = redis_ha.manifests(s) if s["redisMode"] == "managed" else []
+    resources = [*controls, *redis, *chart, *migrate_job(s), *proxy, *gateway]
     validate(s, resources, dummy)
     return resources
 
@@ -235,6 +247,37 @@ def check_secret(s, name, keys):
         need(raw.strip(), "缺少 Secret " + name + "/" + key)
         result[key] = raw.decode()
     return result
+
+
+def control_inputs(s):
+    if s["redisMode"] == "external":
+        return check_secret(s, "ac-cube-input", CUBE_INPUT)
+    values = check_secret(s, "ac-cube-input", ("postgres-password", "s3-access-key", "s3-secret-key"))
+    auth = check_secret(s, redis_ha.SECRET, ("password", "sentinel-password"))
+    return {**values, "redis-password": auth["password"], "sentinel-password": auth["sentinel-password"]}
+
+
+def check_redis(s):
+    kubectl(s, "rollout", "status", "statefulset/" + redis_ha.NAME, "--timeout=600s")
+    # Read only topology. A healthy gateway may still be serving requests from PostgreSQL.
+    check = r'''
+export REDISCLI_AUTH="$SENTINEL_PASSWORD"
+redis-cli -p 26379 SENTINEL CKQUORUM "$MASTER" | grep -q '^OK '
+redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name "$MASTER"
+export REDISCLI_AUTH="$REDIS_PASSWORD"
+redis-cli --raw INFO replication | tr -d '\r' | grep -E '^(role|connected_slaves|master_link_status):'
+'''
+    for address in s["sentinels"]:
+        pod = address.split(".")[0]
+        report = kubectl(s, "exec", pod, "-c", "redis", "--", "sh", "-ec", check).splitlines()
+        if address == s["sentinels"][0]:
+            primary = report[0] if report else ""
+            need(primary + ":26379" in s["sentinels"], "未知 Redis 主节点")
+        need(report[:2] == [primary, "6379"], "Sentinel 主节点不一致 " + pod)
+        expected = ("role:master", "connected_slaves:2") if address == primary + ":26379" else (
+            "role:slave", "master_link_status:up")
+        need(all(item in report for item in expected), "Redis 复制状态异常 " + pod)
+    print("Redis 主节点", primary, "两个从节点在线，三个哨兵一致")
 
 
 def app_inputs(s, apps):
@@ -261,7 +304,7 @@ def app_inputs(s, apps):
     check_secret(s, "ac-web-upstream-ca", ["ca.crt"])
 
 
-def online_step(step, s, kit, binary, resources):
+def online_step(step, s, binary, resources):
     def selected(kind):
         return [r for r in resources if r["kind"] == kind]
 
@@ -270,11 +313,14 @@ def online_step(step, s, kit, binary, resources):
         kubectl(s, "rollout", "status", "deployment/" + name, "--timeout=600s")
 
     print("Kubernetes", s["context"], s["namespace"], step, flush=True)
+    managed = s["redisMode"] == "managed"
     if step == "status":
         from validate import runtime
+        if managed:
+            check_redis(s)
         for name in REPLICATED:
             wait(name)
-        current = json.loads(kubectl(s, "get", "deployment,service,networkpolicy,pdb,ingress", "-o", "json"))
+        current = json.loads(kubectl(s, "get", "deployment,statefulset,service,networkpolicy,pdb,ingress", "-o", "json"))
         runtime(s, resources, current["items"])
         print(kubectl(s, "get", "pod,svc,ingress,pdb,networkpolicy", "-o", "wide"))
         return
@@ -282,7 +328,7 @@ def online_step(step, s, kit, binary, resources):
     old = json.loads(kubectl(s, "get", "deployment,statefulset", "-o", "json"))["items"]
     for obj in old:
         meta = obj["metadata"]
-        if meta["name"] in (GW, RESTIC, "ac-pg") or meta["name"].startswith("ac-cube-"):
+        if meta["name"] in (GW, RESTIC, "ac-pg", redis_ha.NAME) or meta["name"].startswith("ac-cube-"):
             need(meta.get("labels", {}).get("aresclaw/production") == "true",
                  "已有其他部署 " + meta["name"] + "，请使用独立生产命名空间")
     if s["pullSecret"]:
@@ -299,10 +345,14 @@ def online_step(step, s, kit, binary, resources):
         kubectl(s, "create", "-f", "-", data=json.dumps(job))
         kubectl(s, "wait", "--for=condition=complete", name, "--timeout=260s")
     elif step == "control":
-        d = check_secret(s, "ac-cube-input", CUBE_INPUT)
+        d = control_inputs(s)
         check_secret(s, "cube-api-key", ["key"])
         apply(s, selected("NetworkPolicy") + selected("PodDisruptionBudget"))
-        helm(s, kit, binary, d, online=True)
+        if managed:
+            apply(s, [o for o in resources if o["metadata"]["name"] == redis_ha.NAME
+                      and o["kind"] in ("Service", "StatefulSet")])
+            check_redis(s)
+        helm(s, binary, d, online=True)
     elif step == "apps":
         proxy, gateway = app(s, RESTIC), web(s)
         app_inputs(s, proxy + gateway)
@@ -320,15 +370,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=["check", "render", "cors", "control", "migrate", "apps", "status"])
     parser.add_argument("--site", type=Path, default=HERE / "site.example.yaml")
-    parser.add_argument("--kit", type=Path, default=ROOT, help="目录内含 assets/ 和 cube/chart/")
     args = parser.parse_args()
     online = args.step not in ("check", "render", "cors")
     s = read_site(args.site, online)
     if args.step == "cors":
         print(json.dumps(archive_cors(s), indent=2))
         return
-    with helm_bin(args.kit) as binary:
-        resources = offline(s, args.kit, binary)
+    with helm_bin() as binary:
+        resources = offline(s, binary)
         if args.step == "check":
             print("离线检查通过，共", len(resources), "项，含 Helm hooks 和 Secret，未连接集群。")
         elif args.step == "render":
@@ -337,7 +386,7 @@ def main():
                                 and "helm.sh/hook" not in o["metadata"].get("annotations", {})),
                                sys.stdout, sort_keys=False)
         else:
-            online_step(args.step, s, args.kit, binary, resources)
+            online_step(args.step, s, binary, resources)
 
 
 if __name__ == "__main__":

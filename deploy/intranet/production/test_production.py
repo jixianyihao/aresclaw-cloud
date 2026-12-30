@@ -1,4 +1,4 @@
-"""Unit checks need only Python and PyYAML, no kubectl, cluster or Helm."""
+"""No kubectl, cluster or Helm required. Linux build tests stub npm and Docker."""
 import copy
 import os
 from pathlib import Path
@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 import yaml
 
-from deploy import HERE, archive_cors, migrate_job, migration_sql, read_site
+from deploy import HERE, archive_cors, chart_values, check_redis, control_inputs, migrate_job, migration_sql, read_site
+import redis_ha
 from manifests import GW, REPLICATED, RESTIC, app, postrender, protections, web
 from validate import index, runtime
 
@@ -45,6 +46,39 @@ class Production(unittest.TestCase):
         self.assertEqual(env["CUBE_TEMPLATE"], legacy["interactiveTemplate"])
         with self.assertRaises(ValueError):
             self.config(businessTemplateCode=None)
+
+    def test_sentinel_source_and_client_settings(self):
+        for bad in ({"redisMode": "unknown"}, {"sentinels": []}, {"redisMode": "managed"},
+                    {"redisMode": "managed", "sentinels": [], "redisStorageSize": "0Gi"},
+                    {"redisMaster": "unsafe\nname"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.config(**bad)
+        managed = self.config(redisMode="managed", sentinels=[], redisMaster="primary")
+        self.assertEqual(managed["sentinels"], redis_ha.sentinel_nodes(managed))
+        for site in (self.site, managed):
+            with patch("deploy.check_secret", side_effect=lambda _, name, keys: {k: name + k for k in keys}):
+                settings = chart_values(site, control_inputs(site))["redis"]
+            gateway = index(web(site), "Deployment")[GW]["spec"]["template"]["spec"]["containers"][0]
+            env = {e["name"]: e for e in gateway["env"]}
+            self.assertEqual(settings["masterName"], env["ARES_REDIS_MASTER_NAME"]["value"])
+            self.assertEqual(settings["sentinelNodes"], env["ARES_REDIS_SENTINEL_NODES"]["value"])
+            external = site["redisMode"] == "external"
+            self.assertEqual(settings["password"], "ac-cube-inputredis-password" if external else "ac-gateway-redispassword")
+            for key in ("ARES_REDIS_PASSWORD", "ARES_REDIS_SENTINEL_PASSWORD"):
+                ref = env[key]["valueFrom"]["secretKeyRef"]
+                self.assertEqual(ref["name"], redis_ha.SECRET)
+                self.assertEqual(ref.get("optional", False), external)
+
+    def test_sentinel_status_rejects_disagreement_and_broken_replication(self):
+        site = self.config(redisMode="managed", sentinels=[])
+        addr = site["sentinels"][1].split(":")[0]
+        master = f"{addr}\n6379\nrole:master\nconnected_slaves:2\n"
+        replica = f"{addr}\n6379\nrole:slave\nmaster_link_status:up\n"
+        with patch("deploy.kubectl", side_effect=["", replica, master, replica]):
+            check_redis(site)
+        for invalid in (replica.replace(addr, "other"), replica.replace(":up", ":down"), ""):
+            with patch("deploy.kubectl", side_effect=["", replica, master, invalid]), self.assertRaises(ValueError):
+                check_redis(site)
 
     def test_ha_and_credential_isolation(self):
         def env(apps):
@@ -264,29 +298,71 @@ class Production(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.config(s3Compat="unknown")
 
-    def test_offline_and_wsl_deploy_scripts(self):
-        repo_root = Path(__file__).resolve().parents[3]
-        if not (repo_root / "deploy/cubesandbox").is_dir():
-            repo_root = HERE.parent / "source/aresclaw-cloud"
-        for rel in (
-            "deploy/intranet/source/rebuild.sh",
-            "deploy/cubesandbox/wsl-gateway.sh",
-            "deploy/cubesandbox/wsl-verify.sh",
-        ):
-            text = (repo_root / rel).read_text(encoding="utf-8")
-            self.assertNotIn("guest/archive.mjs", text, rel)
-            self.assertNotRegex(text, r"\bsdk\b", rel)
-            if not rel.endswith("wsl-verify.sh"):
-                self.assertIn("verify.sql", text, rel)
-                self.assertIn("migrations", text, rel)
 
-    def test_image_build_checks_gateway_payload_before_docker(self):
-        build = (HERE.parent / "gateway/build.sh").read_text(encoding="utf-8")
-        checks = build.split("docker build")[0]
-        self.assertIn("tar -tzf gateway/app.tgz", checks)
-        for required in ("dist/index.js", "dist/backup-proxy/index.js", "deploy/intranet/sql/verify.sql",
-                         "deploy/intranet/sql/migrations/001_init.sql", "public/portal.js", "guest/web.patch.yml"):
-            self.assertIn(required, checks)
+@unittest.skipUnless(sys.platform == "linux", "Build scripts require Linux and GNU coreutils")
+class SourceBuild(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.deploy = self.repo / "deploy/intranet"
+        for name in ("package.json", "package-lock.json", "template/package.json", "template/package-lock.json",
+                     "public/portal.js", "guest/web.patch.yml", "dist/stale", "deploy/intranet/sql/verify.sql",
+                     "deploy/intranet/sql/migrations/001_init.sql", "deploy/intranet/template/overlay/aresclaw/web.patch.yml"):
+            file = self.repo / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(name)
+        (self.deploy / "site.env").write_text("REGISTRY=registry.test/ac\nGATEWAY_TAG=test\nDSH_IMAGE_TAG=test\n")
+        for tool, script in {
+            "npm": '''
+                if [[ "$1 $2" == "run build" ]]; then
+                    mkdir -p "${!#}/backup-proxy"
+                    echo built > "${!#}/index.js"
+                    echo built > "${!#}/backup-proxy/index.js"
+                elif [[ "$1 $2" == "ci --prefix" ]]; then
+                    [[ "$*" == *--omit=dev* ]]
+                    grep -qx "$LOCKFILE" "$3/package-lock.json"
+                    mkdir "$3/node_modules"
+                    touch "$3/node_modules/runtime"
+                fi
+            ''',
+            "docker": '''
+                echo "docker $1"
+                if [[ $1 == build ]]; then find "${!#}" -type f -printf '%P\\n'; fi
+            '''}.items():
+            path = self.repo / tool
+            path.write_text("#!/bin/bash\nset -e\n" + script)
+            path.chmod(0o700)
+
+    def build(self, name):
+        script = self.deploy / name / "build.sh"
+        script.parent.mkdir(exist_ok=True)
+        script.write_bytes((HERE.parent / name / "build.sh").read_bytes())
+        env = {"PATH": f"{self.repo}:/usr/bin:/bin",
+               "LOCKFILE": "template/package-lock.json" if name == "template" else "package-lock.json"}
+        return subprocess.run(["bash", str(script)], cwd=self.repo, env=env,
+                              capture_output=True, text=True, timeout=10)
+
+    def test_source_build_contexts(self):
+        for name, required in {
+            "gateway": {"dist/index.js", "dist/backup-proxy/index.js", "deploy/intranet/sql/verify.sql",
+                        "deploy/intranet/sql/migrations/001_init.sql", "public/portal.js", "guest/web.patch.yml",
+                        "node_modules/runtime"},
+            "template": {"dsh/package-lock.json", "dsh/node_modules/runtime", "overlay/aresclaw/web.patch.yml"},
+        }.items():
+            with self.subTest(name=name):
+                result = self.build(name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                entries = set(result.stdout.splitlines())
+                self.assertFalse((required | {"docker push"}) - entries)
+                self.assertFalse({"dist/stale", "site.env", "deploy/intranet/site.env"} & entries)
+
+    def test_missing_schema_stops_before_docker(self):
+        (self.deploy / "sql/migrations/001_init.sql").unlink()
+        result = self.build("gateway")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("001_init.sql", result.stderr)
+        self.assertNotIn("docker ", result.stdout)
 
 
 if __name__ == "__main__":

@@ -6,8 +6,7 @@ AresClaw 是面向企业内网的 DSH 多租户 Web 网关与云沙盒平台。�
 
 | 目标 | 入口 |
 | --- | --- |
-| 从 Git 在内网编译和部署 | [源码构建](deploy/intranet/FROM-GIT.md) → [两库 SQL 和业务模板](deploy/intranet/sql/README.md) → [生产部署](deploy/intranet/production/README.md) |
-| 使用已经准备好的离线包 | [安装入口](deploy/intranet/START-HERE.md) · [离线重建](deploy/intranet/source/README.md) |
+| 内网部署 | [正式入口 · 从 Git 编译并部署](deploy/intranet/FROM-GIT.md) |
 | 查阅网关与 DSH 接口 | [网关与 DSH 接口目录](docs/api/README.md) · [交互式索引](docs/api/index.html) |
 | 配置不同业务的沙盒 | [业务对象与生命周期](docs/business-domain-model.md) · [可编辑流程图](docs/sandbox-lifecycle-fsm.drawio) · [模板与插件](deploy/intranet/template/README.md) |
 | 查看架构、排查登录和恢复问题 | [4+1 架构视图](docs/implementation.md) · [运行参考](docs/implementation.md#reference) · [备份与导出](deploy/intranet/backup-proxy/README.md) · [编码建议](AGENTS.md) |
@@ -36,4 +35,4 @@ npm.cmd run dev
 
 访问 [本机门户](http://127.0.0.1:4318/_ac/)。仅在 `local` 模式且没有配置账号来源时，默认开发账号为 `demo1`，密码为 `dev-demo1`，可用 `ARES_DEV_PASS_DEMO1` 覆盖。上述命令关闭读取宿主机 DSH 凭据，真实推理需要另行配置。
 
-CubeSandbox 内的默认工作目录为 `/home/aresclaw/workspace/`，DSH 数据保存在 `/home/aresclaw/.dsh/`。两个目录均位于用户主目录下。`local` 模式对应 `.data/sandboxes/<sandbox_id>/home/workspace/` 和 `.data/sandboxes/<sandbox_id>/home/.dsh/`。备份范围见[备份代理说明](deploy/intranet/backup-proxy/README.md)。
+CubeSandbox 内的 DSH、终端和自动任务直接以 `root`（UID/GID 0）运行。默认工作目录为 `/root/workspace/`，DSH 数据保存在 `/root/.dsh/`。两者都是实际目录。系统依赖随虚机销毁而丢失，重建所需的依赖应预装到镜像中。`local` 模式对应 `.data/sandboxes/<sandbox_id>/home/workspace/` 和 `.data/sandboxes/<sandbox_id>/home/.dsh/`。备份范围见[备份代理说明](deploy/intranet/backup-proxy/README.md)。

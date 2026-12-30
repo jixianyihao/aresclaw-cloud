@@ -1,103 +1,65 @@
-# 从 Git 在内网构建
+# 内网部署入口
 
-本页适用于内网可以拉取外部源码、依赖和镜像，构建结果只向内网发布的场景。只编译网关时执行第 1 节即可。准备完整环境时，按下表选择后续步骤。
+在 Linux x86_64 构建机拉取指定 Git 版本，编译并推送到内网镜像仓库。Kubernetes 承载网关、备份代理和 CubeSandbox 控制面，独立的 Linux KVM 节点运行沙盒。
 
-| 目标 | 构建后继续 |
-| --- | --- |
-| 单节点开发 | [安装说明](START-HERE.md)。使用 `site.env`、`k8s/deploy.py` 和普通 DSH 模板 |
-| 生产多副本 | [生产部署](production/README.md)。使用 `production/deploy.py` 和独立站点 YAML。构建与模板注册脚本仍从 `site.env` 读镜像和集群信息 |
+## 1　检出发布版本
 
-## 1　拉取源码并编译网关
-
-以下命令在 Linux x86_64 glibc、Bash、Node 24 的环境运行。可在用户级 npm 配置中指定内网源。仓库包含网关和部署脚本，DSH 是 `template/package-lock.json` 锁定的 npm 依赖。推荐保留外部仓库为只读上游，以下远端命令用于全新克隆。
-
-```bash
-git clone -b codex/enterprise-gateway --single-branch https://github.com/jixianyihao/aresclaw-cloud.git
-cd aresclaw-cloud
-git remote rename origin upstream
-git remote set-url --push upstream DISABLED
-npm ci --no-audit --no-fund
-npm run typecheck
-npm run build
-```
-
-用 `git remote add origin <内网仓库地址>` 绑定内网项目，之后显式向 origin 提交，外部更新仅用 `git fetch upstream` 获取。保留 Git 主机的访问控制。外部仓库不接收企业插件、内网变量、凭据和用户数据。
-
-## 2　准备独立部署目录
-
-在仓库根目录操作。需有 Python 3.9+ 和 PyYAML、curl、GNU tar、Git、Docker BuildKit、kubectl。下文用的 `kit` 是本机工作目录。已有工作目录升级时，保留 `site.env`、CA 和自定义插件文件，按改动同步相应脚本即可。
+构建机需要 Bash、Git、Node.js 24、npm、Python 3.9+、PyYAML、curl、GNU coreutils、tar、Docker BuildKit 和 kubectl。使用已配置的内网 npm 源，确保能取得两个锁文件中的依赖。以下为首次拉取示例，已有内网 Git 镜像时替换仓库地址。每次发布使用干净的工作树，记录提交号和对应的镜像标签。
 
 ```bash
 set -euo pipefail
-repo=$PWD
-kit=$(mktemp -d "$HOME/aresclaw-build.XXXXXXXX")
-echo "$kit"
-cp -a deploy/intranet/. "$kit/"
-cd "$kit"
-mkdir -p assets cube
-ln -s "$repo" source/aresclaw-cloud
+git clone --branch codex/enterprise-gateway --single-branch https://github.com/jixianyihao/aresclaw-cloud.git
+cd aresclaw-cloud
+git rev-parse HEAD
 python3 -c 'import yaml'
+cd deploy/intranet
 cp site.env.example site.env
 ```
 
-下载与项目匹配的构建工具和上游制品。若已有同版本镜像源或内部缓存，把对应归档放在 `assets/` 下并执行相同校验。计算节点安装包也可以从 [官方发布页](https://github.com/TencentCloud/CubeSandbox/releases/tag/v0.9.1-rc1) 取回。
+下文均从仓库内的 `deploy/intranet/` 执行。填好 [site.env](site.env.example)，只写非敏感的单行 `KEY=value`。生产环境对齐 [站点 YAML](production/site.example.yaml) 的 `context`、`namespace`、`registry` 和 `gatewayTag`。为每次构建分配新标签。站点配置、凭据、CA 和企业插件保留在内网。
+
+## 2　准备控制面依赖
+
+从批准的上游或内网镜像源取得 Helm 3.19.0 和 CubeSandbox v0.9.1-rc1。已准备同版本依赖时直接校验。只更新应用镜像时可跳到第 4 节。
 
 ```bash
+mkdir -p assets cube
 curl -fL --retry 3 https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz -o assets/helm-linux-amd64.tar.gz
-curl -fL --retry 3 https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.gz -o assets/node-v24.22.3-linux-x64.tar.gz
-release=cube-sandbox-one-click-v0.9.1-rc1-amd64.tar.gz
-curl -fL --retry 3 "https://github.com/TencentCloud/CubeSandbox/releases/download/v0.9.1-rc1/$release" -o "assets/$release"
-sha256sum -c - <<'SUMS'
-a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496  assets/helm-linux-amd64.tar.gz
-061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2  assets/node-v24.22.3-linux-x64.tar.gz
-0cc1202777929b7130ec8fb0bf282d6e0e34774b26c34fdfd2ebb2c055b5b0f5  assets/cube-sandbox-one-click-v0.9.1-rc1-amd64.tar.gz
-SUMS
+echo 'a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496  assets/helm-linux-amd64.tar.gz' | sha256sum -c -
 git clone --depth 1 --branch v0.9.1-rc1 https://github.com/TencentCloud/CubeSandbox.git cube/upstream
 cp -a cube/upstream/deploy/kubernetes/chart cube/chart
-python3 k8s/deploy.py check --site site.env.example
+python3 production/deploy.py check --site production/site.example.yaml
 ```
 
-## 3　准备内网 npm 缓存并构建
+示例配置只用于本地渲染。发布前还需用实际站点配置检查。计算节点的安装器、主机要求和预检见[计算节点说明](compute/README.md)。
 
-从 `kit` 目录执行。先用内网 npm 源填充依赖缓存，`make-cache.mjs` 按 Linux x64 glibc 和锁文件中的 SHA-512 提取归档。缺少包时可从其他已填充的缓存补齐。仅在允许访问公网 npm 时才为 `make-cache.mjs` 追加 `--download`。详见 [离线重建](source/README.md)。
+## 3　同步基础镜像
 
-```bash
-mkdir -p tools
-tar -xzf assets/node-v24.22.3-linux-x64.tar.gz -C tools --strip-components=1
-npm ci --prefix "$repo/template" --ignore-scripts --no-audit --no-fund
-tools/bin/node source/make-cache.mjs "$repo" assets/npm-linux-x64.tgz "$(npm config get cache)"
-bash source/rebuild.sh "$repo" all
-```
-
-单独构建网关时，在 `kit` 目录执行 `bash source/rebuild.sh source/aresclaw-cloud gateway`。根目录或 `template/` 的锁文件变化后需重新生成缓存。
-
-单节点开发按[安装说明第 1 节](START-HERE.md)配置 `site.env`。生产环境的 `REGISTRY`、`GATEWAY_TAG`、`DSH_IMAGE_TAG`、`CONTEXT` 和 `NS` 需与站点 YAML 一致。按[插件说明](template/README.md)配置构建目录下的 overlay 或指定已有模板。
-
-## 4　在线拉取基础镜像，推送至内网
-
-先核对 `REGISTRY` 为内网主机和项目。以下命令替代离线镜像导入，按 [锁定的镜像摘要](images/inventory.json) 取 13 个 amd64 镜像。模板中心使用的只读凭据和 K8s 的拉取 Secret 分别配置。
+确认 `REGISTRY` 指向有推送权限的内网项目。首次部署或[镜像清单](images/inventory.json)更新时，从能访问源仓库的构建机执行。已由内网平台同步相同摘要时可跳过。K8s 拉取 Secret 和模板中心的只读凭据单独配置。
 
 ```bash
 source ./site.env
-docker login "$(cut -d/ -f1 <<< "$REGISTRY")"
-python3 - "$REGISTRY" <<'PY'
-import json, pathlib, subprocess, sys
-root = pathlib.Path("images")
-tags = dict(line.split() for line in (root/"tags.txt").read_text().splitlines() if line)
-for image in json.loads((root/"inventory.json").read_text()):
-    src = image["source"].rsplit(":", 1)[0] + "@" + image["linux_amd64"]
-    dst = sys.argv[1] + "/" + tags[image["tarball"]]
-    subprocess.run(["docker", "pull", "--platform=linux/amd64", src], check=True)
-    subprocess.run(["docker", "tag", src, dst], check=True)
-    subprocess.run(["docker", "push", dst], check=True)
-PY
-egress=cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-egress:v0.9.1-rc1
-docker pull --platform=linux/amd64 "$egress"
-docker save -o assets/cube-egress.tar "$egress"
+docker login "${REGISTRY%%/*}"
+python3 images/sync.py "$REGISTRY"
+```
+
+## 4　编译并发布应用镜像
+
+```bash
 bash gateway/build.sh
 ```
 
-`gateway/build.sh` 会直接把应用镜像推送到 `REGISTRY`。镜像含网关和 Restic 代理两个入口。计算节点另需 `assets/cube-egress.tar`。
+[网关脚本](gateway/build.sh) 在仓库根目录运行 `npm ci`、类型检查、编译和测试，随后把网关、Restic 代理、生产依赖和同一提交的 SQL 放入镜像。构建成功后推送 `$REGISTRY/aresclaw-gateway:$GATEWAY_TAG`。更新与回退见[网关说明](gateway/README.md)。
 
-- **单节点开发**　执行 `bash template/build.sh`，再按 [安装说明第 3 节](START-HERE.md) 安装控制面。已提供兼容模板时跳过模板构建和注册。
-- **生产多副本**　按 [模板说明](template/README.md) 准备工具镜像、CA 和插件，构建 `--production`，需要只读受管镜像时再构建 `--standard`。按 [生产部署](production/README.md) 安装并验证，避免在生产命名空间执行开发脚本。
+首次自建生产模板时，按[模板说明](template/README.md)准备 `DSH_TOOLS_IMAGE`、内网根 CA 和插件，再执行下列命令。脚本按仓库的 `template/package-lock.json` 安装 DSH。标准版复用同标签的生产镜像。已有兼容模板时可跳过对应的构建和注册。
+
+```bash
+bash template/build.sh --production
+# 使用 standard 业务模板时执行
+bash template/build.sh --standard
+```
+
+## 5　部署与验收
+
+- **生产环境**　按[生产部署](production/README.md)检查真实站点配置，准备 PostgreSQL、Redis Sentinel 和 S3，执行[业务库迁移](sql/README.md)，发布控制面、计算节点、模板及应用。最后执行[验收](acceptance/README.md)。
+- **单节点开发**　使用单独命名空间，`DSH_TOOLS_IMAGE` 留空。按[单节点开发说明](START-HERE.md)构建基础模板并部署。

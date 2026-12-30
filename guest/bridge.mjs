@@ -29,24 +29,15 @@ delete process.env.ARES_DSH_PERMISSION_MODE
 const BRIDGE_HOST = process.env.ARES_BRIDGE_HOST || '0.0.0.0'
 const BRIDGE_PORT = Number(process.env.ARES_BRIDGE_PORT ?? '3080')
 const DSH_PORT_REQ = Number(process.env.ARES_DSH_PORT ?? '3081')
-const WORK_DIR = path.resolve(process.env.ARES_WORK_DIR || '/home/aresclaw/workspace')
-const DSH_HOME = path.resolve(process.env.ARES_DSH_HOME || '/home/aresclaw/.dsh')
+const WORK_DIR = path.resolve(process.env.ARES_WORK_DIR || '/root/workspace')
+const DSH_HOME = path.resolve(process.env.ARES_DSH_HOME || '/root/.dsh')
 const DSH_BIN = process.env.ARES_DSH_BIN || '/opt/dsh/node_modules/.bin/dsh'
 const NODE_BIN = process.env.ARES_NODE_BIN || process.execPath
 const PATCH_PATH = process.env.ARES_PATCH_PATH || '/opt/aresclaw/web.patch.yml'
 const DEFER_START = process.env.ARES_DEFER_START === '1'
-const DROP_UID = process.env.ARES_DROP_UID !== undefined && process.env.ARES_DROP_UID !== ''
-  ? Number(process.env.ARES_DROP_UID)
-  : undefined
-const DROP_GID = process.env.ARES_DROP_GID !== undefined && process.env.ARES_DROP_GID !== ''
-  ? Number(process.env.ARES_DROP_GID)
-  : undefined
 
 fs.mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 })
 fs.mkdirSync(DSH_HOME, { recursive: true, mode: 0o700 })
-maybeChownSync(WORK_DIR)
-maybeChownSync(DSH_HOME)
-maybeChownSync(path.dirname(DSH_HOME))
 
 let dshChild = null
 let dshPort = null
@@ -56,16 +47,6 @@ let dshExiting = false
 let dshLastExitCode = null
 let dshStderrTail = ''
 let lifecycleChain = Promise.resolve()
-
-function maybeChownSync(target) {
-  if (typeof process.getuid === 'function' && process.getuid() === 0 && DROP_UID !== undefined && DROP_GID !== undefined) {
-    try {
-      fs.chownSync(target, DROP_UID, DROP_GID)
-    } catch {
-      // Ignore chown errors on read-only or virtual filesystems.
-    }
-  }
-}
 
 function authorized(req) {
   const provided = req.headers['x-ares-token']
@@ -93,6 +74,7 @@ function withLifecycle(fn) {
 
 function buildDshEnv() {
   const home = path.dirname(DSH_HOME)
+  const user = os.userInfo().username
   const basePath = process.env.PATH || '/usr/local/bin:/usr/bin:/bin'
   const nodeDir = path.dirname(NODE_BIN)
   const pathParts = basePath.split(path.delimiter).filter(Boolean)
@@ -102,6 +84,8 @@ function buildDshEnv() {
   const env = {
     ...process.platform === 'win32' ? { SystemRoot:process.env.SystemRoot, USERPROFILE:home, TEMP:os.tmpdir(),TMP:os.tmpdir() } : {},
     HOME: home,
+    USER: user,
+    LOGNAME: user,
     DSH_HOME,
     PATH: effectivePath,
     LANG: process.env.LANG || 'C.UTF-8',
@@ -154,10 +138,6 @@ function spawnDsh() {
     cwd: WORK_DIR,
     env: buildDshEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
-  }
-  if (typeof process.getuid === 'function' && process.getuid() === 0 && DROP_UID !== undefined && DROP_GID !== undefined) {
-    opts.uid = DROP_UID
-    opts.gid = DROP_GID
   }
 
   const child = spawn(NODE_BIN, args, opts)

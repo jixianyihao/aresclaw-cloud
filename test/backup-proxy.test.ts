@@ -12,7 +12,7 @@ import { promisify } from 'node:util'
 import { S3Client } from '@aws-sdk/client-s3'
 import { decodeJwt, SignJWT } from 'jose'
 import type { Database } from '../src/agent/db.js'
-import { nativeRepository } from '../src/backup-proxy/config.js'
+import { nativeRepository, repositoryPassword } from '../src/backup-proxy/config.js'
 import { dumpSandboxFile, snapshotPath as filePath } from '../src/backup-proxy/dump.js'
 import { createResticProxy } from '../src/backup-proxy/proxy.js'
 import { issueResticRepository, resticSigningKey, type ResticScope } from '../src/backup-proxy/ticket.js'
@@ -306,11 +306,11 @@ test('single-file export binds sandbox, owner, canonical home path and full snap
   const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
     db.prepare(sql).all(...args) as T[]
   const dump = (account: string) =>
-    dumpSandboxFile(rows, account, '/home/aresclaw/workspace/report.md', new PassThrough(), { DUMP_SANDBOX_ID: 'alice' })
-  assert.equal(filePath('/home/aresclaw/.dsh/profiles/p.txt'), '/home/aresclaw/.dsh/profiles/p.txt')
-  assert.equal(filePath('/home/aresclaw/workspace/文件.txt'), '/home/aresclaw/workspace/文件.txt')
-  for (const invalid of ['/home/aresclaw/', '/home/other/.dsh/file', '/home/aresclaw/.ssh/id', '/home/aresclaw/.dsh/../file',
-    '/home/aresclaw/workspace//path', '/home/aresclaw/workspace/a/', '/tmp/file', '/home/aresclaw/workspace/./a']) {
+    dumpSandboxFile(rows, account, '/root/workspace/report.md', new PassThrough(), { DUMP_SANDBOX_ID: 'alice' })
+  assert.equal(filePath('/root/.dsh/profiles/p.txt'), '/root/.dsh/profiles/p.txt')
+  assert.equal(filePath('/root/workspace/文件.txt'), '/root/workspace/文件.txt')
+  for (const invalid of ['/root/', '/home/other/.dsh/file', '/root/.ssh/id', '/root/.dsh/../file',
+    '/root/workspace//path', '/root/workspace/a/', '/tmp/file', '/root/workspace/./a']) {
     assert.throws(() => filePath(invalid))
   }
   await assert.rejects(dump('bob'), /Unauthorized sandbox/)
@@ -318,6 +318,15 @@ test('single-file export binds sandbox, owner, canonical home path and full snap
   await assert.rejects(dump('alice'), /snapshot unavailable/)
   db.prepare("UPDATE sandboxes SET owner_sub = 'bob', last_snapshot_id = ?").run(hash(snapshot))
   await assert.rejects(dump('alice'), /snapshot unavailable/)
+})
+
+test('repository passwords are stable across VM rebuilds and scoped to owner and sandbox', () => {
+  const env = { RESTIC_PASSWORD: 'isolated-test-only' }
+  const password = repositoryPassword('alice', 'sb-1', env)
+  assert.notEqual(password, env.RESTIC_PASSWORD)
+  assert.equal(password, repositoryPassword('alice', 'sb-1', { ...env }))
+  assert.notEqual(password, repositoryPassword('alice', 'sb-2', env))
+  assert.notEqual(password, repositoryPassword('bob', 'sb-1', env))
 })
 
 // Run against an installed CLI offline with ARES_TEST_RESTIC_BIN=/path/to/restic.
@@ -333,30 +342,30 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     target.host = new URL(origin).host
     return promisify(execFile)(binary, ['--no-cache', ...args], {
       cwd, timeout: 20_000, windowsHide: true,
-      env: { RESTIC_REPOSITORY: 'rest:' + target.href, RESTIC_PASSWORD: 'isolated-test-only' },
+      env: { RESTIC_REPOSITORY: 'rest:' + target.href, RESTIC_PASSWORD: repositoryPassword('alice', 'alice', settings) },
     })
+  }
+  const settings = {
+    GC_S3_ACCESS_KEY: 'test-access', GC_S3_SECRET_KEY: 'test-secret', S3_BUCKET: 'bucket',
+    S3_ENDPOINT: endpoint, RESTIC_PASSWORD: 'isolated-test-only',
   }
   await run('init', 'init')
   assert.equal(row().repo_initialized, 1)
-  mkdirSync(join(cwd, 'home/aresclaw/workspace'), { recursive: true })
-  writeFileSync(join(cwd, 'home/aresclaw/workspace/source.txt'), 'persist me')
-  mkdirSync(join(cwd, 'home/aresclaw/.dsh/sessions'), { recursive: true })
-  writeFileSync(join(cwd, 'home/aresclaw/.dsh/sessions/chat'), 'new session')
-  const { stdout } = await run('backup', '--json', 'backup', '--host', 'alice', 'home/aresclaw/workspace', 'home/aresclaw/.dsh')
+  mkdirSync(join(cwd, 'root/workspace'), { recursive: true })
+  writeFileSync(join(cwd, 'root/workspace/source.txt'), 'persist me')
+  mkdirSync(join(cwd, 'root/.dsh/sessions'), { recursive: true })
+  writeFileSync(join(cwd, 'root/.dsh/sessions/chat'), 'new session')
+  const { stdout } = await run('backup', '--json', 'backup', '--host', 'alice', 'root/workspace', 'root/.dsh')
   const summary = JSON.parse(stdout.trim().split('\n').at(-1)!)
   assert.equal((await call('backup', 'POST', 'commit/' + summary.snapshot_id)).status, 200)
   const id = String(row().last_snapshot_id)
   assert.match(id, /^[a-f0-9]{64}$/)
   await run('restore', 'check', '--read-data')
   await run('restore', 'restore', id, '--target', 'recovered')
-  assert.equal(readFileSync(join(cwd, 'recovered/home/aresclaw/workspace/source.txt'), 'utf8'), 'persist me')
+  assert.equal(readFileSync(join(cwd, 'recovered/root/workspace/source.txt'), 'utf8'), 'persist me')
   assert.equal([...objects.keys()].some(path => path.includes('/locks/')), false)
 
   // GC opens the same objects via the native S3 backend, without passing through the REST proxy.
-  const settings = {
-    GC_S3_ACCESS_KEY: 'test-access', GC_S3_SECRET_KEY: 'test-secret', S3_BUCKET: 'bucket',
-    S3_ENDPOINT: endpoint, RESTIC_PASSWORD: 'isolated-test-only',
-  }
   const direct = nativeRepository('GC', 'alice', settings)
   const result = await promisify(execFile)(binary, [
     ...direct.args, '--no-lock',
@@ -374,16 +383,16 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     await dumpSandboxFile(rows, 'alice', path, out, dumpEnv)
     return out.read().toString()
   }
-  assert.equal(await read('/home/aresclaw/workspace/source.txt'), 'persist me')
-  assert.equal(await read('/home/aresclaw/.dsh/sessions/chat'), 'new session')
-  await assert.rejects(read('/home/aresclaw/.dsh/sessions'), /File unavailable/)
+  assert.equal(await read('/root/workspace/source.txt'), 'persist me')
+  assert.equal(await read('/root/.dsh/sessions/chat'), 'new session')
+  await assert.rejects(read('/root/.dsh/sessions'), /File unavailable/)
 
   if (process.getuid?.()) {
     // A non-root Restic really uploads a partial snapshot before reporting unreadable input.
     const snapshots = () => [...objects.keys()].filter(path => path.includes('/snapshots/'))
     const before = snapshots().length
-    writeFileSync(join(cwd, 'home/aresclaw/workspace/unreadable'), 'not backed up', { mode: 0 })
-    await assert.rejects(run('backup', '--json', 'backup', '--host', 'alice', 'home/aresclaw/workspace'), { code: 3 })
+    writeFileSync(join(cwd, 'root/workspace/unreadable'), 'not backed up', { mode: 0 })
+    await assert.rejects(run('backup', '--json', 'backup', '--host', 'alice', 'root/workspace'), { code: 3 })
     assert.equal(snapshots().length, before + 1)
     assert.equal(row().last_snapshot_id, id)
   }

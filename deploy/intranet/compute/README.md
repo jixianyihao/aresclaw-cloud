@@ -1,12 +1,23 @@
 # Linux 计算节点
 
-在独立的 x86_64 Linux 主机上运行 Cubelet、CubeShim、CubeEgress 和 ops-agent。控制面由 K8s 承载。使用 CubeSandbox v0.9.1-rc1 计算节点安装器。请按 [构建说明](../FROM-GIT.md) 准备 `assets/cube-sandbox-one-click-v0.9.1-rc1-amd64.tar.gz` 和 `assets/cube-egress.tar`，完整离线包可直接使用对应归档。
+在独立的 Linux x86_64 主机运行 Cubelet、CubeShim、CubeEgress 和 ops-agent。控制面由 Kubernetes 承载。先按[正式部署入口](../FROM-GIT.md)同步基础镜像，在计算节点检出相同 Git 版本，进入 `deploy/intranet/`。
 
 开发环境按第 1 至 3 节执行。生产双池先看第 4 节，使用每节点独立的 `prod.env`，只有生产命令带 `--pool`。
 
+两种环境共用官方计算节点安装器。从批准的内网镜像源或下列上游地址获取，安装前校验摘要。登录内网镜像仓库时使用计算节点的拉取凭据。
+
+```bash
+set -euo pipefail
+release=cube-sandbox-one-click-v0.9.1-rc1-amd64
+work=$(mktemp -d)
+curl -fL --retry 3 "https://github.com/TencentCloud/CubeSandbox/releases/download/v0.9.1-rc1/$release.tar.gz" -o "$work/compute.tar.gz"
+echo "0cc1202777929b7130ec8fb0bf282d6e0e34774b26c34fdfd2ebb2c055b5b0f5  $work/compute.tar.gz" | sha256sum -c -
+tar -xzf "$work/compute.tar.gz" -C "$work"
+```
+
 ## 1. 核对环境
 
-在包根目录的 `site.env` 中填写下表六项，每行一个 `KEY=value`。每台计算节点的 `COMPUTE_IP` 分别填写，控制面三项端口与 K8s 实际分配值对齐。
+在部署目录的 `site.env` 中填写下表六项，每行一个 `KEY=value`。每台计算节点的 `COMPUTE_IP` 分别填写，控制面三项端口与 K8s 实际分配值对齐。
 
 | 变量 | 含义 |
 | --- | --- |
@@ -22,7 +33,7 @@
 - 通过内网软件源预装 Python 3.9+、Docker Engine（非 Snap）和 Compose、iproute2、iptables、curl、openssl、procps、e2fsprogs、util-linux 等工具。计算节点需要使用本机 Docker。确认内核支持 TPROXY 和 socket match，若以模块提供，需备齐 kmod 和对应内核版本的 xt_TPROXY、xt_socket、nf_tproxy_ipv4 等模块。
 - 仅在受信内网放通上述三个 TCP 入口，特别是 CubeMaster 会分发 CubeEgress CA 材料。反向需允许 K8s 的 CubeMaster 访问计算节点 TCP 9999、CubeProxy 访问 TCP 20000–29999、CubeOps 访问 TCP 8890。按实际 Pod 或节点源网段配置。
 
-从包根目录执行只读检查。此时无需启动 K8s 服务。
+从部署目录执行只读检查。此时无需启动 K8s 服务。
 
 ```bash
 sudo python3 compute/node.py preflight --host-only
@@ -30,25 +41,22 @@ sudo python3 compute/node.py preflight --host-only
 
 ## 2. 准备镜像与配置
 
-K8s 控制面和 MinIO 已就绪后，仍从包根目录执行。每步成功后再继续。若计算机只接收部分材料，带上 `compute/`、已填好的 `site.env` 以及下面两个 `assets/` 文件，保持相对位置。
+K8s 控制面和 MinIO 就绪后，从 `site.env` 指定的内网仓库拉取 CubeEgress。预检和安装使用同一个镜像地址。
 
 ```bash
-sudo docker load -i assets/cube-egress.tar
-sudo python3 compute/node.py preflight
+source ./site.env
+egress="$REGISTRY/cube-egress:v0.9.1-rc1"
+sudo docker pull --platform=linux/amd64 "$egress"
+sudo python3 compute/node.py preflight --image "$egress"
 ```
 
 完整预检会检查本地镜像、CubeMaster 的 `/notify/health`、CubeOps 的 `/health` 和 MinIO 的 `/minio/health/live`，不会拉取镜像或读取服务凭据。还需在节点上线后确认反向连接。
 
 ```bash
-work=$(mktemp -d)
-release=cube-sandbox-one-click-v0.9.1-rc1-amd64
-tar -xzf "assets/$release.tar.gz" -C "$work"
-sudo python3 compute/node.py configure "$work/$release"
+sudo python3 compute/node.py configure "$work/$release" --image "$egress"
 ```
 
 `configure` 核对官方版本和 `env.example`，仅在解压目录新建 `.env`。已有文件会保留，需重新生成时请使用新的解压目录。配置选择 KVM、显式 Master 和 Ops 地址、独立计算角色，关闭 Cubestor 和 JuiceFS。网关在 K8s 内通过 S3 管理归档，计算节点不需要其密钥。安装器提示缺少 `CUBE_S3_*` 时，受影响的是可选的沙盒 S3 卷挂载。
-
-默认检查 `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-egress:v0.9.1-rc1`，名称与包内镜像一致。启动脚本优先用同名本地镜像。如改走私仓，先用本机 Docker 拉取同版本镜像，再给完整预检和配置命令都追加 `--image harbor.example.internal/cube/cube-egress:v0.9.1-rc1`，填入实际仓库地址。
 
 ## 3. 安装与核对
 
@@ -80,15 +88,14 @@ sudo nft -c -f compute-inbound.nft
 
 `firewall` 只生成规则草案。`nft -c` 只校验。请由网络管理员结合现有规则审阅。各 `*_SOURCES` 按目标节点实际看到的源 IP 填写，多个 IPv4 或 CIDR 用逗号分隔。仅 Master 可访问 TCP 9999，仅 Ops 可访问 TCP 8890，仅 Proxy 可访问映射端口 20000–29999。规则在目标地址转换前限制本机入口，放行的来源仍须满足原有防火墙策略。若集群启用 SNAT 或不同角色共用出口，须先通过独立源网段或网关侧策略区分它们。Pod 地址变化后同步更新。上线前在各组件和一个非授权来源分别验证允许与拒绝，核对防火墙计数器，尤其检查是否存在绕开主机过滤的数据路径。
 
-生产预检通过 [chronyc waitsync](https://chrony-project.org/doc/4.6/chronyc.html) 只读检查一次，要求已同步且偏差小于 15 秒。XFS 使用率须低于 80%。完整预检还会验证 S3 的 TLS 连接，匿名访问返回 403 只能说明入口可达，读写权限由控制面另验。生产完整预检依赖 `chronyc`，检查防火墙草案需 `nft`。导入镜像并解压安装包后执行带 `--pool` 的命令，然后按第 3 节安装。
+生产预检通过 [chronyc waitsync](https://chrony-project.org/doc/4.6/chronyc.html) 只读检查一次，要求已同步且偏差小于 15 秒。XFS 使用率须低于 80%。完整预检还会验证 S3 的 TLS 连接，匿名访问返回 403 只能说明入口可达，读写权限由控制面另验。生产完整预检依赖 `chronyc`，检查防火墙草案需 `nft`。准备好上面的官方安装器后执行带 `--pool` 的命令，然后按第 3 节安装。
 
 ```bash
-sudo docker load -i assets/cube-egress.tar
-work=$(mktemp -d)
-release=cube-sandbox-one-click-v0.9.1-rc1-amd64
-tar -xzf "assets/$release.tar.gz" -C "$work"
-sudo python3 compute/node.py preflight --site prod.env --pool "$pool"
-sudo python3 compute/node.py configure "$work/$release" --site prod.env --pool "$pool"
+source ./prod.env
+egress="$REGISTRY/cube-egress:v0.9.1-rc1"
+sudo docker pull --platform=linux/amd64 "$egress"
+sudo python3 compute/node.py preflight --site prod.env --pool "$pool" --image "$egress"
+sudo python3 compute/node.py configure "$work/$release" --site prod.env --pool "$pool" --image "$egress"
 ```
 
 ## 5. 上线前核对配额与池归属
