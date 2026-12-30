@@ -57,6 +57,7 @@ def harden(site, deployment):
         spec["strategy"] = {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}}
         pod["topologySpreadConstraints"] = [{
             "maxSkew": 1, "minDomains": 2, "topologyKey": "kubernetes.io/hostname",
+            "nodeTaintsPolicy": "Honor",
             "whenUnsatisfiable": "DoNotSchedule", "labelSelector": spec["selector"]}]
 
 
@@ -178,10 +179,12 @@ def app(site, name):
         "volumeMounts": mounts, "securityContext": {"capabilities": {"drop": ["ALL"]},
                                                   "readOnlyRootFilesystem": True},
         "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}},
+        # Serve stragglers while the Ingress and private LB remove the terminating endpoint.
+        "lifecycle": {"preStop": {"exec": {"command": ["sleep", "10"]}}},
         "startupProbe": {**probe(health), "failureThreshold": 36},
         "readinessProbe": probe("/_ac/ready" if gateway else health),
         "livenessProbe": {**probe(health), "failureThreshold": 6}}
-    pod = {"nodeSelector": {"kubernetes.io/arch": "amd64"}, "terminationGracePeriodSeconds": 120,
+    pod = {"nodeSelector": {"kubernetes.io/arch": "amd64"}, "terminationGracePeriodSeconds": 130,
            "securityContext": {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000,
                                "fsGroup": 1000, "seccompProfile": {"type": "RuntimeDefault"}},
            "volumes": volumes, "containers": [container]}

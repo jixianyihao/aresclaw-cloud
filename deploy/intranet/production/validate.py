@@ -146,10 +146,15 @@ def runtime(s, expected, current):
                 if name in (GW, RESTIC):
                     revision = template["metadata"].get("annotations", {}).get("aresclaw/config-revision")
                     need(revision == s["configRevision"], "配置版本漂移 " + name)
+                    need(template["spec"].get("terminationGracePeriodSeconds") ==
+                         wanted["template"]["spec"]["terminationGracePeriodSeconds"], "退出宽限时间漂移 " + name)
                 containers = {c["name"]: c for c in template["spec"]["containers"]}
                 for c in wanted["template"]["spec"]["containers"]:
                     running = containers.get(c["name"], {})
                     need(running.get("image") == c["image"], "镜像漂移 " + name)
+                    if name in (GW, RESTIC):
+                        need(running.get("lifecycle", {}).get("preStop") == c["lifecycle"]["preStop"],
+                             "摘流配置漂移 " + name)
                     if name in (GW, RESTIC, redis_ha.NAME):
                         need(running.get("command") == c["command"] and
                              port_bindings(running) == port_bindings(c) and

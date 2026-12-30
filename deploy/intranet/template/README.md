@@ -58,7 +58,7 @@ DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --network=none \
 docker push "$DSH_TOOLS_IMAGE"
 ```
 
-已有工具镜像可从这里开始。生产构建使用同一份 Git 源码中的 `guest/ac-backupd`。
+已有工具镜像可从这里开始。生产构建使用同一份 Git 源码中的 `guest/ac-backupd`。Restic 需支持 `cat config` 在仓库不存在时返回退出码 10（本项目验证版本 0.18.1）。备份程序更新后须重建并发布模板，按[备份服务升级顺序](../backup-proxy/README.md#滚动更新期间的启动与恢复)切换。
 
 ```bash
 bash template/build.sh --production

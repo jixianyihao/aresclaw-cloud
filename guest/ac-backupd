@@ -2,7 +2,7 @@
 """Root-only CubeSandbox helper. One request line on envd stdin, no public listener."""
 import base64
 import json
-from http.client import HTTPSConnection
+from http.client import HTTPSConnection, IncompleteRead
 import os
 import re
 import signal
@@ -110,9 +110,53 @@ def restic(config, args, deadline):
     # Never relay output or errors containing a repo URL, a file name or a token.
     return subprocess.run(
         ["restic", "--cache-dir", str(CACHE), "--json", *args], cwd="/", env=env,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if config.get("action") in ("init", "restore") else subprocess.DEVNULL,
         check=True, timeout=remaining(deadline),
     ).stdout
+
+
+def temporary_restic_failure(error):
+    # Restic sometimes reports several requests. A permanent rejection takes precedence.
+    detail = error.stderr or b""
+    if error.returncode != 1 or re.search(rb"\b(?:401|403|409)\b|x509:|certificate verify failed", detail, re.I):
+        return False
+    return bool(re.search(
+        rb"connection (?:reset|refused)|broken pipe|unexpected EOF|: EOF|i/o timeout|"
+        rb"TLS handshake timeout|\b50[234] (?:Bad Gateway|Service Unavailable|Gateway Timeout)",
+        detail, re.I,
+    ))
+
+
+def retry_startup(config, deadline, run):
+    # Keep a single budget, lease and ticket. Never replay a snapshot or the VM startup.
+    for delay in (1, 3, None):
+        try:
+            return run()
+        except (ConnectionError, TimeoutError, IncompleteRead, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and not temporary_restic_failure(exc):
+                raise
+            if not delay or deadline - time.monotonic() <= delay:
+                raise
+        time.sleep(delay)
+        remaining(deadline)
+        check(config["expires"] > time.time())
+        if config["action"] != "start":
+            current = state()
+            check(current.get("epoch") == config["epoch"] and not current.get("stopped")
+                  and not current.get("repository"))
+
+
+def initialize(config, deadline):
+    # A previous init may have written both objects but lost the commit response.
+    try:
+        restic(config, ["--no-lock", "cat", "config"], deadline)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 10:  # Restic's repository-not-found status
+            raise
+        restic(config, ["init"], deadline)
+        return
+    recovery_point(config, deadline, confirm_init=True)
 
 
 def excluded(config):
@@ -134,14 +178,24 @@ def restore(config, deadline):
     check(not any(WORK.iterdir()))
     # Standard images already contain a prebuilt profile and empty data directories.
     # Stage the entire restore away from those directories before exposing any files.
-    with tempfile.TemporaryDirectory(dir="/", prefix=".ac-restore-") as tmp:
+    def download():
+        stage = tempfile.TemporaryDirectory(dir="/", prefix=".ac-restore-")
         try:
-            restic(config, ["restore", snapshot, "--target", tmp, "--include", str(WORK),
+            restic(config, ["restore", snapshot, "--target", stage.name, "--include", str(WORK),
                             "--include", str(DSH)], deadline)
-        except subprocess.CalledProcessError:
-            # Distinguish a failed command from preflight and staging errors without exposing credentials.
-            print('{"ok":false,"stage":"restic-restore"}')
-            sys.exit(1)
+            return stage
+        except BaseException:
+            stage.cleanup()
+            raise
+
+    try:
+        stage = retry_startup(config, deadline, download)
+    except subprocess.CalledProcessError:
+        # Only a confirmed Restic failure counts as restore-failed.
+        print('{"ok":false,"stage":"restic-restore"}')
+        sys.exit(1)
+    # Validation and installation run exactly once, outside the retry loop.
+    with stage as tmp:
         workspace = Path(tmp) / WORK.relative_to("/")
         home = Path(tmp) / DSH.relative_to("/")
         for directory in (workspace, home):
@@ -209,7 +263,7 @@ def check_backup_mounts():
             check(not line.split(b" ", 5)[4].startswith(prefixes))
 
 
-def recovery_point(config, deadline, snapshot=None, previous="", skipped_large=0):
+def recovery_point(config, deadline, snapshot=None, previous="", skipped_large=0, *, confirm_init=False):
     repo = urlsplit(config["repository"][5:])
     auth = base64.b64encode(f"{repo.username}:{repo.password}".encode()).decode()
     headers = {"Authorization": "Basic " + auth}
@@ -220,8 +274,10 @@ def recovery_point(config, deadline, snapshot=None, previous="", skipped_large=0
         headers["X-Skipped-Large-Files"] = str(max(0, int(skipped_large)))
     conn = HTTPSConnection(repo.hostname, repo.port, timeout=remaining(deadline))
     try:
-        conn.request("POST" if snapshot else "GET", path, headers=headers)
+        conn.request("POST" if snapshot or confirm_init else "GET", path, headers=headers)
         response = conn.getresponse()
+        if response.status in (502, 503, 504):
+            raise ConnectionError()
         check(response.status == 200)
         value = response.read(65).decode("ascii")
         check(not value or SNAPSHOT.fullmatch(value))
@@ -355,7 +411,8 @@ def control(request):
     deadline = time.monotonic() + 280
     if action == "start":
         # Probe the proxy before publishing credentials, without holding the control lock.
-        recovery_point(request, time.monotonic() + 10)
+        probe_deadline = time.monotonic() + 10
+        retry_startup(request, probe_deadline, lambda: recovery_point(request, probe_deadline))
     with lock("control.lock", deadline):
         current = state()
         check(int(epoch) >= int(current.get("epoch", "-1")))
@@ -389,14 +446,22 @@ def control(request):
             return {}
     with lock("job.lock", deadline):
         current = state()
-        check(current.get("epoch") == epoch)
+        check(current.get("epoch") == epoch and not current.get("stopped"))
         if action == "snapshot":
-            check(not current.get("stopped"))
             return backup(request, deadline, True)
+        check(not current.get("repository"))
         if action == "restore":
+            restored = [request["snapshotId"], excluded(request)]
+            if "restored" in current:
+                check(current["restored"] == restored)
+                return {}
             restore(request, deadline)
+            # An identical retry before DSH starts must not install the files twice.
+            with lock("control.lock", deadline):
+                check(state() == current)
+                save(dict(current, restored=restored))
         else:
-            restic(request, ["init"], deadline)
+            retry_startup(request, deadline, lambda: initialize(request, deadline))
         return {}
 
 

@@ -200,6 +200,26 @@ test('named sandbox Restic tickets target only that sandbox and reject unknown c
   })).status, 401)
 })
 
+test('init confirmation repairs a lost publication once and fences old leases', async t => {
+  const { call, db, objects, row, faults } = await fixture(t)
+  assert.equal((await call('init', 'POST', keyPath, key)).status, 200)
+  assert.equal((await call('init', 'POST', '?create=true')).status, 409)
+  assert.equal((await call('init', 'POST', 'commit')).status, 409)
+  faults.afterPut = () => { faults.head = 503 }
+  assert.equal((await call('init', 'POST', 'config', config)).status, 502)
+  assert.equal(row().repo_initialized, 0)
+  faults.head = 0
+  assert.equal((await call('init', 'POST', 'commit')).status, 200)
+  assert.equal(row().repo_initialized, 1)
+  db.exec("UPDATE sandboxes SET updated_at = 'unchanged'")
+  assert.equal((await call('init', 'POST', 'commit')).status, 200)
+  assert.equal(row().updated_at, 'unchanged')
+  assert.equal((await call('restore', 'POST', 'commit')).status, 403)
+  db.exec("UPDATE sandboxes SET lease_epoch = '8'")
+  assert.equal((await call('init', 'POST', 'commit')).status, 409)
+  assert.equal(objects.size, 2)
+})
+
 for (const first of ['keys', 'config']) {
   test(`init with ${first} first publishes only a complete repository`, async t => {
     const { call, row, faults } = await fixture(t)
@@ -349,7 +369,12 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     GC_S3_ACCESS_KEY: 'test-access', GC_S3_SECRET_KEY: 'test-secret', S3_BUCKET: 'bucket',
     S3_ENDPOINT: endpoint, RESTIC_PASSWORD: 'isolated-test-only',
   }
+  await assert.rejects(run('init', '--no-lock', 'cat', 'config'), { code: 10 })
   await run('init', 'init')
+  assert.equal(row().repo_initialized, 1)
+  db.exec('UPDATE sandboxes SET repo_initialized = FALSE')
+  await run('init', '--no-lock', 'cat', 'config')
+  assert.equal((await call('init', 'POST', 'commit')).status, 200)
   assert.equal(row().repo_initialized, 1)
   mkdirSync(join(cwd, 'root/workspace'), { recursive: true })
   writeFileSync(join(cwd, 'root/workspace/source.txt'), 'persist me')

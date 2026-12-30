@@ -78,7 +78,7 @@ async function publish(
       [sandboxId, account, epoch, snapshot],
     )
     if (confirmed.rows.length) return
-  }
+  } else if (await checkLease(db, { account, sandboxId, epoch, scope: 'init' })) return
   throw new RestError(409)
 }
 
@@ -132,6 +132,13 @@ async function hasConfig({ s3, bucket }: ProxyOptions, root: string, signal: Abo
     if (upstreamStatus(error) === 404) return false
     throw error
   }
+}
+
+async function hasKey(options: ProxyOptions, root: string, signal: AbortSignal) {
+  for await (const key of listing(options, root, 'keys', signal)) {
+    if (key.size > 0) return true
+  }
+  return false
 }
 
 async function read(
@@ -220,6 +227,15 @@ async function handle(
   const path = req.url.slice(sandboxId.length + 2)
   const initialized = await checkLease(options.database, ticket)
   const root = sandboxPrefix(options.prefix, account, sandboxId)
+  // Recovery after a lost init acknowledgement. The guest has opened the repository
+  // with its own password. Only confirm the existing objects, never replace them.
+  if (path === 'commit' && req.method === 'POST' && scope === 'init') {
+    if (!initialized) {
+      if (!await hasConfig(options, root, signal) || !await hasKey(options, root, signal)) throw new RestError(409)
+      await publish(options.database, ticket)
+    }
+    return res.end()
+  }
   // Restic may upload a partial snapshot before exiting with status 3. Only the
   // supervising helper knows whether backup succeeded.
   if (path === 'commit' && req.method === 'GET' && scope === 'backup') {
@@ -247,7 +263,7 @@ async function handle(
   }
   if (path === '?create=true' && req.method === 'POST') {
     if (scope !== 'init') throw new RestError(403)
-    if (initialized || await hasConfig(options, root, signal)) throw new RestError(409)
+    if (initialized || await hasConfig(options, root, signal) || await hasKey(options, root, signal)) throw new RestError(409)
     return res.end()
   }
 
@@ -279,11 +295,8 @@ async function handle(
   await upload(options, ticket, key, id, req, abort)
   if (kind === 'snapshots') await checkLease(options.database, ticket)
   // restic versions differ in whether config or keys are uploaded first.
-  if (initFile && await hasConfig(options, root, signal)) {
-    for await (const _ of listing(options, root, 'keys', signal)) {
-      await publish(options.database, ticket)
-      break
-    }
+  if (initFile && await hasConfig(options, root, signal) && await hasKey(options, root, signal)) {
+    await publish(options.database, ticket)
   }
   res.end()
 }

@@ -116,9 +116,14 @@ export class SandboxRun {
     const { sandboxId, leaseEpoch, repoInitialized, sessionPersist } = this.row
     const backup = this.requireBackup()
     if (!repoInitialized) {
-      await backup.init(handle, leaseEpoch)
+      // The proxy can commit before envd loses its reply. Never repeat the guest command here.
+      let initError: unknown
+      try { await backup.init(handle, leaseEpoch) } catch (error) { initError = error }
       const current = await this.store.get(sandboxId)
-      if (!current?.repoInitialized || current.leaseEpoch !== leaseEpoch) throw Error('sandbox-init-unconfirmed')
+      if (!current?.repoInitialized || !current.backupEnabled ||
+          current.ownerSub !== this.row.ownerSub || current.leaseEpoch !== leaseEpoch) {
+        throw initError ?? Error('sandbox-init-unconfirmed')
+      }
       this.row = current
     }
     await backup.start(handle, leaseEpoch, sessionPersist, this.profilePersist)

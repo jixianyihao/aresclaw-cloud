@@ -105,6 +105,18 @@ class Production(unittest.TestCase):
         self.assertNotIn("CUBE_BATCH_TEMPLATE", gateway)
         self.assertEqual(self.proxy[0]["spec"]["loadBalancerSourceRanges"], self.site["computeCidrs"])
 
+    def test_app_drain_preserves_shutdown_budget(self):
+        for name, deployment in index(self.gateway + self.proxy, "Deployment").items():
+            spec = deployment["spec"]
+            pod = spec["template"]["spec"]
+            self.assertEqual(spec["strategy"]["rollingUpdate"], {"maxUnavailable": 0, "maxSurge": 1})
+            spread, = pod["topologySpreadConstraints"]
+            self.assertEqual(spread["nodeTaintsPolicy"], "Honor")
+            self.assertEqual(spread["whenUnsatisfiable"], "DoNotSchedule")
+            command = pod["containers"][0]["lifecycle"]["preStop"]["exec"]["command"]
+            self.assertEqual(command, ["sleep", "10"])
+            self.assertGreaterEqual(pod["terminationGracePeriodSeconds"] - int(command[1]), 120, name)
+
     def test_browser_transfers(self):
         def values(site, name):
             container = app(site, name)[1]["spec"]["template"]["spec"]["containers"][0]
@@ -192,6 +204,9 @@ class Production(unittest.TestCase):
             (services[RESTIC]["spec"]["ports"][0], {"port": 80}),
             (services[RESTIC]["spec"], {"externalTrafficPolicy": "Cluster"}),
             (gateway, {"command": ["node", "dist/backup-proxy/index.js"]}),
+            (gateway, {"lifecycle": {}}),
+            (proxy["spec"]["containers"][1], {"lifecycle": {}}),
+            (proxy["spec"], {"terminationGracePeriodSeconds": 30}),
             (gateway["ports"][0], {"containerPort": 9999}),
             (env["ARES_BUSINESS_TEMPLATE_CODE"], {"value": "unknown"}),
             (env["ARES_S3_CHECKSUMS"], {"value": "0"}),

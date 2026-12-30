@@ -220,16 +220,53 @@ with tempfile.TemporaryDirectory() as tmp:
         conn = https.return_value
         conn.getresponse.return_value.status = 200
         conn.getresponse.return_value.read.return_value = b""
+        import subprocess
+        missing = subprocess.CalledProcessError(10, "restic")
+        cli.side_effect = [missing, Mock(stdout=b"")]
         control(request("init"))
         cmd = cli.call_args.args[0]
         assert "init" in cmd and "fake-password" not in str(cmd) and "proxy.test" not in str(cmd)
         env = cli.call_args.kwargs["env"]
         assert env["RESTIC_PASSWORD"] == "fake-password" and "AWS_ACCESS_KEY_ID" not in env
         rejects(lambda: control(dict(request("restore"), snapshotId="latest")))
-        assert cli.call_count == 1
-        import subprocess
+        assert cli.call_count == 2
+        transient = subprocess.CalledProcessError(1, "restic", stderr=b"connection reset by peer")
+        for status in (b"502 Bad Gateway", b"503 Service Unavailable", b"504 Gateway Timeout"):
+            assert g["temporary_restic_failure"](subprocess.CalledProcessError(1, "restic", stderr=status))
+        for failure in (b"401 Unauthorized", b"403 Forbidden", b"409 Conflict", b"x509: expired certificate"):
+            mixed = b"503 Service Unavailable\n" + failure
+            assert not g["temporary_restic_failure"](subprocess.CalledProcessError(1, "restic", stderr=mixed))
+        with patch("time.sleep") as sleep:
+            run = Mock(side_effect=transient)
+            try:
+                g["retry_startup"](request("init"), time.monotonic() + 0.1, run)
+                raise AssertionError("timeout ignored")
+            except subprocess.CalledProcessError:
+                run.assert_called_once()
+                sleep.assert_not_called()
+            cli.side_effect = [missing, transient, Mock(stdout=b"{}")]
+            control(request("init"))
+            sleep.assert_called_once_with(1)
+            assert cli.call_args.args[0][-2:] == ["cat", "config"]
+            assert conn.request.call_args.args[:2] == ("POST", "/alice/commit")
+            cli.side_effect = subprocess.CalledProcessError(12, "restic")
+            try:
+                control(request("init"))
+                raise AssertionError("wrong password accepted")
+            except subprocess.CalledProcessError as error:
+                assert error.returncode == 12 and sleep.call_count == 1
+            cli.side_effect = transient
+            try:
+                control(request("init"))
+                raise AssertionError("retry budget ignored")
+            except subprocess.CalledProcessError:
+                assert [call.args[0] for call in sleep.call_args_list] == [1, 1, 3]
+            sleep.side_effect = lambda _: g["save"]({"epoch": "5"})
+            rejects(lambda: control(request("init")))
+            g["save"]({"epoch": "4"})
         cli.side_effect = subprocess.CalledProcessError(1, "restic")
-        with patch("tempfile.TemporaryDirectory", return_value=nullcontext(tmp)), patch("builtins.print") as out:
+        stage = tempfile.TemporaryDirectory
+        with patch("tempfile.TemporaryDirectory", side_effect=lambda **kw: stage(dir=tmp)), patch("builtins.print") as out:
             try:
                 control(dict(request("restore"), snapshotId=snapshot))
                 raise AssertionError("failed restore accepted")
@@ -243,7 +280,11 @@ with tempfile.TemporaryDirectory() as tmp:
         rejects(lambda: control(request("start")))
         assert not g["state"]().get("repository")
         conn.getresponse.return_value.status = 200
-        assert control(dict(request("start"), profilePersist=False, allowSkillInstall=False)) == {"commitVersion": 1}
+        with patch("time.sleep") as sleep:
+            conn.getresponse.side_effect = [Mock(status=503), conn.getresponse.return_value]
+            assert control(dict(request("start"), profilePersist=False, allowSkillInstall=False)) == {"commitVersion": 1}
+            sleep.assert_called_once_with(1)
+            conn.getresponse.side_effect = None
         with patch.dict(g, recovery_point=Mock(side_effect=TimeoutError)):
             rejects(lambda: g["background"](time.monotonic() + 2))
         assert not (root / "unconfirmed").exists()
@@ -331,7 +372,7 @@ if os.name == "posix":
             (target / "settings.json").write_text("dark")
             if config.get("link"):
                 (target / "storages").symlink_to(root, target_is_directory=True)
-        g.update(WORK=work, DSH=home, restic=populate)
+        g.update(RUN=root, WORK=work, DSH=home, restic=populate)
         request_restore = dict(profilePersist=False, sessionPersist=True, snapshotId=snapshot)
         stage = tempfile.TemporaryDirectory
         with patch("tempfile.TemporaryDirectory", side_effect=lambda **kw: stage(dir=tmp)):
@@ -339,7 +380,26 @@ if os.name == "posix":
             (work / "existing").touch()
             rejects(lambda: g["restore"](request_restore, 0))
             (work / "existing").unlink()
-            g["restore"](request_restore, 0)
+            stages = []
+            def interrupted(config, args, deadline):
+                target = Path(args[args.index("--target") + 1])
+                assert args[1] == snapshot
+                stages.append(target)
+                if len(stages) == 1:
+                    (target / "partial").touch()
+                    raise transient
+                assert not stages[0].exists() and not list(target.iterdir())
+                populate(config, args, deadline)
+            retry = dict(request("restore"), **request_restore)
+            with patch.dict(g, restic=interrupted), patch("time.sleep") as sleep:
+                control(retry)
+                sleep.assert_called_once_with(1)
+                assert len(stages) == 2 and all(not p.exists() for p in stages)
+                (work / "changed").touch()
+                control(retry)
+                rejects(lambda: control(dict(retry, snapshotId="b"*64)))
+                rejects(lambda: control(dict(retry, sessionPersist=False)))
+                assert (work / "changed").exists() and len(stages) == 2
         assert managed.read_text() == "template" and list(managed.parent.iterdir()) == [managed]
         managed.parent.chmod(0o700)
         assert (home / "settings.json").read_text() == "dark"

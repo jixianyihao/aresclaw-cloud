@@ -27,7 +27,7 @@ python3 production/deploy.py cors --site "$site" > "$HOME/ares-archives-cors.jso
 
 ## 二、上线前准备
 
-- 建议 K8s 1.30+，需要支持 `topologySpreadConstraints.minDomains`、`policy/v1` PDB、NetworkPolicy 和 IPv4。准备至少两台可调度的 amd64 控制面节点，标签 `cube.tencent.com/cube-control=true`。应用同样需要至少两台可用的 amd64 节点及滚动更新余量。TemplateCenter 每副本默认用 50 GiB 临时 PVC，须有默认 StorageClass，升级时留出第三份空间。构建走非特权 layer-stream。
+- 建议 K8s 1.30+，需要支持 `topologySpreadConstraints.minDomains` 和 `nodeTaintsPolicy: Honor`、`policy/v1` PDB、NetworkPolicy 和 IPv4。准备至少两台可调度的 amd64 控制面节点，标签 `cube.tencent.com/cube-control=true`。应用同样需要至少两台可用的 amd64 节点及滚动更新余量。计算副本分布时排除 Pod 无法容忍其污点的节点，避免新增副本一直等待调度。TemplateCenter 每副本默认用 50 GiB 临时 PVC，须有默认 StorageClass，升级时留出第三份空间。构建走非特权 layer-stream。
 - 预建专属命名空间和内网拉取 Secret。只授予发布者该空间内所需权限，包括读取指定 Secret 和管理 Helm release、执行升级 hook 所需的 Role、RoleBinding 和 Job。限制 Pod 创建、标签修改及端口转发权限。启用 Secret 静态加密和审计脱敏。预先核对集群不存在额外放行策略，NetworkPolicy 多条规则会合并。
 - 预先指定平台支持的私有 `lbClass` 和 `lbAnnotations`。要求 LB 直达 Pod、保留客户端源 IP、执行 `loadBalancerSourceRanges`，并支持 `externalTrafficPolicy=Local` 和关闭业务 NodePort。某些平台仍会分配 healthCheckNodePort，须在安全组仅允许健康检查源。内网类和注解取决于具体厂商，脚本无法证明 LB 是否私有。上线前从 LB 控制台及被拒绝来源双向核实。更换 LB 类需要独立迁移 Service。
 - `computeCidrs` 填独立计算节点经 SNAT 后的真实源地址，`podCidrs` 填集群 Pod 地址，使用互不重叠的 RFC1918 网段。Master 8089 和 Ops 3010 的 LB 仅放行两类地址，Pod 入口进一步限制到计算节点和 Cube 控制面。计算节点防火墙仅向 Master 放行 9999、Ops 放行 8890、Proxy 放行 20000–29999。必须按真实路由和源地址核对。若计算节点 SNAT 统一为集群节点 IP，需先解决网络隔离，不能把全内网加入白名单。
@@ -131,6 +131,8 @@ python3 production/deploy.py status --site "$site"
 ```
 
 `apps` 先发布独立代理两副本，再发布网关三副本，等待就绪后应用 Ingress。代理 443 转 HTTPS 8443，只接收计算节点源地址。网关不挂共享 RWO 卷，Pod 本地目录为临时空间。
+
+网关和代理进入终止状态时，`preStop` 等待 10 秒，进程仍能处理 Ingress 或私有 LB 尚未摘除的流量。随后 Kubernetes 发送 SIGTERM。总宽限期 130 秒包含这 10 秒，网关会通知 WebSocket 客户端重连（1012），代理等待在途请求完成。`status` 核对两个应用的摘流配置。首次启用时旧 Pod 尚无此钩子，需在下一轮更新验证效果。发布前实测入口摘除时间，超过 10 秒时应结合平台的连接排空配置调整，不能仅凭 Pod 就绪判断流量已切换。
 
 需要定期清理备份时单独部署 [GC CronJob](../backup-proxy/gc-cronjob.yaml)。按现场填写镜像、S3 和 CA，准备独立的 `ac-restic-gc` Secret，含 `database-url`、`access-key`、`secret-key`，复用 `ac-restic-repository` 的备份主密钥。默认仅预览。确认保留策略和恢复演练后再启用清理。
 

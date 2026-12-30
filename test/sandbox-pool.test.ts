@@ -1276,6 +1276,20 @@ it('rolls back termination if closing the run fails and lets a peer recover the 
   await peer.wake(user, undefined, other.sandboxId)
 })
 
+it('continues after losing an init reply only when the same lease committed', async t => {
+  const { pool, sandboxes, guestBackup, events } = await fixture(t)
+  const init = t.mock.method(guestBackup, 'init', async () => { throw Error('lost init reply') })
+  await assert.rejects(pool.wake(user), /lost init reply/)
+  assert.ok(!events.includes('start'))
+  init.mock.mockImplementation(async (_handle, epoch) => {
+    await sandboxes.update(user, Number(epoch), { repoInitialized: true })
+    throw Error('lost init reply')
+  })
+  await pool.wake(user)
+  assert.equal(init.mock.callCount(), 2)
+  assert.equal(events.filter(event => event === 'start').length, 1)
+})
+
 it('keeps failed restores charged until a peer confirms VM deletion', async t => {
   const { pool, makePool, db, runtime, guestBackup, state, activeRuns, sandboxes } = await fixture(t)
   await pool.wake(user)
