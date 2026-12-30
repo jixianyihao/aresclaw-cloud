@@ -5,7 +5,7 @@ umask 077
 export ARES_BRIDGE_HOST="${ARES_BRIDGE_HOST:-0.0.0.0}"
 export ARES_BRIDGE_PORT="${ARES_BRIDGE_PORT:-3080}"
 export ARES_DSH_PORT="${ARES_DSH_PORT:-3081}"
-export ARES_WORK_DIR="${ARES_WORK_DIR:-/workspace/project}"
+export ARES_WORK_DIR="${ARES_WORK_DIR:-/home/aresclaw/workspace}"
 export ARES_DSH_HOME="${ARES_DSH_HOME:-/home/aresclaw/.dsh}"
 export ARES_DSH_BIN="${ARES_DSH_BIN:-/opt/dsh/node_modules/.bin/dsh}"
 export ARES_NODE_BIN="${ARES_NODE_BIN:-$(command -v node)}"

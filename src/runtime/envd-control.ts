@@ -5,9 +5,10 @@ export const DSH_PORT = 3081
 export const GUEST_USER = 'aresclaw'
 const HOME = `/home/${GUEST_USER}`
 export const DSH_HOME = `${HOME}/.dsh`
+export const WORK_DIR = `${HOME}/workspace`
 const NODE = '/opt/node/bin/node'
 const DSH = '/opt/dsh/node_modules/.bin/dsh'
-const guest = { user: GUEST_USER, cwd: '/workspace/project' } as const
+const guest = { user: GUEST_USER, cwd: WORK_DIR } as const
 const cleanEnv = `/usr/bin/setpriv --no-new-privs /usr/bin/env -i HOME=${HOME} USER=${GUEST_USER} LOGNAME=${GUEST_USER} PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8`
 
 function prepareAgentSkills(handle: SandboxHandle) {

@@ -6,7 +6,7 @@ import http from 'node:http'
 import assert from 'node:assert/strict'
 import { Sandbox } from 'e2b'
 import { AccountSandboxPool } from '../../dist/runtime/pool.js'
-import { DSH_HOME, EnvdControl, GUEST_USER } from '../../dist/runtime/envd-control.js'
+import { DSH_HOME, EnvdControl, GUEST_USER, WORK_DIR } from '../../dist/runtime/envd-control.js'
 import { S3Storage } from '../../dist/storage/s3.js'
 import { dshRpc } from '../../dist/proxy/dsh-client.js'
 const apiKey = read('/run/cube-api-key/key', 'utf8').trim()
@@ -31,7 +31,7 @@ const live = new Set()
 const short = (s) => createHash('sha256').update(s).digest('hex').slice(0, 10)
 const api = async (path) =>
   fetch(apiUrl + path, { headers: { 'X-API-Key': apiKey }, signal: AbortSignal.timeout(12000) })
-const guest = { user: GUEST_USER, cwd: '/workspace/project', timeoutMs: 15000 }
+const guest = { user: GUEST_USER, cwd: WORK_DIR, timeoutMs: 15000 }
 // The PoC uses ClusterIP and header routing. No wildcard DNS or credentials in the browser.
 // This harness handles only synthetic data on a dedicated test release.
 const runtime = {
@@ -229,7 +229,7 @@ try {
   await turn(sessionId, 'Use bash to write ' + marker + ' to report.txt and read it.')
   const checkFile = async () =>
     assert.equal(
-      (await active.handle.box.files.read('/workspace/project/report.txt', { user: guest.user })).trim(),
+      (await active.handle.box.files.read(`${guest.cwd}/report.txt`, { user: guest.user })).trim(),
       marker,
     )
   await checkFile()

@@ -56,7 +56,7 @@ it('reports DB readiness in /_ac/ready and exposes minimal Prometheus /_ac/metri
     async create(user) {
       return {
         id: 'local-1', user, provider: 'local', serviceUrl: 'http://127.0.0.1:9', serviceToken: 'tok',
-        workDir: '/workspace/project', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now(),
+        workDir: '/home/aresclaw/workspace', dshHome: '/dsh', createdAt: Date.now(), renewedAt: Date.now(),
       }
     },
     control: {

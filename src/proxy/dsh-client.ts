@@ -99,15 +99,18 @@ export async function ensureWorkspaceBound(
   dshCookie: string,
   title = '我的云空间',
 ): Promise<string> {
-  const created = await dshRpc<{ workspace: { workspaceId?: string; id?: string; title?: string } }>(
+  const { created, workspace } = await dshRpc<{
+    created: boolean
+    workspace: { workspaceId?: string; id?: string; title?: string }
+  }>(
     handle,
     dshCookie,
     'workspace/create',
     { request: { path: handle.workDir } },
   )
-  const workspaceId = created.workspace.workspaceId ?? created.workspace.id
+  const workspaceId = workspace.workspaceId ?? workspace.id
   if (!workspaceId) throw new Error('DSH did not return a workspace ID')
-  if (created.workspace.title !== title && (created.workspace.title === 'work' || created.workspace.title === 'project')) {
+  if (created && workspace.title !== title) {
     await dshRpc(handle, dshCookie, 'workspace/rename', {
       request: { workspaceId, title },
     }).catch(() => {})

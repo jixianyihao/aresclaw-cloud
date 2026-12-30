@@ -14,7 +14,7 @@ const key = {
 const resolveKey = async () => key
 const handle: SandboxHandle = {
   id: 'vm', user: key.ownerSub, provider: 'cubesandbox', serviceUrl: 'http://ac-cube-proxy',
-  serviceToken: 'traffic', cubeSandboxId: 'vm', workDir: '/workspace/project',
+  serviceToken: 'traffic', cubeSandboxId: 'vm', workDir: '/home/aresclaw/workspace',
   dshHome: '/home/aresclaw/.dsh', createdAt: 1, renewedAt: 1,
 }
 
@@ -157,7 +157,7 @@ from unittest.mock import Mock, patch
 
 g = runpy.run_path("guest/ac-backupd")["control"].__globals__
 assert g["DSH"] == Path("/home/aresclaw/.dsh")
-assert g["LEGACY_DSH"] == Path("/home/user/.dsh-cloud")
+assert g["WORK"] == Path("/home/aresclaw/workspace")
 control = g["control"]
 snapshot = "d" * 64
 claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 900}).encode()).decode().rstrip("=")
@@ -174,7 +174,7 @@ def rejects(fn):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
-    work, home = root / "project", root / ".dsh"
+    work, home = root / "workspace", root / ".dsh"
     work.mkdir()
     home.mkdir()
     g.update(RUN=root, DSH=home, WORK=work, CACHE=root / "cache", EXCLUDES=root / "exclude",
@@ -266,6 +266,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result == {"snapshotId": snapshot, "skippedLargeFiles": 1}
         cmd = cli.call_args.args[0]
         assert "--one-file-system" not in cmd  # Cube overlayfs reports different st_dev for files.
+        assert cmd[-2:] == [str(work), str(home)]
         assert "--exclude-larger-than" not in cmd and "--host" in cmd
         assert cmd.count("--exclude-file") == 2
         assert str(home / "sessions") in cmd and str(home / ".credentials.yaml") in cmd
@@ -297,7 +298,7 @@ with tempfile.TemporaryDirectory() as tmp:
 if os.name == "posix":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        work, home = root / "project", root / ".dsh"
+        work, home = root / "workspace", root / ".dsh"
         home.mkdir()
         work.mkdir()
         for name in ("sessions", "attachments", "profiles"):
@@ -308,8 +309,7 @@ if os.name == "posix":
         def populate(config, args, deadline):
             stage = Path(args[args.index("--target") + 1])
             target = stage / home.relative_to("/")
-            if config.get("both"):
-                target.with_name(".dsh-cloud").mkdir(parents=True)
+            assert args[args.index("--include"):] == ["--include", str(work), "--include", str(home)]
             (stage / work.relative_to("/")).mkdir(parents=True)
             for name in ("sessions", "attachments", "profiles", "skills", "agent-skills"):
                 (target / name).mkdir(parents=True)
@@ -317,12 +317,11 @@ if os.name == "posix":
             (target / "settings.json").write_text("dark")
             if config.get("link"):
                 (target / "storages").symlink_to(root, target_is_directory=True)
-        g.update(WORK=work, DSH=home, LEGACY_DSH=root / ".dsh-cloud", restic=populate)
+        g.update(WORK=work, DSH=home, restic=populate)
         request_restore = dict(profilePersist=False, sessionPersist=True, snapshotId=snapshot)
         stage = tempfile.TemporaryDirectory
         with patch("tempfile.TemporaryDirectory", side_effect=lambda **kw: stage(dir=tmp)):
             rejects(lambda: g["restore"](dict(request_restore, link=True), 0))
-            rejects(lambda: g["restore"](dict(request_restore, both=True), 0))
             (work / "existing").touch()
             rejects(lambda: g["restore"](request_restore, 0))
             (work / "existing").unlink()
@@ -342,7 +341,7 @@ if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
     assert binary.name == "restic"
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        work, home = root / "project", root / ".dsh"
+        work, home = root / "workspace", root / ".dsh"
         work.mkdir()
         (work / "code.txt").write_text("before")
         (work / "node_modules").mkdir()
@@ -370,14 +369,6 @@ if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
         config = dict(repository=str(root / "repo"), password="offline-test", sessionPersist=False)
         deadline = time.monotonic() + 50
         g["restic"](config, ["init"], deadline)
-        # An older snapshot must restore into the native home without copying credentials.
-        legacy = root / "user/.dsh-cloud"
-        g["LEGACY_DSH"] = legacy
-        legacy.mkdir(parents=True)
-        (legacy / "old.txt").write_text("legacy")
-        (legacy / ".credentials.yaml").write_text("private")
-        old = g["restic"](config, ["backup", str(work), str(legacy)], deadline)
-        old_id = json.loads(old.splitlines()[-1])["snapshot_id"]
         result = g["backup"](config, deadline, True)
         assert result["skippedLargeFiles"] == 1
         (work / "code.txt").write_text("after")
@@ -388,14 +379,6 @@ if os.name == "posix" and os.environ.get("ARES_TEST_RESTIC_BIN"):
         home.mkdir()
         stage = tempfile.TemporaryDirectory
         with patch("tempfile.TemporaryDirectory", side_effect=lambda **kw: stage(dir=tmp)):
-            legacy.rename(root / "original-legacy")
-            g["restore"](dict(config, snapshotId=old_id), deadline)
-            assert (home / "old.txt").read_text() == "legacy" and not legacy.exists()
-            assert not (home / ".credentials.yaml").exists()
-            work.rename(root / "legacy-work")
-            home.rename(root / "legacy-home")
-            work.mkdir()
-            home.mkdir()
             g["restore"](dict(config, snapshotId=result["snapshotId"]), deadline)
         assert (work / "code.txt").read_text() == "before"
         assert not (work / "node_modules").exists() and not (work / "large[1]").exists()

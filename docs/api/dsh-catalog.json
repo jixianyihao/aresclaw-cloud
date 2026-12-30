@@ -4672,7 +4672,7 @@
         "payload": {
           "args": {
             "request": {
-              "path": "/workspace/project"
+              "path": "/home/aresclaw/workspace"
             }
           }
         }

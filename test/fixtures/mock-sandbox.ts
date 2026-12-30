@@ -71,7 +71,7 @@ export function makeFakeRuntime(dshUrl: string, clock: () => number, provider: S
       return {
         id, user, provider, sandboxId: opts.sandboxId ?? user, profileCode: opts.profileCode ?? 'standard',
         serviceUrl: dshUrl, serviceToken: 'test-token', createdAt: clock(), renewedAt: clock(),
-        workDir: '/workspace/project', dshHome: '/home/aresclaw/.dsh',
+        workDir: '/home/aresclaw/workspace', dshHome: '/home/aresclaw/.dsh',
         cubeSandboxId: provider === 'cubesandbox' ? id : undefined,
         meta: { cubeTemplate: opts.template ?? 'dsh-standard' },
       }

@@ -25,7 +25,7 @@
 
 | 范围 | 保存规则 |
 | --- | --- |
-| `/workspace/project/` | 受 `backup_enabled` 控制。常规项目忽略 `node_modules`、`.venv`、`__pycache__`、`target` 和 `dist` 等生成目录。`.agents/skills/` 与 `.dsh/skills/` 中随 Skill 发布的依赖保留 |
+| `/home/aresclaw/workspace/` | 受 `backup_enabled` 控制。常规项目忽略 `node_modules`、`.venv`、`__pycache__`、`target` 和 `dist` 等生成目录。`.agents/skills/` 与 `.dsh/skills/` 中随 Skill 发布的依赖保留 |
 | `/home/aresclaw/.dsh/` | `session_persist` 控制 `sessions/` 和 `attachments/`。排除 `.credentials.yaml` 与 `storages/session_projcache`。DSH 登录凭据需要重新建立 |
 | 个人配置与 Skill | `profile_persist` 控制 `profiles/`，`allow_skill_install` 控制 `skills/`、`agent-skills/`。允许安装时，`~/.agents/skills` 指向 DSH 数据目录内的 `agent-skills/`。受管模板恢复时保留镜像自带配置 |
 
@@ -91,6 +91,4 @@ node dist/backup-proxy/dump.js "$ACCOUNT" /home/aresclaw/workspace/report.csv > 
   mv -n "$tmp" report.csv
 ```
 
-项目文件用 `/home/aresclaw/workspace/` 指向快照内的 `/workspace/project/`。DSH 文件一律使用 `/home/aresclaw/.dsh/`。程序在 PG 指定的快照内核对普通文件和完整路径，复核恢复点再流式导出。失败时丢弃临时文件。目录、符号链接、路径穿越和其他根目录不支持导出。
-
-新快照只保存原生的 `~/.dsh/`。读取旧快照时，恢复和导出程序也识别旧目录 `/home/user/.dsh-cloud/`，导出命令继续接受原来的 `/home/user/workspace/` 和 `/home/user/.dsh/` 参数。恢复会把旧数据放入 `~/.dsh/`，沿用凭据排除和模板权限规则。快照同时包含两个数据根目录时拒绝恢复。导出时若同一文件在两个目录下都存在，也会拒绝导出。
+项目文件使用 `/home/aresclaw/workspace/`，DSH 文件使用 `/home/aresclaw/.dsh/`。导出路径与快照内的实际路径一致。程序在 PG 指定的快照内核对普通文件和完整路径，复核恢复点再流式导出。失败时丢弃临时文件。目录、符号链接、路径穿越和其他根目录不支持导出。

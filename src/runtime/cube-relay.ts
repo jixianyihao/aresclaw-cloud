@@ -3,7 +3,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Sandbox } from 'e2b'
-import { GUEST_USER } from './envd-control.js'
+import { GUEST_USER, WORK_DIR } from './envd-control.js'
 
 const httpRelayAgent = new http.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 30_000 })
 const httpsRelayAgent = new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 30_000 })
@@ -23,7 +23,7 @@ export async function initEnvdAccess(
   sandboxId: string,
   trafficAccessToken: string,
   accessToken: string,
-  defaultWorkdir = '/workspace/project',
+  defaultWorkdir = WORK_DIR,
 ): Promise<void> {
   if (!accessToken || /["\\]/.test(accessToken)) throw new Error('Invalid envd access token')
   const url = proxyUrl.replace(/\/+$/, '') + '/init'

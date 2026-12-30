@@ -36,4 +36,4 @@ npm.cmd run dev
 
 访问 [本机门户](http://127.0.0.1:4318/_ac/)。仅在 `local` 模式且没有配置账号来源时，默认开发账号为 `demo1`，密码为 `dev-demo1`，可用 `ARES_DEV_PASS_DEMO1` 覆盖。上述命令关闭读取宿主机 DSH 凭据，真实推理需要另行配置。
 
-`local` 模式下，每个沙盒的 DSH 数据保存在 `.data/sandboxes/<sandbox_id>/home/.dsh/`。从旧版本升级时，停服后将各沙盒 `home/` 下的 `.dsh-cloud` 重命名为 `.dsh`。如目标已存在，先核对数据，避免覆盖。微虚机内使用 `/home/aresclaw/.dsh/`，见 [K8s + CubeSandbox](deploy/cubesandbox/README.md) 和[生产部署](deploy/intranet/production/README.md)。
+CubeSandbox 内的默认工作目录为 `/home/aresclaw/workspace/`，DSH 数据保存在 `/home/aresclaw/.dsh/`。两个目录均位于用户主目录下。`local` 模式对应 `.data/sandboxes/<sandbox_id>/home/workspace/` 和 `.data/sandboxes/<sandbox_id>/home/.dsh/`。备份范围见[备份代理说明](deploy/intranet/backup-proxy/README.md)。

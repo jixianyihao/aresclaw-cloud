@@ -144,11 +144,17 @@ async function startMockLlmServer(): Promise<{
     const allMessagesText = JSON.stringify(body.messages ?? [])
     const hasToolResult = allMessagesText.includes('tool_result')
 
-    if (shellTool && !hasToolResult && allMessagesText.includes(MARKER)) {
+    const resume = JSON.stringify(body.messages?.at(-1) ?? {}).includes('Copy report.txt to continued.txt')
+    if (shellTool && allMessagesText.includes(MARKER) && (!hasToolResult || resume)) {
       stats.sawShellTool = true
-      const cmd = /pwsh|powershell/i.test(shellTool.name!)
+      const powershell = /pwsh|powershell/i.test(shellTool.name!)
+      const initial = powershell
         ? `Set-Content -LiteralPath ./report.txt -Value '${MARKER}' -Encoding ascii; Copy-Item -LiteralPath ./report.txt -Destination ./.check; Get-Content -LiteralPath ./report.txt`
         : `printf '${MARKER}\\n' > report.txt && cp report.txt .check && cat report.txt`
+      const continued = powershell
+        ? 'Copy-Item ./report.txt ./continued.txt; Get-Content ./continued.txt'
+        : 'cp report.txt continued.txt && cat continued.txt'
+      const cmd = resume ? continued : initial
       const inputProp =
         shellTool.input_schema?.properties && 'cmd' in shellTool.input_schema.properties ? 'cmd' : 'command'
       const toolInput: Record<string, unknown> = { [inputProp]: cmd }
@@ -336,7 +342,10 @@ async function main(): Promise<void> {
     const wake1 = (await wake1Res.json()) as { sandbox_id: string }
     const active1 = pool.getActive('demo1')
     assert.ok(active1)
-    assert.equal(active1.handle.dshHome, path.join(tmpData, 'sandboxes', 'demo1', 'home', '.dsh'))
+    const home = path.join(tmpData, 'sandboxes', 'demo1', 'home')
+    assert.equal(active1.handle.dshHome, path.join(home, '.dsh'))
+    assert.equal(active1.handle.workDir, path.join(home, 'workspace'))
+    assert.ok((await fs.lstat(active1.handle.workDir)).isDirectory())
     const unauthBridge = await fetch(`${active1.handle.serviceUrl}/_bridge/ready`)
     assert.equal(unauthBridge.status, 403)
     assert.equal(wake1.sandbox_id, 'demo1')
@@ -401,33 +410,40 @@ async function main(): Promise<void> {
     console.log('STEP_3_PROXY_HTML_AND_WS_101_OK')
 
     // 5. Real DSH turn executing Shell tool (creating report.txt and .check).
-    const created = await rpc<{ sessionId: string }>('session/create', {})
+    const original = await rpc('workspace/create', { path: active1.handle.workDir })
+    assert.equal(original.created, false)
+    const workspaceId = original.workspace.id ?? original.workspace.workspaceId
+    assert.ok(workspaceId)
+    const created = await rpc<{ sessionId: string }>('session/create', { workspaceId })
     const sessionId = created.sessionId
-    const { cursor } = await rpc<{ cursor: number }>('session/state', { sessionId })
-    const { accepted } = await rpc<{ accepted: boolean }>('session/prompt', {
-      sessionId,
-      requestId: randomUUID(),
-      mode: 'queue',
-      content: [{ type: 'text', text: `Run shell to write ${MARKER} to report.txt and read it back.` }],
-    })
-    assert.equal(accepted, true)
-
-    let after = cursor
-    let combined = ''
-    for (let i = 0; i < 8; i++) {
-      const waited = await rpc<{ state: { cursor: number }; reason: string }>('session/wait', {
+    async function shellTurn(text: string) {
+      const { cursor } = await rpc<{ cursor: number }>('session/state', { sessionId })
+      const { accepted } = await rpc<{ accepted: boolean }>('session/prompt', {
         sessionId,
-        afterSeq: after,
-        timeoutMs: 20_000,
-        maxMessages: 25,
+        requestId: randomUUID(),
+        mode: 'queue',
+        content: [{ type: 'text', text }],
       })
-      combined += JSON.stringify(waited)
-      after = waited.state.cursor
-      if (waited.reason === 'idle') break
+      assert.equal(accepted, true)
+
+      let after = cursor
+      let combined = ''
+      for (let i = 0; i < 8; i++) {
+        const waited = await rpc<{ state: { cursor: number }; reason: string }>('session/wait', {
+          sessionId,
+          afterSeq: after,
+          timeoutMs: 20_000,
+          maxMessages: 25,
+        })
+        combined += JSON.stringify(waited)
+        after = waited.state.cursor
+        if (waited.reason === 'idle') break
+      }
+      assert.ok(combined.includes('DONE_WITH_REAL_SHELL'), `Unexpected DSH output: ${combined.slice(0, 400)}`)
     }
+    await shellTurn(`Run shell to write ${MARKER} to report.txt and read it back.`)
     assert.ok(mockLlm.stats.keyMatched, 'Real upstream key must only be added by ModelProxy')
     assert.ok(mockLlm.stats.sawShellTool, 'DSH must advertise shell tool to model')
-    assert.ok(combined.includes('DONE_WITH_REAL_SHELL'), `Unexpected DSH output: ${combined.slice(0, 400)}`)
     const localReport = await fs.readFile(path.join(active1.handle.workDir, 'report.txt'), 'utf8')
     assert.equal(localReport.trim(), MARKER)
     console.log('STEP_4_REAL_SHELL_AND_KEY_ISOLATION_OK', { calls: mockLlm.stats.calls })
@@ -447,6 +463,10 @@ async function main(): Promise<void> {
     const active2 = pool.getActive('demo1')
     assert.ok(active2)
     assert.notEqual(active1.handle.id, active2.handle.id)
+    assert.equal(active2.handle.workDir, active1.handle.workDir)
+    const rebound = await rpc('workspace/create', { path: active2.handle.workDir })
+    assert.equal(rebound.created, false)
+    assert.equal(rebound.workspace.id ?? rebound.workspace.workspaceId, workspaceId)
     const restoredReport = await fs.readFile(path.join(active2.handle.workDir, 'report.txt'), 'utf8')
     assert.equal(restoredReport.trim(), MARKER)
     await fs.access(path.join(active2.handle.workDir, '.check'))
@@ -456,6 +476,8 @@ async function main(): Promise<void> {
       listRes.items.some((i) => i.sessionId === sessionId),
       'Persisted DSH session missing from session/list',
     )
+    await shellTurn('Copy report.txt to continued.txt and read it back.')
+    assert.equal((await fs.readFile(path.join(active2.handle.workDir, 'continued.txt'), 'utf8')).trim(), MARKER)
     console.log('STEP_6_RESTART_PERSISTENCE_OK', { sandbox_id: wake2.sandbox_id })
 
     // 8. Native DSH offline scheduled wake + auto-recycle.

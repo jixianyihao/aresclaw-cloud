@@ -79,7 +79,7 @@ describe('AccountSandboxPool', () => {
         return {
           id: 'cube-' + launches, user, provider: 'local', cubeSandboxId: 'cube-' + launches,
           serviceUrl: fake.url, serviceToken: 'fixture', createdAt: now, renewedAt: now,
-          workDir: '/workspace/project', dshHome: '/home/aresclaw/.dsh',
+          workDir: '/home/aresclaw/workspace', dshHome: '/home/aresclaw/.dsh',
         }
       },
       control: {
@@ -221,7 +221,7 @@ describe('AccountSandboxPool', () => {
             provider: 'local',
             serviceUrl: fakeDsh.url,
             serviceToken: 'a'.repeat(64),
-            workDir: '/workspace/project',
+            workDir: '/home/aresclaw/workspace',
             dshHome: '/home/aresclaw/.dsh',
             createdAt: now,
             renewedAt: now,

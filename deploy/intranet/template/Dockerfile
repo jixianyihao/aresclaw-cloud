@@ -17,15 +17,14 @@ RUN --mount=type=bind,source=dsh-linux-amd64.tgz,target=/tmp/dsh.tgz \
     test "$(sudo -n -u aresclaw id -u)" = 1000; \
     tar xzf /tmp/dsh.tgz --no-same-owner --exclude=opt/aresclaw/web.patch.yml -C /; \
     chmod -R a+rX /opt/dsh /opt/aresclaw /opt/node; \
-    install -d -m 755 /workspace; \
-    install -d -m 700 -o aresclaw -g aresclaw /workspace/project /home/aresclaw/.dsh /opt/dsh-compile
+    install -d -m 700 -o aresclaw -g aresclaw /home/aresclaw/workspace /home/aresclaw/.dsh /opt/dsh-compile
 # A site can supply a prebuilt plugin and its web patch under overlay/.
 COPY overlay/ /opt/
 RUN chmod -R a+rX /opt/dsh /opt/aresclaw && \
     setpriv --reuid=aresclaw --regid=aresclaw --init-groups --no-new-privs sh -ec '\
         test -s /opt/aresclaw/web.patch.yml; \
         test -x /opt/dsh/node_modules/.bin/dsh; \
-        test -w /workspace/project; \
+        test -w /home/aresclaw/workspace; test ! -L /home/aresclaw/workspace; \
         test -w /home/aresclaw/.dsh; \
         test -w /opt/dsh-compile; \
         /opt/node/bin/node --version | grep -q "^v24\."; \

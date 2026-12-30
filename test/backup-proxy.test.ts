@@ -306,13 +306,11 @@ test('single-file export binds sandbox, owner, canonical home path and full snap
   const rows: Database['rows'] = async <T>(sql: string, ...args: (string | number | null)[]) =>
     db.prepare(sql).all(...args) as T[]
   const dump = (account: string) =>
-    dumpSandboxFile(rows, account, '/home/user/workspace/report.md', new PassThrough(), { DUMP_SANDBOX_ID: 'alice' })
+    dumpSandboxFile(rows, account, '/home/aresclaw/workspace/report.md', new PassThrough(), { DUMP_SANDBOX_ID: 'alice' })
   assert.equal(filePath('/home/aresclaw/.dsh/profiles/p.txt'), '/home/aresclaw/.dsh/profiles/p.txt')
-  assert.equal(filePath('/home/user/.dsh/profiles/p.txt'), '/home/aresclaw/.dsh/profiles/p.txt')
-  assert.equal(filePath('/home/aresclaw/workspace/文件.txt'), '/workspace/project/文件.txt')
-  assert.equal(filePath('/home/user/workspace/文件.txt'), '/workspace/project/文件.txt')
-  for (const invalid of ['/home/aresclaw/', '/home/other/.dsh/file', '/home/aresclaw/.ssh/id', '/home/aresclaw/.dsh/../file', '/home/user/.dsh-cloud/file',
-    '/home/user/workspace//path', '/home/user/workspace/a/', '/workspace/project/a', '/home/user/workspace/./a']) {
+  assert.equal(filePath('/home/aresclaw/workspace/文件.txt'), '/home/aresclaw/workspace/文件.txt')
+  for (const invalid of ['/home/aresclaw/', '/home/other/.dsh/file', '/home/aresclaw/.ssh/id', '/home/aresclaw/.dsh/../file',
+    '/home/aresclaw/workspace//path', '/home/aresclaw/workspace/a/', '/tmp/file', '/home/aresclaw/workspace/./a']) {
     assert.throws(() => filePath(invalid))
   }
   await assert.rejects(dump('bob'), /Unauthorized sandbox/)
@@ -340,18 +338,18 @@ if (binary) test('real restic client can initialize, back up, check and restore 
   }
   await run('init', 'init')
   assert.equal(row().repo_initialized, 1)
-  mkdirSync(join(cwd, 'workspace/project'), { recursive: true })
-  writeFileSync(join(cwd, 'workspace/project/source.txt'), 'persist me')
+  mkdirSync(join(cwd, 'home/aresclaw/workspace'), { recursive: true })
+  writeFileSync(join(cwd, 'home/aresclaw/workspace/source.txt'), 'persist me')
   mkdirSync(join(cwd, 'home/aresclaw/.dsh/sessions'), { recursive: true })
   writeFileSync(join(cwd, 'home/aresclaw/.dsh/sessions/chat'), 'new session')
-  const { stdout } = await run('backup', '--json', 'backup', '--host', 'alice', 'workspace', 'home/aresclaw/.dsh')
+  const { stdout } = await run('backup', '--json', 'backup', '--host', 'alice', 'home/aresclaw/workspace', 'home/aresclaw/.dsh')
   const summary = JSON.parse(stdout.trim().split('\n').at(-1)!)
   assert.equal((await call('backup', 'POST', 'commit/' + summary.snapshot_id)).status, 200)
   const id = String(row().last_snapshot_id)
   assert.match(id, /^[a-f0-9]{64}$/)
   await run('restore', 'check', '--read-data')
   await run('restore', 'restore', id, '--target', 'recovered')
-  assert.equal(readFileSync(join(cwd, 'recovered/workspace/project/source.txt'), 'utf8'), 'persist me')
+  assert.equal(readFileSync(join(cwd, 'recovered/home/aresclaw/workspace/source.txt'), 'utf8'), 'persist me')
   assert.equal([...objects.keys()].some(path => path.includes('/locks/')), false)
 
   // GC opens the same objects via the native S3 backend, without passing through the REST proxy.
@@ -376,7 +374,7 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     await dumpSandboxFile(rows, 'alice', path, out, dumpEnv)
     return out.read().toString()
   }
-  assert.equal(await read('/home/user/workspace/source.txt'), 'persist me')
+  assert.equal(await read('/home/aresclaw/workspace/source.txt'), 'persist me')
   assert.equal(await read('/home/aresclaw/.dsh/sessions/chat'), 'new session')
   await assert.rejects(read('/home/aresclaw/.dsh/sessions'), /File unavailable/)
 
@@ -384,16 +382,9 @@ if (binary) test('real restic client can initialize, back up, check and restore 
     // A non-root Restic really uploads a partial snapshot before reporting unreadable input.
     const snapshots = () => [...objects.keys()].filter(path => path.includes('/snapshots/'))
     const before = snapshots().length
-    writeFileSync(join(cwd, 'workspace/project/unreadable'), 'not backed up', { mode: 0 })
-    await assert.rejects(run('backup', '--json', 'backup', '--host', 'alice', 'workspace'), { code: 3 })
+    writeFileSync(join(cwd, 'home/aresclaw/workspace/unreadable'), 'not backed up', { mode: 0 })
+    await assert.rejects(run('backup', '--json', 'backup', '--host', 'alice', 'home/aresclaw/workspace'), { code: 3 })
     assert.equal(snapshots().length, before + 1)
     assert.equal(row().last_snapshot_id, id)
   }
-
-  mkdirSync(join(cwd, 'home/user/.dsh-cloud/sessions'), { recursive: true })
-  writeFileSync(join(cwd, 'home/user/.dsh-cloud/sessions/chat'), 'old session')
-  const old = await run('backup', '--json', 'backup', '--host', 'alice', 'home/user/.dsh-cloud')
-  db.prepare('UPDATE sandboxes SET last_snapshot_id=?').run(JSON.parse(old.stdout.trim().split('\n').at(-1)!).snapshot_id)
-  assert.equal(await read('/home/aresclaw/.dsh/sessions/chat'), 'old session')
-  assert.equal(await read('/home/user/.dsh/sessions/chat'), 'old session')
 })

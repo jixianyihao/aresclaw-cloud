@@ -11,7 +11,7 @@ import { allowedWebPath } from '../src/proxy/reverse-proxy.js'
 const handle: SandboxHandle = {
   id: 'fixture', cubeSandboxId: 'fixture', user: 'demo', provider: 'cubesandbox',
   serviceToken: 'traffic-token', serviceUrl: 'https://3081-example.invalid',
-  workDir: '/workspace/project', dshHome: '/home/aresclaw/.dsh',
+  workDir: '/home/aresclaw/workspace', dshHome: '/home/aresclaw/.dsh',
   createdAt: 0, renewedAt: 0,
 }
 
@@ -47,7 +47,7 @@ it('starts one DSH per instance and waits for a complete login address across st
   const control = new EnvdControl()
   const sandbox = {
     commands: {
-      async run(cmd: string, opts: {onStdout: (data: string) => void; user: string; timeoutMs: number}) {
+      async run(cmd: string, opts: {onStdout: (data: string) => void; user: string; cwd: string; timeoutMs: number}) {
         calls++
         assert.ok(cmd.includes(' HOME=/home/aresclaw USER=aresclaw '))
         assert.ok(cmd.includes(' DSH_HOME=' + handle.dshHome + ' '))
@@ -55,6 +55,7 @@ it('starts one DSH per instance and waits for a complete login address across st
         assert.match(cmd, /--port 3081 --trusted-host 3081-example.invalid/)
         assert.doesNotMatch(cmd, /bridge|traffic-token|3080/)
         assert.equal(opts.user, 'aresclaw')
+        assert.equal(opts.cwd, '/home/aresclaw/workspace')
         assert.equal(opts.timeoutMs, 0)
         opts.onStdout('dsh web: http://192.0.2.1:3081/?token=first')
         opts.onStdout('_second\n')
@@ -106,7 +107,7 @@ it('locks guest envd via POST /init and forwards X-Access-Token through envdRela
     assert.deepEqual(JSON.parse(seen[1]!.body), {
       accessToken: 'envd-secret-token',
       defaultUser: 'aresclaw',
-      defaultWorkdir: '/workspace/project',
+      defaultWorkdir: '/home/aresclaw/workspace',
     })
 
     // Before attach, relay rejects requests.
@@ -118,7 +119,7 @@ it('locks guest envd via POST /init and forwards X-Access-Token through envdRela
     assert.equal((await fetch(relay.sandboxUrl + '/files?username=user')).status, 403)
     assert.equal((await fetch(relay.sandboxUrl + '/files?username=root&path=/etc/shadow')).status, 403)
 
-    const ok = await fetch(relay.sandboxUrl + '/files?username=aresclaw&path=/workspace/project/a.txt', {
+    const ok = await fetch(relay.sandboxUrl + '/files?username=aresclaw&path=/home/aresclaw/workspace/a.txt', {
       headers: { 'x-api-key': 'should-strip' },
     })
     assert.equal(ok.status, 200)

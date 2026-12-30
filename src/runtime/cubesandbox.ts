@@ -9,7 +9,7 @@ import type { CubeConfig } from '../config.js'
 import type { ModelProxy } from '../proxy/model-proxy.js'
 import { CubeApiClient } from './cube-api.js'
 import { envdRelay, initEnvdAccess } from './cube-relay.js'
-import { DSH_HOME, EnvdControl, GUEST_USER } from './envd-control.js'
+import { DSH_HOME, EnvdControl, GUEST_USER, WORK_DIR } from './envd-control.js'
 import { StandbySandboxPool } from './standby-pool.js'
 import type { RunningSandboxRoute, SandboxCreateOptions, SandboxHandle, SandboxRuntime } from './types.js'
 
@@ -119,7 +119,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
         envdToken,
         serviceUrl: this.cfg.proxyUrl,
         serviceToken: box.trafficAccessToken,
-        workDir: '/workspace/project',
+        workDir: WORK_DIR,
         dshHome: DSH_HOME,
         createdAt,
         renewedAt: createdAt,
@@ -216,7 +216,7 @@ export class CubeSandboxRuntime implements SandboxRuntime {
       ...(envdToken ? { envdToken } : {}),
       serviceUrl: this.cfg.proxyUrl,
       serviceToken: traffic,
-      workDir: '/workspace/project',
+      workDir: WORK_DIR,
       dshHome: DSH_HOME,
       createdAt: row.vmCreatedAt ?? row.createdAt,
       renewedAt: Date.now(),

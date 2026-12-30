@@ -13,6 +13,8 @@
 
 `interactive` 和 `standard` 可使用同一组交互节点，`sdk-batch` 使用独立节点。基础版和生产版共用镜像名，构建时用不同的 `DSH_IMAGE_TAG`，避免覆盖。基础版不含 `ac-backupd`，不支持来宾侧 Restic 备份与恢复。
 
+各版本均以 `aresclaw`（UID/GID 1000）运行 DSH。默认工作目录 `/home/aresclaw/workspace` 和数据目录 `/home/aresclaw/.dsh` 是同级的真实目录，权限均为 `0700`。
+
 Cube 注册只生成镜像模板和别名。网关按 [业务模板表](../sql/README.md) 的 `code` 查找 `cube_template_id`，并分别读取 `profile_persist`、`allow_skill_install`、`workspace_backup`、`session_persist` 等策略。使用标准模板时将 `standard` 指向 `dsh-standard`，关闭个人配置和自装 Skill。需要保留自装 Skill 和个人配置时将 `developer` 指向 `dsh-interactive`，开启相应字段。两者可同时开启文件与会话备份。只改表中开关不能给只读镜像增加写权限。
 
 [生产站点示例](../production/site.example.yaml) 的 `businessTemplateCode` 为 `standard`。发布前需登记并启用对应业务模板。预热和未单独指定模板的默认沙盒均使用该绑定。`interactiveTemplate` 提供 `CUBE_TEMPLATE` 的值，不能替代缺失的显式绑定。已有沙盒保留自己的 `sandboxes.backup_enabled` 和 `session_persist`。
