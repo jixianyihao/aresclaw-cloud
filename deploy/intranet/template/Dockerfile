@@ -12,10 +12,9 @@ RUN --mount=type=bind,source=dsh-linux-amd64.tgz,target=/tmp/dsh.tgz \
     test "$(id -g aresclaw)" = 1000; \
     test "$(getent passwd aresclaw | cut -d: -f6)" = /home/aresclaw; \
     rm -f /etc/sudoers.d/user; \
-    if dpkg-query -W -f='${Status}' sudo 2>/dev/null | grep -q ' installed$'; then \
-      SUDO_FORCE_REMOVE=yes DEBIAN_FRONTEND=noninteractive dpkg --purge sudo; \
-    fi; \
-    if command -v sudo >/dev/null; then exit 1; fi; \
+    test -u /usr/bin/sudo; \
+    visudo -cq; \
+    test "$(sudo -n -u aresclaw id -u)" = 1000; \
     tar xzf /tmp/dsh.tgz --no-same-owner --exclude=opt/aresclaw/web.patch.yml -C /; \
     chmod -R a+rX /opt/dsh /opt/aresclaw /opt/node; \
     install -d -m 755 /workspace; \
@@ -53,8 +52,8 @@ RUN set -eu; \
     chmod 0644 /usr/local/share/ca-certificates/ares-intranet.crt; \
     update-ca-certificates; \
     openssl verify /usr/local/share/ca-certificates/ares-intranet.crt; \
-    find / -xdev -type f -perm /4000 -exec chmod u-s {} +; \
-    test -z "$(find / -xdev -type f -perm /4000 -print -quit)"; \
+    find / -xdev -type f -perm /4000 ! -path /usr/bin/sudo -exec chmod u-s {} +; \
+    test "$(find / -xdev -type f -perm /4000 -print)" = /usr/bin/sudo; \
     install -d -m 0700 /run/ac-backupd /tmp/restic-cache; \
     sed -i 's/\r$//' /usr/local/bin/ac-backupd /etc/aresclaw/restic.exclude; \
     /usr/bin/python3 -I -c 'p="/usr/local/bin/ac-backupd"; compile(open(p).read(), p, "exec")'; \

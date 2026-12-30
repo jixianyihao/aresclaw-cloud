@@ -43,7 +43,7 @@ docker login "${REGISTRY%%/*}"
 SITE_ENV=./site.env bash template/build.sh
 ```
 
-生产环境按[计算节点说明](../compute/README.md)准备 `prod.env`，在 `assets/intranet-ca.crt` 放一个 PEM 格式内网根 CA 公共证书。`DSH_TOOLS_IMAGE` 需保留 CubeSandbox 基础镜像的 envd、tini 和 UID/GID 1000 的 `user`。
+生产环境按[计算节点说明](../compute/README.md)准备 `prod.env`，在 `assets/intranet-ca.crt` 放一个 PEM 格式内网根 CA 公共证书。`DSH_TOOLS_IMAGE` 需保留 CubeSandbox 基础镜像的 envd、tini、sudo 和 UID/GID 1000 的 `user`。
 
 若没有工具镜像，按 [Tools.Dockerfile](Tools.Dockerfile) 准备 `assets/dsh-tools/`。在 `debs/` 放入与基础镜像 Ubuntu 版本匹配的 git、curl、openssl、ca-certificates、python3、python3-pip、python3-venv、build-essential、ripgrep、zstd、util-linux 及缺失依赖。在 `bin/` 放入 uv、micromamba、独立版 pnpm 和支持 `--skip-if-unchanged` 的 restic。校验 `SHA256SUMS` 里每个制品的来源与摘要，路径相对工具目录。
 
@@ -65,7 +65,9 @@ bash template/build.sh --production
 bash template/build.sh --standard
 ```
 
-生产镜像移除 sudo 和普通文件的 setuid 位，安装仅 root 可执行的 `/usr/local/bin/ac-backupd` 和[排除规则](restic.exclude)。[标准版](Standard.Dockerfile) 预生成只读 `profiles/web/`，仅 `cordis.yml` 留给 DSH 启动时写入。需创建锁文件的设置更新会被拒绝。会话与附件目录仍允许用户写入。备份范围和恢复条件见[备份代理](../backup-proxy/README.md)。
+两种模板都保留 `sudo`。构建时清理旧账号 `user` 的免密规则，内网运维授权由站点的 `sudoers` 管理。生产镜像只保留 `/usr/bin/sudo` 的 setuid 位。DSH 以 `aresclaw` 运行，启动时设置 `no_new_privs`。DSH 内的终端、插件和自动任务继承该限制，不能通过 `sudo` 提权。需要提权的运维操作使用独立的管理终端。
+
+生产镜像安装仅 root 可执行的 `/usr/local/bin/ac-backupd` 和[排除规则](restic.exclude)。[标准版](Standard.Dockerfile) 预生成只读 `profiles/web/`，仅 `cordis.yml` 留给 DSH 启动时写入。需创建锁文件的设置更新会被拒绝。会话与附件目录仍允许用户写入。备份范围和恢复条件见[备份代理](../backup-proxy/README.md)。
 
 ## 注册与分发
 
