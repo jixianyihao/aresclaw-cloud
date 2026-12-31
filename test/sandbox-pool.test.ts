@@ -395,6 +395,8 @@ for (const concurrent of ['overview', 'renewal']) {
   it(`keeps the instance attached during kill preflight with concurrent ${concurrent}`, async t => {
     const { pool, runtime, sandboxes, state, db } = await fixture(t)
     await pool.wake(user)
+    assert.equal(state.snapshots, 1)
+    assert.ok((await sandboxes.get(user))?.lastSnapshotId)
     await db.rows("UPDATE sandboxes SET idle_policy='kill' WHERE sandbox_id=?", user)
     const detach = t.mock.fn()
     runtime.detach = detach
@@ -412,7 +414,7 @@ for (const concurrent of ['overview', 'renewal']) {
       return row
     })
     await pool.sleep(user)
-    assert.equal(state.snapshots, 1)
+    assert.equal(state.snapshots, 2)
     assert.equal(state.destroys, 1)
     assert.equal((await sandboxes.get(user))?.state, 'terminated')
   })
@@ -764,6 +766,7 @@ for (const [saved, backup, beforeWake, expected] of [
     const override = () => governance.upsertUserPolicy(user, { idlePolicy: 'kill', idlePauseSec: 900 }, 'ops')
     if (beforeWake) await override()
     await pool.wake(user)
+    assert.equal(state.snapshots, backup ? 1 : 0)
     if (!beforeWake) await override()
     const lastActive = (await sandboxes.get(user))!.lastActiveAt
     const deadline = expected === 'running' ? null : Math.max(lastActive, state.now) + 900_000
@@ -777,7 +780,7 @@ for (const [saved, backup, beforeWake, expected] of [
     await pool.tick()
     assert.equal((await sandboxes.get(user))?.state, expected)
     assert.equal(state.destroys, backup ? 1 : 0)
-    assert.equal(state.snapshots, backup ? 1 : 0)
+    assert.equal(state.snapshots, backup ? 2 : 0)
   })
 }
 
@@ -1274,6 +1277,20 @@ it('rolls back termination if closing the run fails and lets a peer recover the 
   assert.equal((await activeRuns()).length, 0)
   assert.equal((await sandboxes.get(user))?.state, 'terminated')
   await peer.wake(user, undefined, other.sandboxId)
+})
+
+it('blocks publication until the first snapshot is committed, then reuses it on resume', async t => {
+  const { pool, sandboxes, guestBackup, events, state } = await fixture(t)
+  t.mock.method(guestBackup, 'snapshot', async () => ({ snapshotId: 'f'.repeat(64), skippedLargeFiles: 0 }), { times: 1 })
+  await assert.rejects(pool.wake(user), /sandbox-snapshot-unconfirmed/)
+  assert.equal(pool.getActive(user), null)
+  assert.ok(!events.includes('start'))
+  await pool.wake(user)
+  assert.ok((await sandboxes.get(user))?.lastSnapshotId)
+  await pool.sleep(user)
+  const saved = state.snapshots
+  await pool.wake(user)
+  assert.equal(state.snapshots, saved)
 })
 
 it('continues after losing an init reply only when the same lease committed', async t => {

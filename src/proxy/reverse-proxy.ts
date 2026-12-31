@@ -16,8 +16,8 @@ const WS_HANDSHAKE_TIMEOUT_MS = 15_000
 export interface ReverseProxyCallbacks {
   onActivity?: (sandboxKey: string) => void
   onWsCountChange?: (sandboxKey: string, delta: number) => void
-  onUnauthorized?: () => void
-  onProxyError?: (sandboxKey: string, err: Error) => void
+  onUnauthorized?: (cookie: string) => void
+  onUnavailable?: () => Promise<{ handle: SandboxHandle; dshCookie: string } | null>
   /** Stripped upstream path+query when proxying a path-prefixed workspace (/w/{id}/...). */
   targetUrl?: string
   /** Browser path prefix ('/w/{id}') for client-side fetch/WS rewrite and Location rewriting. */
@@ -134,8 +134,30 @@ export function proxyHttpToSandbox(
   const injectHtml =
     req.method === 'GET' && (reqPath === '/' || reqPath === '/index.html')
 
-  upstream.on('response', (upRes) => {
-    if (upRes.statusCode === 401) callbacks.onUnauthorized?.()
+  // Never replay a prompt, tool invocation or streamed request body.
+  const recover = async () => {
+    const pending = callbacks.onUnavailable?.()
+    if ((req.method !== 'GET' && req.method !== 'HEAD') || req.headers['transfer-encoding'] ||
+        Number(req.headers['content-length'] ?? 0) !== 0) return false
+    const active = await pending
+    if (!active || res.destroyed || res.headersSent) return false
+    proxyHttpToSandbox(req, res, active.handle, active.dshCookie, { ...callbacks, onUnavailable: undefined })
+    return true
+  }
+  let received = false
+  upstream.on('response', async (upRes) => {
+    received = true
+    if (callbacks.onUnavailable && (upRes.statusCode === 502 || upRes.statusCode === 503 || upRes.statusCode === 504 ||
+        (injectHtml && upRes.statusCode === 404))) {
+      let interrupted = false
+      const onError = () => { interrupted = true }
+      upRes.once('error', onError)
+      if (await recover()) { upRes.resume(); return }
+      upRes.off('error', onError)
+      if (res.destroyed) { upRes.destroy(); return }
+      if (interrupted || upRes.destroyed) { res.writeHead(502).end(); return }
+    }
+    if (upRes.statusCode === 401) callbacks.onUnauthorized?.(dshCookie)
     const outHeaders: http.OutgoingHttpHeaders = { ...upRes.headers }
     delete outHeaders['set-cookie']
     delete outHeaders['access-control-allow-origin']
@@ -186,8 +208,9 @@ export function proxyHttpToSandbox(
     upRes.pipe(res)
   })
 
-  upstream.on('error', (err) => {
-    callbacks.onProxyError?.(activityKey, err)
+  upstream.on('error', async () => {
+    if (received || res.destroyed) return
+    if (callbacks.onUnavailable && await recover()) return
     if (!res.headersSent) {
       res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: 'sandbox-unreachable' }))
@@ -200,7 +223,8 @@ export function proxyHttpToSandbox(
     if (!res.writableFinished) upstream.destroy()
   })
 
-  req.pipe(upstream)
+  if (req.readableEnded) upstream.end()
+  else req.pipe(upstream)
 }
 
 export function proxyWsToSandbox(
@@ -268,14 +292,15 @@ export function proxyWsToSandbox(
     socket.pipe(remote).pipe(socket)
   })
 
-  upstream.on('error', (err) => {
+  upstream.on('error', () => {
     clearTimeout(handshakeTimer)
-    callbacks.onProxyError?.(activityKey, err)
+    if (!socket.destroyed) void callbacks.onUnavailable?.()
     socket.destroy()
   })
   upstream.on('response', (upRes) => {
     clearTimeout(handshakeTimer)
-    if (upRes.statusCode === 401) callbacks.onUnauthorized?.()
+    if (upRes.statusCode === 502 || upRes.statusCode === 503 || upRes.statusCode === 504) void callbacks.onUnavailable?.()
+    if (upRes.statusCode === 401) callbacks.onUnauthorized?.(dshCookie)
     upRes.resume()
     socket.destroy()
   })

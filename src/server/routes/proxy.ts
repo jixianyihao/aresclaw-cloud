@@ -3,8 +3,24 @@ import type { Duplex } from 'node:stream'
 import type { FastifyInstance } from 'fastify'
 import { proxyHttpToSandbox, proxyWsToSandbox } from '../../proxy/reverse-proxy.js'
 import type { ServerContext } from '../context.js'
+import type { UserSession } from '../../auth/sessions.js'
 import { isSandboxOriginAllowed, parseSandboxContext, portalPath } from '../sandbox-route.js'
 import { authenticateWeb } from './auth.js'
+import { logWarn } from '../log.js'
+
+function onUnavailable(ctx: ServerContext, session: UserSession, sandboxId: string, cubeId?: string) {
+  if (!cubeId) return undefined
+  const { pool, sessions, lifecycle } = ctx.deps
+  return async () => {
+    if (lifecycle && !lifecycle.ready) return null
+    try {
+      return await pool.recoverLost(session.user, sandboxId, sessions.dshGrant(session), cubeId)
+    } catch {
+      logWarn('SANDBOX_RECOVERY_UNAVAILABLE', { sandboxId })
+      return null
+    }
+  }
+}
 
 /**
  * Streaming pass-through plugin for native `dsh web` HTTP reverse proxy.
@@ -58,11 +74,15 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
     } else {
       active = await ctx.resolveActive(session, sandboxId)
     }
+    const innerPath = route.upstreamUrl.split('?', 1)[0]
+    const navigation = req.method === 'GET' && (innerPath === '/' || innerPath === '/index.html')
+    if (!active && navigation) {
+      active = await pool.recoverLost?.(session.user, sandboxId, sessions.dshGrant(session))
+    }
     if (!active) {
       releaseWork?.()
-      const innerPath = route.upstreamUrl.split('?', 1)[0]
       const portalUrl = portalPath('/_ac/', sandboxId !== session.user ? sandboxId : undefined)
-      if (req.method === 'GET' && (innerPath === '/' || innerPath === '/index.html')) {
+      if (navigation) {
         return reply.code(303).header('location', portalUrl).send('')
       }
       return reply.code(503).send({ error: 'sandbox-sleeping', portal: portalUrl })
@@ -77,6 +97,7 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
     }
     try {
       proxyHttpToSandbox(req.raw, reply.raw, active.handle, active.dshCookie, {
+        onUnavailable: onUnavailable(ctx, session, sandboxId, active.handle.cubeSandboxId),
         targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
         sandboxBasePath: route.basePath || undefined,
         sandboxId: sandboxId !== session.user ? sandboxId : undefined,
@@ -84,7 +105,7 @@ export async function proxyRoutes(app: FastifyInstance, ctx: ServerContext): Pro
           sessions.touch(session.user)
           pool.recordActivity?.(key)
         },
-        onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
+        onUnauthorized: cookie => pool.rejectWebCookie(sessions.dshGrant(session), cookie, sandboxId),
       })
     } catch (err) {
       releaseWork?.()
@@ -149,6 +170,7 @@ export function createUpgradeHandler(ctx: ServerContext) {
     }
     try {
       proxyWsToSandbox(req, socket, head, active.handle, active.dshCookie, {
+        onUnavailable: onUnavailable(ctx, session, sandboxId, active.handle.cubeSandboxId),
         targetUrl: route.mode === 'path' ? route.upstreamUrl : undefined,
         onWsCountChange: (key, delta) => {
           if (!releaseWs) pool.adjustWsCount(key, delta)
@@ -157,7 +179,7 @@ export function createUpgradeHandler(ctx: ServerContext) {
             pool.recordActivity?.(key)
           }
         },
-        onUnauthorized: () => pool.rejectWebCookie(sessions.dshGrant(session), active.dshCookie, sandboxId),
+        onUnauthorized: cookie => pool.rejectWebCookie(sessions.dshGrant(session), cookie, sandboxId),
       })
     } catch (err) {
       void releaseWs?.()

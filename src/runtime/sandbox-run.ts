@@ -7,6 +7,10 @@ import type { SandboxHandle, SandboxRuntime } from './types.js'
 
 export type BackupControl = Pick<GuestBackup, 'start' | 'stop' | 'refresh' | 'snapshot' | 'restore' | 'init'>
 
+export function hasRecoveryPoint(row: SandboxRecord) {
+  return row.backupEnabled && row.repoInitialized && !!row.lastSnapshotId
+}
+
 export interface SnapshotOutcome {
   kind: 'created' | 'reused' | 'disabled'
   snapshotId: string | null
@@ -35,7 +39,9 @@ export class SandboxRun {
     return lifecycleTiming(this.row, this.row.idlePolicy === 'pause' ? this.profile : undefined)
   }
   get ttlMs() { return this.timing.timeoutSeconds * 1000 }
-  get protectedPause() { return this.row.state === 'paused' && !this.row.backupEnabled }
+  get protectedPause() {
+    return this.row.state === 'paused' && !hasRecoveryPoint(this.row)
+  }
   get profilePersist() { return this.profile ? this.profile.profilePersist : true }
 
   private requireBackup() {
@@ -59,10 +65,12 @@ export class SandboxRun {
   async beginCreation() {
     const { sandboxId, leaseEpoch, cubeSandboxId } = this.row
     if (this.protectedPause) throw Error('sandbox-pause-unavailable')
-    if (cubeSandboxId) {
-      await this.end('lost')
-      await this.reserve()
+    if (cubeSandboxId) await this.end('lost')
+    if (!hasRecoveryPoint(this.row) && (this.row.backupEnabled || this.row.sessionPersist) &&
+      (cubeSandboxId || (leaseEpoch > 1 && await this.store.wasLost(this.row.ownerSub, sandboxId)))) {
+      throw Error('sandbox-recovery-unavailable')
     }
+    if (cubeSandboxId) await this.reserve()
     this.slot = await this.store.acquireRestore(sandboxId, leaseEpoch)
   }
 
@@ -126,6 +134,8 @@ export class SandboxRun {
       }
       this.row = current
     }
+    // Don't expose a new persistent VM until the backup proxy has committed a recovery point.
+    if (!this.row.lastSnapshotId) await this.snapshot(handle, true)
     await backup.start(handle, leaseEpoch, sessionPersist, this.profilePersist)
   }
 

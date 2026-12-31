@@ -68,7 +68,7 @@ export async function restore(web, db, cube, outage, ask = operator) {
     if (synced.snapshotId) requireCheck(synced.snapshotId === fresh.last_snapshot_id, 'snapshot-mismatch')
 
     const input = await ask(outage
-      ? '隔离节点断电后输入故障 UTC 时间（ISO 8601），工具不会操作节点 > '
+      ? '隔离故障节点并确认 Cube 已清除旧实例后输入最初故障 UTC 时间（ISO 8601），工具不会操作节点 > '
       : '请隔离旧计算节点并确认旧实例已销毁（sandboxes.cube_sandbox_id 为空）后输入 ready > ')
     const failure = Date.parse(input)
     if (outage) requireCheck(input.endsWith('Z') && failure >= written && failure <= Date.now(), 'invalid-outage-time')
@@ -77,7 +77,7 @@ export async function restore(web, db, cube, outage, ask = operator) {
     const expected = await read()
     requireCheck(/^[0-9a-f]{64}$/.test(expected.last_snapshot_id || ''), 'missing-pinned-snapshot')
     const started = performance.now()
-    const next = await web.wake()
+    const next = outage ? await web.openWorkspace() : await web.wake()
     const after = await read()
     requireCheck(next === id && after.cube_sandbox_id && after.cube_sandbox_id !== before.cube_sandbox_id, 'sandbox-not-rebuilt')
     requireCheck(await host(cube, after, next) !== node, 'same-compute-node')

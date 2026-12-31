@@ -13,7 +13,7 @@ import type { GatewayCache } from '../storage/redis.js'
 import type { SyncReason } from '../storage/types.js'
 import { matchesRunningDsh, type ActiveEntry, type LifecycleEvent, type SleepCommand, type SyncSummary } from './pool-types.js'
 import type { SandboxRuntime } from './types.js'
-import type { BackupControl } from './sandbox-run.js'
+import { hasRecoveryPoint, type BackupControl } from './sandbox-run.js'
 import { logWarn } from '../server/log.js'
 
 const governanceTtlMs = 25_000
@@ -21,7 +21,7 @@ const governanceTtlMs = 25_000
 export const REDIS_ACTIVITY_GRACE_MS = 65_000
 
 export function pauseExpired(row: SandboxRecord, now: number, retentionMs: number | null | undefined): boolean {
-  return row.state === 'paused' && row.backupEnabled && !!row.lastSnapshotId && row.pausedAt != null &&
+  return row.state === 'paused' && hasRecoveryPoint(row) && row.pausedAt != null &&
     retentionMs != null && retentionMs > 0 && now - row.pausedAt >= retentionMs
 }
 
@@ -329,7 +329,8 @@ export class PoolGovernanceLoop {
       return { lost: new Set<string>() }
     })
     const allLost = new Set(lost)
-    await this.host.sandboxes.lost(lost)
+    const cleared = await this.host.sandboxes.lost(lost)
+    await Promise.all(cleared.map(id => this.host.invalidateRoute(id)))
     if (this.host.runtime.probeState) {
       // Advance even when provider probes are inconclusive. Retry from the start after the last page.
       const limit = 32

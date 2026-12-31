@@ -133,6 +133,7 @@ async function setup(t: TestContext, beforeReply?: () => Promise<void>) {
       traffic: req.headers['e2b-traffic-access-token'],
     }))
     await beforeReply?.()
+    if (req.url === '/lost' && req.headers['e2b-sandbox-id'] === cubeId) return res.writeHead(502).end('lost')
     res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': 'dsh=private' }).end(body)
   })
   cube.on('upgrade', (req, socket) => {
@@ -250,6 +251,20 @@ it('routes authenticated HTTP directly from any replica to CubeProxy with zero h
   assert.deepEqual(JSON.parse(proxied[0]!), {
     url: path, body: payload, cookie: 'dsh=shared-cookie', cubeId, port: '3081', traffic: 'cube-traffic-secret',
   })
+})
+
+it('retries a failed read once on the replacement, without ever replaying a POST', async t => {
+  const { replicaA, sendTo, cubeId, calls } = await setup(t)
+  const active = await replicaA.pool.resolveActive('alice')
+  const recovery = t.mock.method(replicaA.pool, 'recoverLost', async (_user, _sandboxId, _grant, failedId) => {
+    assert.equal(failedId, cubeId)
+    return { ...active!, handle: { ...active!.handle, id: 'replacement', cubeSandboxId: 'replacement' } }
+  })
+  assert.equal((await sendTo(replicaA, '/lost')).status, 200)
+  assert.equal((await sendTo(replicaA, '/lost', { method: 'POST', body: 'once' })).status, 502)
+  assert.equal(recovery.mock.callCount(), 2)
+  assert.equal(calls.filter(line => line.includes('once')).length, 1)
+  assert.equal(calls.filter(line => line.includes('replacement')).length, 1)
 })
 
 it('protects a completed POST body until the slow upstream response finishes', { timeout: 5000 }, async t => {
@@ -531,29 +546,31 @@ it('allows only the configured HTTPS origin for direct portal transfers', async 
   }
 })
 
-it('the browser retries a draining replica and requests reattachment without sending a prompt', async () => {
-  const script = await readFile(new URL('../public/activity.mjs', import.meta.url), 'utf8')
-  const callbacks: (() => Promise<void>)[] = []
-  const calls: string[] = []
-  const responses = [
-    new Response(null, { status: 503 }),
-    Response.json({ reconnect: true, sandbox: { state: 'running' } }),
-    Response.json({ connected: true }),
-  ]
-  runInNewContext(script, {
-    document: {}, window: { addEventListener() {} }, AbortSignal,
-    location: { reload: () => calls.push('reload') },
-    setTimeout(fn: () => Promise<void>) { callbacks.push(fn) },
-    async fetch(path: string, init: RequestInit) {
-      calls.push((init.method ?? 'GET') + ' ' + path)
-      return responses.shift()
-    },
+for (const state of ['running', 'sleeping']) {
+  it('the browser reconnects without sending a prompt when state is ' + state, async () => {
+    const script = await readFile(new URL('../public/activity.mjs', import.meta.url), 'utf8')
+    const callbacks: (() => Promise<void>)[] = []
+    const calls: string[] = []
+    const responses = [
+      new Response(null, { status: 503 }),
+      Response.json({ reconnect: true, sandbox: { state } }),
+      Response.json({ connected: true }),
+    ]
+    runInNewContext(script, {
+      document: {}, window: { addEventListener() {} }, AbortSignal,
+      location: { reload: () => calls.push('reload') },
+      setTimeout(fn: () => Promise<void>) { callbacks.push(fn) },
+      async fetch(path: string, init: RequestInit) {
+        calls.push((init.method ?? 'GET') + ' ' + path)
+        return responses.shift()
+      },
+    })
+    await callbacks.shift()!()
+    await callbacks.shift()!()
+    assert.deepEqual(calls, ['GET /_ac/api/state?connection=1', 'GET /_ac/api/state?connection=1',
+      'POST /_ac/api/reconnect', 'reload'])
   })
-  await callbacks.shift()!()
-  await callbacks.shift()!()
-  assert.deepEqual(calls, ['GET /_ac/api/state?connection=1', 'GET /_ac/api/state?connection=1',
-    'POST /_ac/api/reconnect', 'reload'])
-})
+}
 
 it('preserves backpressure and lifecycle errors on any replica', async t => {
   const { replicaB, sendTo } = await setup(t)

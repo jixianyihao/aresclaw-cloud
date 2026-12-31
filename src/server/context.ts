@@ -56,7 +56,7 @@ export function writeDomainError(res: ServerResponse, err: unknown, metrics?: Ga
       sendJson(res, 429, { error: err.message })
       return
     }
-    if (err.message === 'sandbox-pause-unavailable') {
+    if (err.message === 'sandbox-pause-unavailable' || err.message === 'sandbox-recovery-unavailable') {
       sendJson(res, 409, { error: err.message })
       return
     }

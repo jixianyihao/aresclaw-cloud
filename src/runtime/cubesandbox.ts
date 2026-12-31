@@ -323,13 +323,20 @@ export class CubeSandboxRuntime implements SandboxRuntime {
     const bindings = await this.sandboxes.listActiveBindings()
     if (!bindings.length) return { lost, running }
     const states = await this.api.listSandboxes()
+    const uncertain: string[] = []
     for (const { sandboxId, cubeSandboxId: id } of bindings) {
       const state = states.get(id)
       if (state === 'running') running.set(sandboxId, id)
-      if (state === 'running' || state === 'paused' || state === 'pausing') continue
-      if (await this.api.getStatus(id).catch(() => 0) !== 404) continue
-      this.standbyPool.dropLost(id)
-      lost.add(id)
+      else if (state !== 'paused' && state !== 'pausing') uncertain.push(id)
+    }
+    // Limit secondary probes during node outages. A partial inventory alone cannot prove a loss.
+    const batchSize = 8
+    for (let i = 0; i < uncertain.length; i += batchSize) {
+      await Promise.all(uncertain.slice(i, i + batchSize).map(async id => {
+        if (await this.probeState(id) !== 'missing') return
+        this.standbyPool.dropLost(id)
+        lost.add(id)
+      }))
     }
     return { lost, running }
   }

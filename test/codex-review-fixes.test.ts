@@ -388,11 +388,13 @@ it('keeps backup metadata truthful on periodic reuse and clears stale error when
 
   await pool.wake('alice')
   const t1 = now + 500
+  assert.equal(snapshotCalls, 1)
   const first = await pool.sync('alice', 'manual')
+  assert.equal(snapshotCalls, 2)
   assert.equal(first?.snapshotId, snap1)
   assert.equal(first?.skippedLargeFiles, 4)
   assert.equal(first?.syncedAt, t1)
-  assert.equal((await gov.getUserSandboxSummary('alice')).sandboxes[0]?.lastSyncRevision, 1)
+  assert.equal((await gov.getUserSandboxSummary('alice')).sandboxes[0]?.lastSyncRevision, 2)
 
   now += 60_000
   failManual = true
@@ -410,13 +412,13 @@ it('keeps backup metadata truthful on periodic reuse and clears stale error when
 
   // Simulate background ac-backupd / peer replica committing a NEWER snap2 with skipped=2 -> clears stale syncError!
   const t2Iso = new Date(now + 10_000).toISOString()
-  await db.rows('UPDATE sandboxes SET last_snapshot_id=?, last_synced_at=?, oversized_skipped_count=2, last_sync_revision=2 WHERE sandbox_id=?',
+  await db.rows('UPDATE sandboxes SET last_snapshot_id=?, last_synced_at=?, oversized_skipped_count=2, last_sync_revision=3 WHERE sandbox_id=?',
     snap2, t2Iso, 'alice')
   await gov.catalog.recordSyncMetrics('alice', 'alice', {
     snapshotId: snap1, syncedAt: t1, oversizedSkippedCount: 4, nextWakeAt: now,
   })
   const latest = (await gov.getUserSandboxSummary('alice')).sandboxes[0]!
-  assert.equal(latest.lastSyncRevision, 2)
+  assert.equal(latest.lastSyncRevision, 3)
   assert.equal(latest.lastSyncedAt, Date.parse(t2Iso))
   assert.equal(latest.nextWakeAt, null)
   const statusAfterPeer = await pool.getSharedStatus('alice')

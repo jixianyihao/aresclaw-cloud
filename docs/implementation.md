@@ -216,15 +216,19 @@ sequenceDiagram
         G->>D: 启动 DSH 并等待就绪
     end
     G->>D: 按需建立 DSH 登录态
+    opt 启用备份且没有已提交快照
+        G->>C: 初始化备份并生成首份快照
+        G->>P: 核对同一代次的快照 ID
+    end
     G-->>B: 返回 running 和 redirect
     B->>G: 进入 redirect 入口（/ 或 /w/{sandbox_id}/）
     G->>D: 透明转发原生 HTTP / WebSocket
 ```
 
-[创建接口](../src/server/portal-api.ts)只登记沙盒。热备需启用 `CUBE_WARM_STANDBY=1` 并匹配目标模板。直接访问未运行的沙盒时，首页重定向至门户，动态请求返回 503，WebSocket 升级连接关闭。
+[创建接口](../src/server/portal-api.ts)只登记沙盒。热备需启用 `CUBE_WARM_STANDBY=1` 并匹配目标模板。运行实例被外部终止后，首页访问或重连可触发[按快照恢复](business-domain-model.md#故障时能恢复到哪里)。其他未运行的沙盒仍需显式唤醒，首页重定向至门户，动态请求返回 503，WebSocket 升级连接关闭。
 
 <a id="handoff"></a>
-### 5.3 网关副本故障后零感知接管
+### 5.3 网关副本切换与重连
 
 ```mermaid
 sequenceDiagram

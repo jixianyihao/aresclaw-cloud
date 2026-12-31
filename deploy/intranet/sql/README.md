@@ -76,6 +76,30 @@ ON CONFLICT (code) DO NOTHING;
 - 若账号指定的模板缺失、无效或已停用，账号汇总与尚未创建的默认沙盒条目会标记 `profileUnavailable=true`，保留原绑定编码。已有命名沙盒仍可查看。网关不会改用其他镜像启动默认沙盒。
 - 更换模板绑定不会主动重建运行中或暂停的虚机，也不会批量改写已有沙盒的策略。切换前请验证旧快照与新模板兼容。
 
+## 核对历史沙盒的恢复点
+
+模板策略变更只影响新建沙盒。下列查询列出策略不一致、缺少恢复点或最近一次备份跳过大文件的沙盒。未启动的沙盒也可能没有快照。只有工作区备份开启、仓库已初始化且有已提交的快照 ID 才具备自动恢复的前提。还需核对会话策略、快照时间和实际恢复结果。
+
+```sql
+SELECT s.owner_sub, s.sandbox_id, s.cube_sandbox_id, s.sandbox_state, s.profile_code,
+       t.workspace_backup AS template_backup, s.backup_enabled, s.session_persist,
+       s.repo_initialized, s.last_snapshot_id, s.last_synced_at, s.oversized_skipped_count
+FROM sandboxes s LEFT JOIN business_templates t ON t.code = s.profile_code
+WHERE s.backup_enabled IS DISTINCT FROM t.workspace_backup
+   OR s.session_persist IS DISTINCT FROM t.session_persist
+   OR NOT s.backup_enabled OR NOT s.repo_initialized OR s.last_snapshot_id IS NULL
+   OR s.oversized_skipped_count > 0;
+```
+
+若旧沙盒明确需要启用备份，先确认原 VM 可用、来宾支持当前备份协议且数据允许进入对象存储。通过网关暂停，核对业务 ID、归属和 Cube ID 后，在仓库根目录对业务库逐条执行。保留有意禁用备份的策略。
+
+```bash
+psql -X -d aresclaw -v owner="$OWNER" -v sandbox_id="$SANDBOX_ID" -v cube_id="$CUBE_ID" \
+  -f deploy/intranet/sql/enable-sandbox-backup.sql
+```
+
+仅匹配已暂停、无有效租约和运行记录、未初始化过仓库、模板允许备份且会话策略相符的实例。返回 `UPDATE 0` 时重新核对条件。返回 `UPDATE 1` 后通过新版网关唤醒原 VM，确认首份快照和会话内容，再执行一次手动备份并复核快照 ID。启用策略本身不会生成快照。原 VM 已丢失且没有备份时，改配置无法找回数据。
+
 ## 沙盒与配额
 
 一个 `owner_sub` 可拥有多个 `sandbox_id`（默认沙盒 ID 等于账号名，其他沙盒使用 `sb-*` 随机 ID）。原生暂停和唤醒保留 `cube_sandbox_id`；销毁计算实例会清空该字段与实例凭据，重建后绑定新的 Cube 原生 ID。`lease_epoch` 用于隔离不同代的状态写入，跨副本访问运行中实例直接读 `sandboxes` 路由并直连 CubeProxy，无需切换租约。

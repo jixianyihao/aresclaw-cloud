@@ -211,7 +211,7 @@ function mountCapsule() {
 if (document.body) mountCapsule()
 else window.addEventListener('DOMContentLoaded', mountCapsule, { once: true })
 
-// During a rollout, only rebind an existing, running sandbox.
+// Rebind a live VM or recover a confirmed loss when the gateway has a snapshot.
 // User prompts and tool actions are never retried.
 let interval = 10_000
 let attempts = 0

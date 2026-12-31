@@ -17,12 +17,14 @@ async function fixture(t: TestContext, seeded = true, backupEnabled = false) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ac-recovery-'))
   const db = await openDatabase(path.join(dir, 'db'))
   const key = new SecretBox(randomBytes(32).toString('hex'))
-  const user = 'u', cubeId = 'paused-cube'
+  const user = 'u'
+  let cubeId = 'paused-cube'
   const dshPid = 313, launchPath = '/?token=fixture', template = 'ac-dsh-warm'
   const traffic = 'fixture-traffic'
   let envdToken = 'fixture-envd'
   const env = new Environments(db, 420000)
   const state = {
+    restored: [] as string[],
     connects: 0, lists: 0, creates: 0, inits: 0, deletes: 0, pauses: 0, starts: 0, stops: 0,
     vm: seeded ? 'paused' : 'missing', renewals: 0, error: 0, dshPid, login: '', lastSession: '',
     logins: 0, expireCookie: false, now: Date.now() + 60_000, pages: 0, listError: false, omit: false, detailError: false, patch: '',
@@ -32,6 +34,7 @@ async function fixture(t: TestContext, seeded = true, backupEnabled = false) {
     res.setHeader('content-type', 'application/json')
     if (req.url === '/v2/sandboxes' && req.method === 'POST') {
       state.creates++
+      if (seeded) cubeId = 'replacement-' + state.creates
       state.vm = 'running'
       return res.writeHead(201).end(JSON.stringify({ sandboxID: cubeId, envdVersion: '0.2.10', trafficAccessToken: traffic }))
     }
@@ -45,22 +48,22 @@ async function fixture(t: TestContext, seeded = true, backupEnabled = false) {
       if (state.listError || query.get('nextToken') !== 'next+/=') return res.writeHead(503).end()
       return res.end(JSON.stringify(state.omit ? [] : [{ sandboxID: cubeId, state: state.vm }]))
     }
-    if (req.url === '/v2/sandboxes/paused-cube/connect' && req.method === 'POST') {
+    if (req.url === `/v2/sandboxes/${cubeId}/connect` && req.method === 'POST') {
       state.connects++
       if (state.error) return res.writeHead(state.error).end(JSON.stringify({ message: 'failed' }))
       state.vm = 'running'
       return res.end(JSON.stringify({ sandboxID: cubeId, envdVersion: '0.2.10' }))
     }
-    if (req.url === '/sandboxes/paused-cube/pause') {
+    if (req.url === `/sandboxes/${cubeId}/pause`) {
       state.pauses++
       state.vm = 'paused'
       return res.writeHead(204).end()
     }
-    if (req.url === '/sandboxes/paused-cube/timeout') {
+    if (req.url === `/sandboxes/${cubeId}/timeout`) {
       state.renewals++
       return res.writeHead(state.vm === 'missing' ? 404 : 204).end()
     }
-    if (req.url === '/sandboxes/paused-cube') {
+    if (req.url === `/sandboxes/${cubeId}`) {
       if (state.detailError) return res.writeHead(503).end('{}')
       if (state.vm === 'missing') return res.writeHead(404).end('{}')
       if (req.method === 'DELETE') {
@@ -97,6 +100,7 @@ async function fixture(t: TestContext, seeded = true, backupEnabled = false) {
       return res.end(JSON.stringify({ processes: [{ pid: state.dshPid, config: { cmd: '/bin/bash', args: ['-c', 'exec /opt/dsh/node_modules/.bin/dsh --profile web'] } }] }))
     }
     if (req.url === launchPath) {
+      if (state.vm === 'missing') return res.writeHead(404).end()
       state.logins++
       state.login = req.headers.cookie ?? ''
       return res.writeHead(302, { 'set-cookie': 'dsh=renewed; Path=/; HttpOnly' }).end()
@@ -148,7 +152,7 @@ async function fixture(t: TestContext, seeded = true, backupEnabled = false) {
     async start() {},
     async stop() {},
     async refresh() {},
-    async restore() {},
+    async restore(_handle: unknown, _epoch: unknown, snapshot: string) { state.restored.push(snapshot) },
     async snapshot(h: { sandboxId?: string; user: string }, epoch: string | number | bigint) {
       const id = 'a'.repeat(64)
       await defaultSandboxes.update(h.sandboxId ?? h.user, Number(epoch), { lastSnapshotId: id })
@@ -174,6 +178,108 @@ async function fixture(t: TestContext, seeded = true, backupEnabled = false) {
   }
   return { processPool, db, sandboxes: defaultSandboxes, state, user, id: cubeId, env, cfg, key }
 }
+
+it('probes only the failed VM, coalesces failures and ignores unavailable or superseded bindings', async t => {
+  const { processPool, state, user, id, sandboxes, db } = await fixture(t, true, true)
+  const pool = processPool()
+  await pool.wake(user)
+  const probe = t.mock.method(CubeSandboxRuntime.prototype, 'probeState', async () => 'unknown' as const)
+  const check = () => pool.checkMissing(user, user, id)
+  assert.deepEqual(await Promise.all([check(), check()]), [false, false])
+  assert.equal(probe.mock.callCount(), 1)
+  assert.equal(state.pages, 0)
+  assert.equal((await sandboxes.get(user))?.cubeSandboxId, id)
+  probe.mock.mockImplementation(async () => {
+    await db.rows('UPDATE sandboxes SET cube_sandbox_id=?,lease_epoch=lease_epoch+1 WHERE sandbox_id=?', 'new', user)
+    return 'missing'
+  })
+  assert.equal(await check(), false)
+  assert.equal((await sandboxes.get(user))?.cubeSandboxId, 'new')
+  await pool.resolveActive(user)
+  await pool.shutdownAll()
+})
+
+for (const background of [false, true]) {
+  it('recovers a lost running VM from its exact snapshot once, reconciled=' + background, async t => {
+    const { processPool, state, db, user, id } = await fixture(t, true, true)
+    const pool = processPool(1, true)
+    await pool.wake(user)
+    const snapshot = 'b'.repeat(64)
+    await db.rows('UPDATE sandboxes SET last_snapshot_id=? WHERE sandbox_id=?', snapshot, user)
+    state.vm = 'missing'
+    state.omit = true
+    if (background) await pool.tick()
+    const recover = () => pool.recoverLost(user, user, undefined, background ? undefined : id)
+    const [first, second] = await Promise.all([recover(), recover()])
+    assert.ok(first && second)
+    assert.notEqual(first.handle.id, id)
+    assert.equal(first.handle.id, second.handle.id)
+    assert.equal(state.creates, 1)
+    assert.deepEqual(state.restored, [snapshot])
+    await pool.sleep(user)
+    assert.equal(await pool.recoverLost(user, user), null)
+    assert.equal(state.creates, 1)
+    await pool.shutdownAll()
+  })
+}
+
+it('recovers a peer route when the old VM disappears before the DSH handshake', async t => {
+  const { processPool, state, user, id } = await fixture(t, true, true)
+  const first = processPool()
+  await first.wake(user)
+  const peer = processPool(1, true)
+  state.vm = 'missing'
+  const grant = { user, accessToken: async () => 'fixture-oauth', expired: () => false }
+  const active = await peer.resolveActive(user, grant)
+  assert.ok(active && active.handle.id !== id)
+  assert.equal(state.creates, 1)
+  await first.shutdownAll()
+  await peer.shutdownAll()
+})
+
+it('reports a restoration in progress as waking on the other gateway', async t => {
+  const { processPool, user, db } = await fixture(t)
+  await db.rows("UPDATE sandboxes SET sandbox_state='restoring',restore_deadline=datetime('now','+5 minutes') WHERE sandbox_id=?", user)
+  assert.equal((await processPool().getSharedStatus(user)).state, 'waking')
+})
+
+it('retains a confirmed loss after a failed allocation but respects a later deliberate stop', async t => {
+  const { processPool, state, user, id } = await fixture(t, true, true)
+  const pool = processPool(1, true)
+  await pool.wake(user)
+  state.vm = 'missing'
+  t.mock.method(CubeSandboxRuntime.prototype, 'create', async () => { throw Error('capacity') }, { times: 1 })
+  await assert.rejects(pool.recoverLost(user, user, undefined, id), /capacity/)
+  assert.ok(await pool.recoverLost(user, user))
+  await pool.forceStop(user)
+  assert.equal(await pool.recoverLost(user, user), null)
+  assert.equal(state.creates, 1)
+  await pool.shutdownAll()
+})
+
+it('never creates an empty replacement for a lost persistent VM with no recovery point', async t => {
+  const { processPool, db, state, user, id } = await fixture(t, true, true)
+  const pool = processPool(1, true)
+  await pool.wake(user)
+  await db.rows('UPDATE sandboxes SET last_snapshot_id=NULL WHERE sandbox_id=?', user)
+  state.vm = 'missing'
+  assert.equal(await pool.recoverLost(user, user, undefined, id), null)
+  await assert.rejects(pool.wake(user), /sandbox-recovery-unavailable/)
+  assert.equal(state.creates, 0)
+  await pool.shutdownAll()
+})
+
+it('does not return a stale local VM when explicitly woken after external termination', async t => {
+  const { processPool, state, user } = await fixture(t, true, true)
+  const pool = processPool(1, true)
+  await pool.wake(user)
+  state.vm = 'missing'
+  state.error = 404
+  await pool.wake(user)
+  assert.equal(state.creates, 1)
+  assert.equal(state.pages, 0)
+  await pool.shutdownAll()
+})
 
 it('resumes a paused sandbox from unified sandboxes row across gateway restart', async t => {
   const { processPool, sandboxes, state, user, id: cubeId } = await fixture(t)
@@ -377,6 +483,39 @@ it('hands off confirmed pauses across gateways with fresh DSH authentication and
   assert.equal(state.creates, 0)
   await second.sleep(user)
   await second.shutdownAll()
+})
+
+it('bounds secondary probes to eight and ignores unknown node state and ordinary inventory entries', async t => {
+  const { cfg, sandboxes, key } = await fixture(t)
+  const runtime = new CubeSandboxRuntime(cfg, 360000, path.resolve('guest'), undefined, sandboxes, key)
+  const ids = Array.from({ length: 22 }, (_, i) => 'vm' + i)
+  t.mock.method(sandboxes, 'listActiveBindings', async () =>
+    ids.map(id => ({ sandboxId: id, ownerSub: 'u', cubeSandboxId: id, state: 'running' as const })))
+  t.mock.method(runtime.api, 'listSandboxes', async () =>
+    new Map([['vm0', 'running'], ['vm1', 'paused'], ['vm2', 'pausing'], ['vm3', 'unknown']]))
+  let active = 0, peak = 0
+  const seen: string[] = []
+  t.mock.method(runtime, 'probeState', async (id: string) => {
+    seen.push(id)
+    peak = Math.max(peak, ++active)
+    await new Promise(resolve => setImmediate(resolve))
+    active--
+    return id === 'vm21' ? 'missing' : 'unknown'
+  })
+  const { lost, running } = await runtime.reconcile()
+  assert.deepEqual(seen, ids.slice(3))
+  assert.equal(peak, 8)
+  assert.deepEqual([...lost], ['vm21'])
+  assert.deepEqual([...running], [['vm0', 'vm0']])
+})
+
+it('requires a detail 404 even when timeout renewal reports 404', async t => {
+  const { cfg, sandboxes, key, state, id } = await fixture(t, false)
+  const runtime = new CubeSandboxRuntime(cfg, 360000, path.resolve('guest'), undefined, sandboxes, key)
+  state.detailError = true
+  await assert.rejects(runtime.extendById(id, 60000), /timeout HTTP 404/)
+  state.detailError = false
+  assert.equal(await runtime.extendById(id, 60000), false)
 })
 
 it('reconciles every 30 seconds, tolerates incomplete lists and clears only confirmed losses', async t => {

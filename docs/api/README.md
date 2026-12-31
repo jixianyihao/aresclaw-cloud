@@ -87,7 +87,7 @@
 | 唤醒或复用当前用户的沙盒 | `POST /_ac/api/wake` | 查询 sandbox_id（可选） |
 | 立即备份沙盒 | `POST /_ac/api/sync` | 查询 sandbox_id（可选） |
 | 保存数据并休眠沙盒 | `POST /_ac/api/sleep` | 查询 sandbox_id（可选） |
-| 重连运行中的沙盒 | `POST /_ac/api/reconnect` | 查询 sandbox_id（可选） |
+| 重连运行中的沙盒或恢复已确认丢失且有快照的实例 | `POST /_ac/api/reconnect` | 查询 sandbox_id（可选） |
 
 <a id="s1-2"></a>
 ### 发消息与选模型

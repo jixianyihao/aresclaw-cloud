@@ -487,7 +487,7 @@
         ],
         "operationId": "state",
         "summary": "查询沙盒状态和最近同步时间",
-        "description": "默认返回当前沙盒和归档状态。带 connection 参数时返回 sandbox_id、sandbox.state、reconnect 和可选的 sandbox.sessionsExcluded。休眠处理中为 syncing，完成后才进入 paused 或 sleeping。",
+        "description": "默认返回当前沙盒和归档状态。带 connection 参数时返回 sandbox_id、sandbox.state、reconnect 和可选的 sandbox.sessionsExcluded。休眠处理中为 syncing，恢复中为 waking。先检查 reconnect，值为 true 时即使状态为 sleeping 也应发起重连。",
         "security": [
           {
             "WebSession": []
@@ -667,7 +667,7 @@
         ],
         "operationId": "wake",
         "summary": "唤醒或复用当前用户的沙盒",
-        "description": "根据 sandbox_id 复用、恢复或创建计算实例。state=running 后从 redirect 进入 DSH。实例重建后仍使用同一 sandbox_id。",
+        "description": "根据 sandbox_id 复用、恢复或创建计算实例。state=running 后从 redirect 进入 DSH。实例重建后仍使用同一 sandbox_id。持久沙盒丢失且没有可用恢复点时返回 409，错误为 sandbox-recovery-unavailable 或 sandbox-pause-unavailable。",
         "security": [
           {
             "WebSession": []
@@ -1520,8 +1520,8 @@
           "网站功能 / 登录与沙盒"
         ],
         "operationId": "reconnect",
-        "summary": "重连运行中的沙盒",
-        "description": "仅尝试重新绑定当前运行的实例。无法连接时返回 409，可重新查询状态。",
+        "summary": "重连运行中的沙盒或恢复已确认丢失且有快照的实例",
+        "description": "优先绑定运行中的实例。确认实例丢失并有可用快照时，按原 sandbox_id 重建。主动暂停或停止后不会自动启动。无法重连时返回 409，可重新查询状态。不会自动重发用户消息。",
         "security": [
           {
             "WebSession": []
@@ -1572,6 +1572,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "$ref": "#/components/responses/Http429"
           },
           "503": {
             "$ref": "#/components/responses/Http503"

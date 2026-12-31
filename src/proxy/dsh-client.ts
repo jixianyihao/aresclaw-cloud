@@ -9,6 +9,10 @@ export interface DshRpcError {
 
 export class DshSessionExpired extends Error {}
 
+export class DshUnavailable extends Error {
+  constructor(readonly instanceId: string, message: string) { super(message) }
+}
+
 export class DshRpcFailure extends Error {
   constructor(method: string, readonly code: string) {
     super(`DSH RPC ${method} failed: ${code}`)
@@ -42,6 +46,7 @@ export async function authenticateDsh(handle: SandboxHandle, launchPath: string,
       if (cookie && [200, 302, 303, 307].includes(res.status)) {
         return cookie
       }
+      if (res.status === 404) throw new DshUnavailable(handle.id, 'DSH auth failed with HTTP 404')
       if (res.status < 500) {
         throw new Error(`DSH auth failed with HTTP ${res.status}`)
       }
@@ -51,7 +56,7 @@ export async function authenticateDsh(handle: SandboxHandle, launchPath: string,
     }
     await new Promise((r) => setTimeout(r, 300 + attempt * 150))
   }
-  throw new Error(`Unable to authenticate with DSH Web: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
+  throw new DshUnavailable(handle.id, `Unable to authenticate with DSH Web: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
 }
 
 export async function dshRpc<T = unknown>(

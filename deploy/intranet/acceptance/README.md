@@ -16,7 +16,7 @@
 
 `chat` 和 `reconnect` 可通过 `AC_CHECK_PG` 提供业务库只读连接，核对两次对话期间 `sandboxes.cube_sandbox_id` 是否相同。未提供时只检查原沙盒和原会话，`sameInstance` 返回 `null`。
 
-`cycle` 和 `outage` 需要启用备份的默认沙盒以及两台能调度相同模板的计算节点。重建前后 `sandbox_id` 应保持不变，`cube_sandbox_id` 与宿主机应变化。
+`cycle` 和 `outage` 需要启用工作区与会话备份的默认沙盒以及两台能调度相同模板的计算节点。重建前后 `sandbox_id` 应保持不变，`cube_sandbox_id` 与宿主机应变化。`cycle` 显式调用唤醒接口。`outage` 在运维确认节点已隔离、旧实例已清除后只访问一次原首页，不跟随跳转，也不补调唤醒接口。输入最初故障时间，`outageToReadSeconds` 包含人工隔离和确认的等待时间。参见[故障恢复验收](../production/README.md#沙盒故障恢复验收)。
 
 ### 滚动更新验收
 

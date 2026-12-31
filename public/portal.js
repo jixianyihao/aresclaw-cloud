@@ -86,7 +86,8 @@ async function api(path, options = {}) {
 const actionErrors = {
   'sandbox-busy': '沙盒正在使用中，请稍后重试。',
   'background-task-active': '任务仍在执行，请在任务结束后重试。',
-  'sandbox-pause-unavailable': '暂时无法恢复沙盒，请稍后重试。',
+  'sandbox-pause-unavailable': '原沙盒不可用，当前没有可用备份。请联系管理员。',
+  'sandbox-recovery-unavailable': '原沙盒已丢失，没有可用备份。请联系管理员。',
   'sandbox-busy-or-missing': '沙盒不存在或正在使用中，暂时无法删除。',
   'sandbox-not-found': '目标沙盒不存在或已被删除。',
   'sandbox-forbidden': '无权访问该沙盒。',
@@ -264,8 +265,8 @@ async function refresh() {
   el('metricState').textContent = pill.textContent
   el('metricIdle').textContent = selected?.name || '默认沙盒'
 
-  el('metricSnapshot').textContent = sb.lastSnapshotId ? sb.lastSnapshotId.slice(0, 12) : (sb.lastSyncedAt ? '本地持久' : '尚未备份')
-  el('metricSynced').textContent = sb.lastSyncedAt ? `上次备份于 ${fmtTime(sb.lastSyncedAt)}` : '重要文件请及时下载'
+  el('metricSnapshot').textContent = sb.lastSnapshotId ? sb.lastSnapshotId.slice(0, 12) : '尚未备份'
+  el('metricSynced').textContent = sb.lastSnapshotId && sb.lastSyncedAt ? `上次备份于 ${fmtTime(sb.lastSyncedAt)}` : '重要文件请及时下载'
   el('metricProfile').textContent = selected ? profileBadge(selected.profileCode) : '标准'
   el('metricSkillNote').textContent = selected?.profileUnavailable ? '暂不可用'
     : selected?.allowSkillInstall ? '支持安装个人技能' : '使用预装技能'

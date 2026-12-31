@@ -74,7 +74,9 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
   })
 
   app.post('/_ac/api/reconnect', async (req, reply) => {
-    const active = await ctx.reconnect(req.acSession!, req.acSandboxId!)
+    const session = req.acSession!
+    const active = await ctx.reconnect(session, req.acSandboxId!) ??
+      await pool.recoverLost?.(session.user, req.acSandboxId!, sessions.dshGrant(session))
     return reply.code(active ? 200 : 409).send({ connected: Boolean(active) })
   })
 
@@ -87,7 +89,8 @@ export async function portalRoutes(app: FastifyInstance, ctx: ServerContext): Pr
     if (url.pathname === '/_ac/api/state' && req.method === 'GET' && url.searchParams.has('connection')) {
       const status = await ctx.resolveStatus(session.user, sandboxId)
       const active = status.state === 'running' ? await ctx.resolveActive(session, sandboxId) : null
-      const needReconnect = status.state === 'running' && !active
+      const needReconnect = (status.state === 'running' && !active) ||
+        (status.state === 'sleeping' && !!status.lastSnapshotId && !!await pool.canRecover?.(session.user, sandboxId))
       return reply.code(200).send({ reconnect: needReconnect, sandbox_id: sandboxId,
         sandbox: { state: status.state, sessionsExcluded: status.sessionsExcluded } })
     }

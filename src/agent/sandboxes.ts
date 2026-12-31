@@ -358,7 +358,8 @@ export class Sandboxes {
 
   async expiredPauses(beforeMs: number, limit: number, afterId = ''): Promise<string[]> {
     const rows = await this.db.rows<{ sandbox_id: string }>(`SELECT sandbox_id FROM sandboxes s
-      WHERE sandbox_state='paused' AND backup_enabled=TRUE AND paused_at<=? AND sandbox_id>?
+      WHERE sandbox_state='paused' AND backup_enabled AND repo_initialized AND last_snapshot_id IS NOT NULL
+      AND paused_at<=? AND sandbox_id>?
       AND NOT EXISTS (SELECT 1 FROM ac_environments e WHERE e.account=s.sandbox_id AND e.expires_ms>db_now_ms())
       ORDER BY sandbox_id LIMIT ?`, this.date(beforeMs), afterId, limit)
     return rows.map(row => row.sandbox_id)
@@ -432,26 +433,44 @@ export class Sandboxes {
     })
   }
 
-  /** Only for confirmed provider 404s. */
-  async lost(ids: ReadonlySet<string>): Promise<void> {
+  // Failed allocations advance the epoch but do not supersede the last running VM.
+  async wasLost(user: string, sandboxId: string): Promise<boolean> {
+    const [last] = await this.db.rows(`SELECT end_reason FROM sandbox_runs
+      WHERE owner_sub=? AND sandbox_id=? AND cube_sandbox_id IS NOT NULL AND ended_at IS NOT NULL
+        AND end_reason NOT IN ('startup-failed','restore-failed')
+      ORDER BY lease_epoch DESC, ended_at DESC,
+        CASE WHEN end_reason IN ('lost','provider-not-found') THEN 1 ELSE 0 END LIMIT 1`, user, sandboxId)
+    return last?.end_reason === 'lost' || last?.end_reason === 'provider-not-found'
+  }
+
+  /** Only for confirmed provider 404s. Return the business IDs whose routes were cleared. */
+  async lost(ids: ReadonlySet<string>, expected?: SandboxRecord): Promise<string[]> {
+    const cleared: string[] = []
     const all = [...ids]
     for (let i = 0; i < all.length; i += 100) {
       const batch = all.slice(i, i + 100)
       await this.db.write('aresclaw.lost', async rows => {
-        const gone = await rows(`SELECT s.sandbox_id,s.lease_epoch,s.cube_sandbox_id,s.sandbox_state,s.backup_enabled
+        const gone = await rows(`SELECT s.sandbox_id,s.lease_epoch,s.cube_sandbox_id,s.sandbox_state,s.pending_action,
+            s.backup_enabled,s.repo_initialized,s.last_snapshot_id
           FROM sandboxes s LEFT JOIN ac_environments e ON e.account=s.sandbox_id
           WHERE (e.expires_ms IS NULL OR e.expires_ms<=db_now_ms()) AND s.cube_sandbox_id IN (${batch.map(() => '?').join(',')})
           AND s.sandbox_state IN ('running','pausing','paused','restoring')${this.lock ? ' FOR UPDATE OF s' : ''}`, ...batch)
         for (const row of gone) {
+          if (expected && (row.sandbox_id !== expected.sandboxId || Number(row.lease_epoch) !== expected.leaseEpoch ||
+            row.cube_sandbox_id !== expected.cubeSandboxId || row.sandbox_state !== 'running' || row.pending_action)) continue
           const args = [String(row.sandbox_id), Number(row.lease_epoch), String(row.cube_sandbox_id)]
-          if (row.sandbox_state !== 'paused' || row.backup_enabled) {
+          if (row.sandbox_state !== 'paused' || (row.backup_enabled && row.repo_initialized && row.last_snapshot_id)) {
             await rows(`${terminateSql} WHERE sandbox_id=? AND lease_epoch=? AND cube_sandbox_id=?`, ...args)
+            cleared.push(String(row.sandbox_id))
           }
-          await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason='provider-not-found'
-            WHERE sandbox_id=? AND lease_epoch<=? AND (cube_sandbox_id=? OR cube_sandbox_id IS NULL) AND ended_at IS NULL`, ...args)
+          const reason = row.sandbox_state === 'restoring' ? 'startup-failed'
+            : row.sandbox_state === 'running' && !row.pending_action ? 'provider-not-found' : 'destroyed'
+          await rows(`UPDATE sandbox_runs SET ended_at=CURRENT_TIMESTAMP,end_reason=?
+            WHERE sandbox_id=? AND lease_epoch<=? AND (cube_sandbox_id=? OR cube_sandbox_id IS NULL) AND ended_at IS NULL`, reason, ...args)
         }
       })
     }
+    return cleared
   }
 
   async ownsRestore(row: SandboxRecord, holder: string, cubeId: string): Promise<boolean> {

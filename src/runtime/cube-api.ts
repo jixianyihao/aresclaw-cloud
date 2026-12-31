@@ -53,7 +53,7 @@ export class CubeApiClient {
     })
     await response.body?.cancel()
     if (response.ok) return true
-    if (response.status === 404) return false
+    if (response.status === 404 && await this.probeState(cubeSandboxId) === 'missing') return false
     throw new Error('CubeSandbox timeout HTTP ' + response.status)
   }
 

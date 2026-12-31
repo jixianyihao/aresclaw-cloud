@@ -60,6 +60,17 @@ export class Gateway {
     return data.sandbox_id
   }
 
+  async openWorkspace() {
+    const res = await fetch(this.origin + '/', {
+      headers: { ...this.headers, accept: 'text/html' }, redirect: 'manual', signal: AbortSignal.timeout(300_000),
+    })
+    await res.body?.cancel()
+    requireCheck(res.status === 200 && res.headers.get('content-type')?.startsWith('text/html'), 'workspace-not-restored')
+    const state = await this.state()
+    requireCheck(state.state === 'running', 'workspace-not-running')
+    return state.sandbox_id
+  }
+
   async rpc(method, request) {
     return this.rpcArgs(method, { request })
   }

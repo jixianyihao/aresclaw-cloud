@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { plan } from '../deploy/intranet/acceptance/probe.mjs'
 import { run } from '../deploy/intranet/acceptance/run.mjs'
-import { continuity, longTask } from '../deploy/intranet/acceptance/web.mjs'
+import { continuity, Gateway, longTask } from '../deploy/intranet/acceptance/web.mjs'
 
 const credentials = {
   AC_CHECK_ORIGIN: 'https://lab.invalid', AC_CHECK_ACCOUNT: 'lab', AC_CHECK_COOKIE: 'cookie=PRIVATE',
@@ -27,6 +27,22 @@ test('mismatched web account or non-disposable sandbox stops after state GET', a
   await assert.rejects(run(['failed-restore', '--isolated'], { ...credentials, AC_CHECK_ACCOUNT: 'other' }), /wrong-account/)
   await assert.rejects(run(['failed-restore', '--isolated'], credentials), /disposable/)
   assert.deepEqual(requests, ['GET /_ac/api/state', 'GET /_ac/api/state'])
+})
+
+test('outage verification rejects a portal redirect and never calls wake to rescue a failed navigation', async t => {
+  const web = new Gateway(credentials.AC_CHECK_ORIGIN, credentials.AC_CHECK_COOKIE, 'lab')
+  const requests: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname
+    requests.push((init.method ?? 'GET') + ' ' + path)
+    if (path === '/_ac/api/state') return Response.json({ user: 'lab', sandbox_id: 'lab', sandbox: { state: 'running' } })
+    assert.equal(init.redirect, 'manual')
+    if (requests.length === 1) return new Response(null, { status: 303, headers: { location: '/_ac/' } })
+    return new Response('<html></html>', { headers: { 'content-type': 'text/html' } })
+  })
+  await assert.rejects(web.openWorkspace(), /workspace-not-restored/)
+  assert.equal(await web.openWorkspace(), 'lab')
+  assert.deepEqual(requests, ['GET /', 'GET /', 'GET /_ac/api/state'])
 })
 
 test('guest allowlist and deny witness must agree with the address plan', () => {
@@ -200,7 +216,7 @@ test('cycle recovery requires the complete restored file even if chat repeats th
   let verifyMode = 'missing'
   let writtenFile = ''
 
-  const runRestore = async () => {
+  const runRestore = async (outage = false) => {
     step = 0
     writtenPayload = ''
     let cubeId = 'cube-1'
@@ -224,8 +240,16 @@ test('cycle recovery requires the complete restored file even if chat repeats th
     const web = {
       account: 'lab',
       async wake() {
+        assert.ok(!outage || step === 0, 'outage must recover without a second wake')
         step++
         if (step === 2) { cubeId = 'cube-2'; epoch = '2' }
+        return 'lab'
+      },
+      async openWorkspace() {
+        assert.ok(outage)
+        step++
+        cubeId = 'cube-2'
+        epoch = '2'
         return 'lab'
       },
       async state() { return { sandbox_id: 'lab' } },
@@ -258,7 +282,7 @@ test('cycle recovery requires the complete restored file even if chat repeats th
         return { response: writtenPayload }
       },
     }
-    await restore(web, db, cube, false, async () => 'ready')
+    await restore(web, db, cube, outage, async () => outage ? new Date().toISOString() : 'ready')
   }
 
   await assert.rejects(runRestore, /fixture-verify-failed/)
@@ -267,6 +291,7 @@ test('cycle recovery requires the complete restored file even if chat repeats th
 
   verifyMode = 'real-payload'
   await runRestore()
+  await runRestore(true)
 })
 
 test('long task never polls during quiet window and rejects a short turn despite elapsed client timer', async t => {

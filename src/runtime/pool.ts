@@ -6,9 +6,9 @@ import type { UserGovernanceStore } from '../agent/governance.js'
 import { InvalidBusinessTemplate, type SandboxProfile } from '../agent/templates.js'
 import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
 import { lifecycleTiming, sessionsExcluded } from './lifecycle-policy.js'
-import { SandboxRun, type BackupControl } from './sandbox-run.js'
+import { hasRecoveryPoint, SandboxRun, type BackupControl } from './sandbox-run.js'
 import type { SyncReason } from '../storage/types.js'
-import { DshSessionExpired, ensureWorkspaceBound } from '../proxy/dsh-client.js'
+import { DshSessionExpired, DshUnavailable, ensureWorkspaceBound } from '../proxy/dsh-client.js'
 import type { WebGrant } from '../auth/web-oauth.js'
 import type { GuestControl, SandboxHandle, SandboxRuntime } from './types.js'
 import { GovernanceObserver } from './governance-observer.js'
@@ -75,6 +75,7 @@ export class AccountSandboxPool {
 
   private readonly entries = new Map<string, ActiveEntry>()
   private readonly locks = new Map<string, Promise<void>>()
+  private readonly checking = new Map<string, Promise<boolean>>()
   private readonly busyUsers = new Set<string>()
   private readonly events = new Map<string, LifecycleEvent[]>()
   private readonly pins = new Map<string, number>()
@@ -333,16 +334,81 @@ export class AccountSandboxPool {
 
   invalidateRoute(sandboxId: string): Promise<void> { return this.router.invalidateRoute(sandboxId) }
   getActive(user: string, grant?: WebGrant, sandboxId = user) { return this.router.getActive(user, grant, sandboxId) }
-  resolveActive(user: string, grant?: WebGrant, sandboxId = user) { return this.router.resolveActive(user, grant, sandboxId) }
-  rebindRunning(user: string, grant?: WebGrant, sandboxId = user) { return this.router.rebindRunning(user, grant, sandboxId) }
+  resolveActive(user: string, grant?: WebGrant, sandboxId = user) {
+    return this.router.resolveActive(user, grant, sandboxId)
+      .catch(error => this.recoverHandshake(error, user, sandboxId, grant))
+  }
+  rebindRunning(user: string, grant?: WebGrant, sandboxId = user) {
+    return this.router.rebindRunning(user, grant, sandboxId)
+      .catch(error => this.recoverHandshake(error, user, sandboxId, grant))
+  }
+
+  private async recoverHandshake(error: unknown, user: string, sandboxId: string, grant?: WebGrant) {
+    if (error instanceof DshUnavailable) {
+      const active = await this.recoverLost(user, sandboxId, grant, error.instanceId)
+      if (active) return active
+    }
+    throw error
+  }
   rebindExisting(user: string, grant?: WebGrant, sandboxId = user) { return this.router.rebindRunning(user, grant, sandboxId) }
   rejectWebCookie(grant: WebGrant | undefined, cookie: string, sandboxId?: string) {
     this.router.rejectWebCookie(grant, cookie, sandboxId)
   }
 
-  async recoverExisting(user: string, expectedId: string, sandboxId = user): Promise<boolean> {
-    const status = await this.getSharedStatus(user, sandboxId)
-    return status.state === 'running' && status.id === expectedId
+  // Only a failed proxy request or an explicit wake probes Cube. Coalesce a page's concurrent failures.
+  async checkMissing(user: string, sandboxId: string, cubeId: string): Promise<boolean> {
+    if (!this.runtime.probeState) return false
+    const key = JSON.stringify([user, sandboxId, cubeId])
+    let pending = this.checking.get(key)
+    if (!pending) {
+      pending = this.confirmLoss(user, sandboxId, cubeId).finally(() => this.checking.delete(key))
+      this.checking.set(key, pending)
+    }
+    return pending
+  }
+
+  private async confirmLoss(user: string, sandboxId: string, cubeId: string) {
+    const before = await this.sandboxes.get(sandboxId)
+    if (before?.ownerSub !== user || before.state !== 'running' || before.cubeSandboxId !== cubeId) return false
+    if (await this.runtime.probeState!(cubeId) !== 'missing') return false
+    return this.withUserLock(sandboxId, async () => {
+      const cleared = await this.sandboxes.lost(new Set([cubeId]), before)
+      if (!cleared.length) return false
+      const local = this.entries.get(sandboxId)
+      if (local?.handle.id === cubeId) {
+        this.detachLocalEntry(sandboxId, local)
+        this.onSandboxDestroyed?.(local.handle)
+      }
+      await this.invalidateRoute(sandboxId)
+      this.emit(sandboxId, 'error', 'sandbox-lost')
+      return true
+    })
+  }
+
+  async canRecover(user: string, sandboxId: string) {
+    const row = await this.sandboxes.get(sandboxId)
+    return row?.ownerSub === user && row.state === 'terminated' && hasRecoveryPoint(row) &&
+      this.sandboxes.wasLost(user, sandboxId)
+  }
+
+  async recoverLost(user: string, sandboxId: string, grant?: WebGrant, failedId?: string) {
+    if (grant && grant.user !== user) return null
+    if (failedId) await this.checkMissing(user, sandboxId, failedId)
+    return this.withUserLock(sandboxId, async () => {
+      const row = await this.sandboxes.get(sandboxId)
+      if (row?.ownerSub !== user) return null
+      if (row.state === 'running' && row.cubeSandboxId !== failedId) {
+        return this.router.resolveActive(user, grant, sandboxId, { row, publish: false })
+      }
+      if (row.state !== 'terminated' || !hasRecoveryPoint(row)) return null
+      return this.withTransitionLock(sandboxId, async owner => {
+        if (!await this.canRecover(user, sandboxId)) return null
+        const stale = this.entries.get(sandboxId)
+        if (stale) this.detachLocalEntry(sandboxId, stale)
+        const profile = await this.resolveProfile(user, row.profileCode)
+        return this.bootFreshOrRecovered(user, sandboxId, profile, grant, owner)
+      })
+    })
   }
 
   private setLastRedisActivity(sandboxId: string, now: number): void {
@@ -570,6 +636,9 @@ export class AccountSandboxPool {
       skippedLargeFiles: row.oversizedSkippedCount,
       lastSyncedAt: row.lastSyncedAt,
       lastSnapshotId: row.lastSnapshotId,
+    }
+    if (row.state === 'restoring' && row.restoreDeadline && row.restoreDeadline > this.clock()) {
+      return { ...status, state: 'waking' }
     }
     if (row.cubeSandboxId && (row.state === 'running' || row.state === 'pausing' || row.state === 'paused')) {
       const idleMs = view === 'full' && row.state === 'running' ? (await this.effectiveTiming(user, row)).idleMs : null
@@ -956,6 +1025,9 @@ export class AccountSandboxPool {
   async wake(user: string, grant?: WebGrant, sandboxId = user) {
     if (grant && grant.user !== user) throw new Error('OAuth account mismatch')
     const row = await this.assertOwnedSandbox(user, sandboxId)
+    if (row?.state === 'running' && row.cubeSandboxId && this.entries.get(sandboxId)?.state === 'running') {
+      await this.checkMissing(user, sandboxId, row.cubeSandboxId)
+    }
     const active = this.pendingActivity.get(sandboxId)
     if (row?.state === 'running' && active && active > row.lastActiveAt) {
       await this.sandboxes.touch(new Map([[sandboxId, active]]))

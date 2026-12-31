@@ -218,7 +218,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "GET",
               "path": "/_ac/api/state",
               "auth": "网站登录",
-              "note": "默认返回当前沙盒和归档状态。带 connection 参数时返回 sandbox_id、sandbox.state、reconnect 和可选的 sandbox.sessionsExcluded。休眠处理中为 syncing，完成后才进入 paused 或 sleeping。",
+              "note": "默认返回当前沙盒和归档状态。带 connection 参数时返回 sandbox_id、sandbox.state、reconnect 和可选的 sandbox.sessionsExcluded。休眠处理中为 syncing，恢复中为 waking。先检查 reconnect，值为 true 时即使状态为 sleeping 也应发起重连。",
               "example": "",
               "params": "查询 connection（可选），查询 sandbox_id（可选）",
               "codes": "200"
@@ -254,7 +254,7 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
               "verb": "POST",
               "path": "/_ac/api/wake",
               "auth": "网站登录",
-              "note": "根据 sandbox_id 复用、恢复或创建计算实例。state=running 后从 redirect 进入 DSH。实例重建后仍使用同一 sandbox_id。",
+              "note": "根据 sandbox_id 复用、恢复或创建计算实例。state=running 后从 redirect 进入 DSH。实例重建后仍使用同一 sandbox_id。持久沙盒丢失且没有可用恢复点时返回 409，错误为 sandbox-recovery-unavailable 或 sandbox-pause-unavailable。",
               "example": "",
               "params": "查询 sandbox_id（可选）",
               "codes": "200"
@@ -286,11 +286,11 @@ pre{font:13px/1.65 var(--code);color:#dff3f4;background:#102c3d;border-radius:8p
             {
               "key": "reconnect",
               "sub": "唤醒、同步与休眠",
-              "title": "重连运行中的沙盒",
+              "title": "重连运行中的沙盒或恢复已确认丢失且有快照的实例",
               "verb": "POST",
               "path": "/_ac/api/reconnect",
               "auth": "网站登录",
-              "note": "仅尝试重新绑定当前运行的实例。无法连接时返回 409，可重新查询状态。",
+              "note": "优先绑定运行中的实例。确认实例丢失并有可用快照时，按原 sandbox_id 重建。主动暂停或停止后不会自动启动。无法重连时返回 409，可重新查询状态。不会自动重发用户消息。",
               "example": "",
               "params": "查询 sandbox_id（可选）",
               "codes": "200"

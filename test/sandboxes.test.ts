@@ -356,24 +356,64 @@ it('admits at most twelve simultaneous restores and fences expired callbacks', (
     for (const result of attempts) if (result.status === 'fulfilled') await result.value.release()
   }))
 
+it('opts in a single verified, idle historical VM without inventing a snapshot', { skip: !process.env.ARES_TEST_PG }, () =>
+  fixture(async (db, a) => {
+    const { account, lease } = await owned(db, a)
+    const vm = randomUUID(), code = randomUUID()
+    await db.rows("INSERT INTO business_templates(code,name,cube_template_id) VALUES(?,'test','test')", code)
+    await db.rows('UPDATE sandboxes SET backup_enabled=false,session_persist=true,profile_code=? WHERE sandbox_id=?', code, account)
+    await a.update(account, 1, { state: 'paused', cubeSandboxId: vm })
+    const file = new URL('../deploy/intranet/sql/enable-sandbox-backup.sql', import.meta.url)
+    const sql = (await readFile(file, 'utf8')).replace(/^\\set .*$/m, '')
+      .replace(":'sandbox_id'", '?').replace(":'owner'", '?').replace(":'cube_id'", '?')
+    const enable = (cubeId = vm) => db.rows(sql, account, account, cubeId)
+    assert.deepEqual(await enable(), [])
+    await lease.release()
+    assert.deepEqual(await enable(randomUUID()), [])
+    assert.equal((await enable()).length, 1)
+    assert.deepEqual(await enable(), [])
+    const row = await a.get(account)
+    assert.ok(row?.backupEnabled && !row.repoInitialized && !row.lastSnapshotId)
+    assert.equal(row.cubeSandboxId, vm)
+  }))
+
+it('distinguishes a lost running instance from a completed administrative stop', () =>
+  fixture(async (db, a, b) => {
+    for (const pendingAction of [null, 'destroy'] as const) {
+      const { account, lease, request } = await owned(db, a)
+      const run = await a.reserve(request)
+      const cubeSandboxId = randomUUID()
+      await run.bind(cubeSandboxId)
+      const current = await a.update(account, 1, { state: 'running', cubeSandboxId })
+      if (pendingAction) await a.update(account, 1, { state: 'pausing', pendingAction })
+      const ids = new Set([cubeSandboxId])
+      assert.deepEqual(await b.lost(ids, current), [])
+      await lease.release()
+      if (pendingAction) assert.deepEqual(await b.lost(ids, current), [])
+      assert.deepEqual(await b.lost(ids), [account])
+      assert.equal(await b.wasLost(account, account), !pendingAction)
+    }
+  }))
+
 it('reclaims only ownerless instances, leaving paused sandboxes without backups intact', () =>
   fixture(async (db, a, b) => {
-    for (const backupEnabled of [false, true]) {
+    for (const [backupEnabled, hasSnapshot] of [[false, false], [true, false], [true, true]]) {
       const { account, lease, request } = await owned(db, a)
       await db.rows('UPDATE sandboxes SET backup_enabled=? WHERE sandbox_id=?', backupEnabled ? 1 : 0, account)
       const run = await a.reserve(request)
       const cubeSandboxId = randomUUID()
       await run.bind(cubeSandboxId)
-      await a.update(account, 1, { state: 'paused', cubeSandboxId, pausedAt: Date.now() - 60_000 })
+      await a.update(account, 1, { state: 'paused', cubeSandboxId, pausedAt: Date.now() - 60_000,
+        repoInitialized: hasSnapshot, lastSnapshotId: hasSnapshot ? 'a'.repeat(64) : null })
       await b.lost(new Set([cubeSandboxId]))
       assert.equal((await b.get(account))?.state, 'paused')
       assert.equal((await b.expiredPauses(Date.now(), 100)).includes(account), false)
       await lease.release()
-      assert.equal((await b.expiredPauses(Date.now(), 100)).includes(account), backupEnabled)
+      assert.equal((await b.expiredPauses(Date.now(), 100)).includes(account), hasSnapshot)
       await b.lost(new Set([cubeSandboxId]))
       const final = await a.get(account)
-      assert.equal(final?.state, backupEnabled ? 'terminated' : 'paused')
-      assert.equal(final?.cubeSandboxId, backupEnabled ? null : cubeSandboxId)
+      assert.equal(final?.state, hasSnapshot ? 'terminated' : 'paused')
+      assert.equal(final?.cubeSandboxId, hasSnapshot ? null : cubeSandboxId)
       assert.equal((await db.rows('SELECT 1 FROM sandbox_runs WHERE cube_sandbox_id=? AND ended_at IS NULL', cubeSandboxId)).length, 0)
     }
   }))
