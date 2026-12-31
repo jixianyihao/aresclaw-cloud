@@ -98,6 +98,8 @@ class Production(unittest.TestCase):
         for key in ("S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY", "ARES_DATABASE_URL"):
             self.assertNotEqual(gateway[key], proxy[key])
         self.assertTrue({"ARES_STATE_KEY", "RESTIC_PASSWORD", "CUBE_API_KEY"}.isdisjoint(proxy))
+        self.assertEqual(gateway["CUBE_OPS_URL"]["value"], "http://ac-cube-ops:3010")
+        self.assertNotIn("CUBE_OPS_URL", proxy)
         self.assertIn("ARES_WEB_OAUTH_USERS", gateway)
         self.assertNotIn("ARES_WEB_OAUTH_USERS", env(web(self.config(oauth=False, pullSecret=""))[:-1]))
         self.assertIn("NODE_EXTRA_CA_CERTS", env(app(self.config(caConfigMap="custom-ca"), RESTIC)))
@@ -158,6 +160,13 @@ class Production(unittest.TestCase):
         self.assertEqual(admin["ports"][0]["port"], 8082)
         self.assertEqual(admin["from"], [{"podSelector": {"matchLabels": {"app": "ac-cube-master"}}}])
         self.assertEqual(policy["ac-cube-webui"]["spec"]["ingress"], [])
+        public, console = policy[GW]["spec"]["ingress"]
+        self.assertEqual(public["ports"][0]["port"], 4318)
+        self.assertEqual(console["ports"][0]["port"], 4319)
+        self.assertEqual(console["from"], [{"podSelector": {"matchLabels": {"app": "ac-cube-webui"}}}])
+        self.assertIn({"from": data["from"], "ports": [{"protocol": "TCP", "port": 3010}]},
+                      policy["ac-cube-ops"]["spec"]["ingress"])
+        self.assertNotIn("4319", str(self.gateway[-1]))
         live = copy.deepcopy(controls)
         runtime(self.site, controls, live)
         index(live, "NetworkPolicy")[RESTIC]["spec"]["ingress"][0]["from"] = [{}]

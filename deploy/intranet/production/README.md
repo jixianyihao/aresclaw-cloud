@@ -132,6 +132,10 @@ python3 production/deploy.py status --site "$site"
 
 `apps` 先发布独立代理两副本，再发布网关三副本，等待就绪后应用 Ingress。代理 443 转 HTTPS 8443，只接收计算节点源地址。网关不挂共享 RWO 卷，Pod 本地目录为临时空间。
 
+CubeSandbox WebUI 的沙箱列表和详情显示 `创建人 alice · 上游沙盒 数据分析`，已有别名保留在末尾。创建人取当前绑定的 AresClaw 账号，名称与门户一致。首次启用需更新网关镜像，依次执行 `control` 和 `apps`。无需重建沙箱或修改模板。
+
+`control` 提前创建网关 Service 供 WebUI 解析。仅 WebUI 可访问集群内的 `ac-gateway:4319`。该端口只转发两种读取请求，沿用运维人员的 CubeOps 授权，并按返回的实例 ID 批量查询当前绑定。未分配、已解绑或查询失败时保留原显示。网关尚未就绪时 WebUI 直接读取 CubeOps。生产 Ingress 仍只转发到 4318。
+
 网关和代理进入终止状态时，`preStop` 等待 10 秒，进程仍能处理 Ingress 或私有 LB 尚未摘除的流量。随后 Kubernetes 发送 SIGTERM。总宽限期 130 秒包含这 10 秒，网关会通知 WebSocket 客户端重连（1012），代理等待在途请求完成。`status` 核对两个应用的摘流配置。首次启用时旧 Pod 尚无此钩子，需在下一轮更新验证效果。发布前实测入口摘除时间，超过 10 秒时应结合平台的连接排空配置调整，不能仅凭 Pod 就绪判断流量已切换。
 
 需要定期清理备份时单独部署 [GC CronJob](../backup-proxy/gc-cronjob.yaml)。按现场填写镜像、S3 和 CA，准备独立的 `ac-restic-gc` Secret，含 `database-url`、`access-key`、`secret-key`，复用 `ac-restic-repository` 的备份主密钥。默认仅预览。确认保留策略和恢复演练后再启用清理。

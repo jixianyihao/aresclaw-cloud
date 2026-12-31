@@ -348,6 +348,8 @@ def online_step(step, s, binary, resources):
         d = control_inputs(s)
         check_secret(s, "cube-api-key", ["key"])
         apply(s, selected("NetworkPolicy") + selected("PodDisruptionBudget"))
+        # The WebUI upstream needs a DNS record even before the first apps rollout.
+        apply(s, [o for o in selected("Service") if o["metadata"]["name"] == GW])
         if managed:
             apply(s, [o for o in resources if o["metadata"]["name"] == redis_ha.NAME
                       and o["kind"] in ("Service", "StatefulSet")])

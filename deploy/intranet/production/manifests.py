@@ -1,10 +1,14 @@
 """Namespaced application resources and the production Helm post-renderer."""
 import json
 import os
+from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "k8s"))
+from cube_webui import webui_aliases
 
 GW = "ac-gateway"
 RESTIC = "restic-proxy"
@@ -62,9 +66,7 @@ def harden(site, deployment):
 
 
 def postrender(site, docs):
-    for obj in docs:
-        if not obj:
-            continue
+    for obj in webui_aliases(docs):
         kind, meta = obj["kind"], obj["metadata"]
         need(kind in {"Secret", "ConfigMap", "Service", "Deployment", "ServiceAccount",
                       "Job", "Role", "RoleBinding"}, "意外的 Chart 资源 " + kind)
@@ -137,6 +139,7 @@ def app(site, name):
             ARES_BUSINESS_TEMPLATE_CODE=site["businessTemplateCode"],
             ARES_ACCOUNT_TEMPLATES=json.dumps(site["accountTemplates"], separators=(",", ":")),
             CUBE_API_URL="http://ac-cube-api:3000", CUBE_PROXY_URL="http://ac-cube-proxy",
+            CUBE_OPS_URL="http://ac-cube-ops:3010",
             CUBE_SANDBOX_DOMAIN=site["sandboxDomain"],
             CUBE_API_KEY=ref("cube-api-key", "key"), CUBE_TEMPLATE=site["interactiveTemplate"],
             CUBE_ALLOW_OUT=",".join(dict.fromkeys(allow)))
@@ -194,7 +197,10 @@ def app(site, name):
     harden(site, deployment)
     svc = resource(site, "Service", name, {"selector": labels, "ports": [
         {"name": "https", "port": port if gateway else 443, "targetPort": "https"}]})
-    if not gateway:
+    if gateway:
+        container["ports"].append({"name": "cube-webui", "containerPort": 4319})
+        svc["spec"]["ports"].append({"name": "cube-webui", "port": 4319, "targetPort": "cube-webui"})
+    else:
         private_lb(site, svc, site["computeCidrs"])
     return [svc, deployment]
 
@@ -239,7 +245,7 @@ def protections(site, objects):
     cube = {"podSelector": {"matchLabels": {
         "app.kubernetes.io/instance": "ac", "app.kubernetes.io/name": "cube"}}}
     rules = {
-        GW: [rule([ingress], 4318)],
+        GW: [rule([ingress], 4318), rule([pods("ac-cube-webui")], 4319)],
         RESTIC: [rule(nodes, 8443)],
         "ac-cube-api": [rule([pods(GW)], 3000)],
         "ac-cube-proxy": [rule([pods(GW)], 80), rule([pods("ac-cube-master")], 8082)],
@@ -248,6 +254,7 @@ def protections(site, objects):
     }
     for lb, port in CONTROL_LBS.items():
         rules[lb] = [rule([*nodes, cube], port)]
+    rules["ac-cube-ops"].append(rule([pods(GW)], 3010))
     for name, allow in rules.items():
         yield resource(site, "NetworkPolicy", name, {
             **pods(name), "policyTypes": ["Ingress"], "ingress": allow}, "networking.k8s.io/v1")

@@ -3,6 +3,7 @@
 import os
 import sys
 import yaml
+from cube_webui import webui_aliases
 
 resources = []
 for item in yaml.safe_load_all(sys.stdin):
@@ -29,4 +30,4 @@ for item in yaml.safe_load_all(sys.stdin):
                 sys.exit("Unexpected privileged component")
             ctx["allowPrivilegeEscalation"] = False
     resources.append(item)
-yaml.safe_dump_all(resources, sys.stdout, sort_keys=False)
+yaml.safe_dump_all(webui_aliases(resources), sys.stdout, sort_keys=False)

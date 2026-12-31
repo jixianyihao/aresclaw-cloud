@@ -35,6 +35,10 @@ export interface SandboxRecord extends SandboxPolicy {
   updatedAt: number
 }
 
+export function sandboxDisplayName(sandboxId: string, owner: string, name: string): string {
+  return sandboxId === owner && name === owner ? '默认沙盒' : name
+}
+
 const columns = {
   repoInitialized: 'repo_initialized',
   templateId: 'template_id',
@@ -168,6 +172,16 @@ export class Sandboxes {
   async getByCubeId(cubeSandboxId: string): Promise<SandboxRecord | null> {
     const [row] = await this.db.rows('SELECT * FROM sandboxes WHERE cube_sandbox_id=?', cubeSandboxId)
     return row ? sandbox(row) : null
+  }
+
+  async cubeBindings(ids: string[]) {
+    if (!ids.length) return new Map<string, { owner: string; name: string }>()
+    const rows = await this.db.rows<{ cube_sandbox_id: string; sandbox_id: string; owner_sub: string; name: string }>(
+      `SELECT cube_sandbox_id, sandbox_id, owner_sub, name FROM sandboxes
+       WHERE cube_sandbox_id IN (${ids.map(() => '?').join(',')})`, ...ids)
+    return new Map(rows.map(row => [row.cube_sandbox_id, {
+      owner: row.owner_sub, name: sandboxDisplayName(row.sandbox_id, row.owner_sub, row.name),
+    }]))
   }
 
   async listActiveBindings(): Promise<Array<{ sandboxId: string; ownerSub: string; cubeSandboxId: string; state: SandboxRecord['state'] }>> {

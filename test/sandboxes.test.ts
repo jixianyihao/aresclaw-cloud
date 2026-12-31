@@ -79,6 +79,20 @@ async function owned(db: Database, w: Sandboxes, account: string = randomUUID())
   return { account, lease, sandbox, request }
 }
 
+it('matches only current Cube bindings and uses the same names as the portal', () =>
+  fixture(async (db, a) => {
+    const { account, sandbox } = await owned(db, a)
+    const cube = randomUUID(), spare = randomUUID(), other = randomUUID()
+    await a.update(account, sandbox.leaseEpoch, { cubeSandboxId: cube, state: 'paused' })
+    const { sandboxId } = await a.createSandbox(account, '数据分析', { ...BUILTIN_PROFILES.standard!, cubeTemplateId: 'std' })
+    assert.deepEqual(await a.cubeBindings([]), new Map())
+    assert.deepEqual(await a.cubeBindings([cube, spare]), new Map([[cube, { owner: account, name: '默认沙盒' }]]))
+    await db.rows("UPDATE sandboxes SET cube_sandbox_id=?,sandbox_state='running' WHERE sandbox_id=?", spare, sandboxId)
+    assert.deepEqual(await a.cubeBindings([spare]), new Map([[spare, { owner: account, name: '数据分析' }]]))
+    await db.rows('UPDATE sandboxes SET cube_sandbox_id=? WHERE sandbox_id=?', other, sandboxId)
+    assert.deepEqual(await a.cubeBindings([spare, other]), new Map([[other, { owner: account, name: '数据分析' }]]))
+  }))
+
 it('blocks a concurrent first wake while deleting a never-started sandbox', { skip: !process.env.ARES_TEST_PG }, () =>
   fixture(async (db, a) => {
     const owner = randomUUID()

@@ -1,6 +1,6 @@
 import type { UserGovernanceStore } from '../agent/governance.js'
 import { BUILTIN_PROFILES, type BusinessTemplates, type SandboxProfile } from '../agent/templates.js'
-import type { SandboxRecord, Sandboxes } from '../agent/sandboxes.js'
+import { sandboxDisplayName, type SandboxRecord, type Sandboxes } from '../agent/sandboxes.js'
 import { governedIdlePolicy, lifecycleTiming } from './lifecycle-policy.js'
 import type { SandboxStatusView, SandboxSummaryView } from './pool-types.js'
 
@@ -88,7 +88,7 @@ export class SandboxManager {
       const prof = profiles.get(row.profileCode) ?? BUILTIN_PROFILES[row.profileCode] ?? defaultProfile
       result.push({
         sandboxId: row.sandboxId,
-        name: row.sandboxId === user && row.name === user ? '默认沙盒' : row.name,
+        name: sandboxDisplayName(row.sandboxId, row.ownerSub, row.name),
         profileCode: row.profileCode,
         isDefault: row.sandboxId === user,
         state: status.state,

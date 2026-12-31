@@ -22,6 +22,7 @@ import type { SandboxRuntime } from './runtime/types.js'
 import { AccountSandboxPool } from './runtime/pool.js'
 import { ModelProxy, type UpstreamProviderConfig } from './proxy/model-proxy.js'
 import { createAresClawServer } from './server/app.js'
+import { cubeWebUI } from './server/cube-webui.js'
 
 function buildAccountStore(config: AppConfig): AccountStore {
   if (config.accountsFile) {
@@ -192,6 +193,9 @@ async function main(): Promise<void> {
     config, accounts, sessions, storage, pool, oauth, lifecycle, cache, checkReady,
     governance, templates, adminToken: process.env.ARES_ADMIN_TOKEN,
   })
+  const webUI = config.cube && process.env.CUBE_OPS_URL
+    ? cubeWebUI(process.env.CUBE_OPS_URL, sandboxes, lifecycle).listen(4319, config.host)
+    : undefined
   await new Promise<void>((resolve) => {
     server.listen(config.port, config.host, () => resolve())
   })
@@ -205,6 +209,7 @@ async function main(): Promise<void> {
   const shutdown = async () => {
     console.log('Shutting down gracefully (draining connections)...')
     await lifecycle.drain()
+    webUI?.close()
     server.close()
     await pool.shutdownAll()
     if (runtime instanceof CubeSandboxRuntime) await runtime.stopStandby().catch(() => {})

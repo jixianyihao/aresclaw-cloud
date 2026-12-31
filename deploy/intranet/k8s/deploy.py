@@ -243,6 +243,8 @@ def control():
     apply(postgres(credentials))
     rollout("statefulset/ac-pg")
     migrate()
+    # WebUI resolves the gateway Service at startup, before gateway pods are installed.
+    apply([o for o in gateway() if o["kind"] == "Service"])
     helm(credentials,False)
     rollout("statefulset/ac-cube-minio")
     if not existing("job","ac-archive-init"):

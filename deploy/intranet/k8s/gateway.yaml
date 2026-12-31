@@ -18,12 +18,13 @@ spec:
           image: aresclaw-gateway
           workingDir: /srv/app/current
           command: ["node", "dist/index.js"]
-          ports: [{name: web, containerPort: 4318}]
+          ports: [{name: web, containerPort: 4318}, {name: cube-webui, containerPort: 4319}]
           readinessProbe:
             httpGet: {path: /_ac/ready, port: web}
             periodSeconds: 3
           env:
             - {name: ARES_MODE, value: cubesandbox}
+            - {name: CUBE_OPS_URL, value: 'http://ac-cube-ops:3010'}
             - {name: CUBE_WARM_STANDBY, value: '1'}
             - {name: ARES_HOST, value: 0.0.0.0}
             # Omit ac-web-oauth to keep password login. Configure all four required keys together.
@@ -83,4 +84,4 @@ metadata:
   name: ac-gateway
 spec:
   selector: {app: ac-gateway}
-  ports: [{port: 4318, targetPort: web}]
+  ports: [{name: web, port: 4318, targetPort: web}, {name: cube-webui, port: 4319, targetPort: cube-webui}]

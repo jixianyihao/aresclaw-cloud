@@ -40,6 +40,8 @@ kubectl --context "$CONTEXT" -n "$NS" port-forward --address 127.0.0.1 svc/ac-cu
 
 在执行端口转发的机器上打开 [CubeSandbox 运维平台](http://127.0.0.1:14319/)。首次登录时请按运维要求及时修改初始凭据。它与 AresClaw 网站账号独立。保持转发终端打开，后续命令可在部署目录另开终端并重新执行 `source ./site.env`。
 
+网关部署后，在 CubeSandbox 沙箱列表和详情中核对别名，例如 `创建人 alice · 上游沙盒 数据分析`。创建人取 AresClaw 账号，名称与门户一致。列表可按账号或名称搜索。预热实例分配后再显示归属。已有环境启用此功能需要更新网关镜像，依次执行 `control` 和 `gateway`，无需重建沙箱。集群内的 `ac-gateway:4319` 仅供 WebUI 查询，不要对外转发。
+
 控制面以 Helm release `ac` 安装。PG 首次在空卷中创建业务库 `aresclaw` 和控制面库 `aresclaw_cube`，分别使用独立角色。归档用户只访问 `aresclaw-archives`，模板制品使用 `cube-volumes`。部署时生成的服务凭据在内网 Secret 保存。请将 `ac-bootstrap`、`ac-gateway-state`、网站 Secret、Helm release、PG、MinIO 和数据卷一起纳入内网备份，不要把已有数据卷直接接到一组新密码上。
 
 ## 4　放通双向连接，安装计算节点
